@@ -440,10 +440,10 @@ const
 //! everywhere but the initial point, and `Rc_r` elsewhere, collocated everywhere; and one INITIAL row per entry of
 //! the Ini stream, as the ordinary scalar expression it is (OCFEMOL::initial_expression).  The peel's remainder IS Rc, so the sign is a PLUS: the model row was  M d_t x + R.
 //! The Ini entries at algebraic nodes are NOT declared -- they are the consistency check at t0 (OCFEMOL::ini_stream).
-//! Mass coefficients must be CONSTANT in this first version; a state-dependent one is refused by name.
+//! A constant mass coefficient is its number; a state-dependent one is composed at its node (OCFEMOL::mass_expression).
 //! The references of xc are the owning field's; for a good start call OCFEMOL::init_seed() and pass its values to
 //! update_ref() afterwards -- DAESLV's corrector then solves for the consistent state.
-//! @return false with @p err set on a state-dependent mass coefficient or a solver that is not set up.
+//! @return false with @p err set on a solver that is not set up or a transition that cannot be composed.
 //! MoL workplan, phase 5.
 ////////////////////////////////////////////////////////////////////////
 //! @brief The integrator options a semi-discrete DAE needs, set on @p S (export_semidiscrete's solver half).
@@ -483,10 +483,6 @@ declare_semidiscrete
   auto fail = [&]( std::string const& m ){ if( err ) *err = m; return false; };
   auto const& D = mol.semi_discrete();
   if( !D.ran ) return fail( "the OCFEMOL is not set up" );
-  for( auto const& m : mol.mass() )
-    if( !m.coeff.cst() )
-      return fail( "the mass coefficient of row " + std::to_string( m.row ) + " is state-dependent; this hand-over takes"
-                   " constant mass coefficients only (a node-wise coefficient operation is the next step)" );
 
   M.set_dag( &dag );
   t = dag.add_var( "t" );
@@ -524,14 +520,19 @@ declare_semidiscrete
   // the rows: mass terms + the remainder.  A row with mass is differential and does not hold at t0 (its INITIAL
   // rows do); an algebraic row holds everywhere, t0 included.
   FFPartial OpP;
-  std::vector< std::vector< std::pair<size_t,double> > > mass_of_row( D.n_rows );
-  for( auto const& m : mol.mass() ) mass_of_row[ m.row ].emplace_back( m.col, m.coeff.num().val() );
+  std::vector< std::vector< OCFEMOL::t_MassEntry const* > > mass_of_row( D.n_rows );
+  for( auto const& m : mol.mass() ) mass_of_row[ m.row ].push_back( &m );
   auto const INTER = FFModel::EqnRole::INTERIOR, INIT = FFModel::EqnRole::INITIAL;
   int const TI = FFDom::ALL - FFDom::LB;
   for( size_t r = 0; r < D.n_rows; ++r ){
     if( mass_of_row[r].empty() ){ M.add_equation( rc[r], {t}, {FFDom::ALL}, INTER ); continue; }
     FFVar row = rc[r];
-    for( auto const& [c, a] : mass_of_row[r] ) row += a * OpP( xc[c], t );
+    // a constant coefficient as its number; a state-dependent one composed at its node (OCFEMOL::mass_expression),
+    // an ordinary expression in xc the integrator reads as the M( x ) of  M( x ) d_t x + R = 0
+    for( auto const* m : mass_of_row[r] ){
+      if( m->terms.empty() ) row += m->coeff.num().val() * OpP( xc[m->col], t );
+      else                   row += mol.mass_expression( *m, xc, t, U ) * OpP( xc[m->col], t );
+    }
     M.add_equation( row, {t}, {TI}, INTER );
   }
   // the INITIAL rows as ordinary pointwise expressions, not as outputs of FFMOLINI (see OCFEMOL::initial_expression)

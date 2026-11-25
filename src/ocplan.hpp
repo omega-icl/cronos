@@ -207,6 +207,14 @@ public:
     //! claimed state is not a nonzero constant), so `coupling` is the forced fallback, not a model quantity.
     //! Set only where the rescue fired and C2 ran; read by CRONOS_WEAK_TAU_RESCUED=2.
     bool                coupling_undefined  = false;
+    //! @brief CLOSURE_GALERKIN: the edge carries the JUMP of an auxiliary (a flux) into a row that differentiates it -- the
+    //! boundary term of the integration by parts, at half weight on each side of the face.  No claim stands behind it
+    //! (the auxiliary is not continuous) and no multiplier: weak_sat_allowed, never trace_tau_allowed.
+    bool                flux_jump           = false;
+    //! @brief A flux-jump edge whose coefficient -- the receiving row's coefficient of the auxiliary's derivative -- is
+    //! NOT a constant: the index of its expression (OCFEBASE::_fluxCoef), evaluated at the receiver's node with the
+    //! row; `coupling` is then 1.  npos for a constant coefficient, which `coupling` holds.
+    size_t              flux_coeff          = std::numeric_limits<size_t>::max();
   };
 
   // ------------------------------------------------------------------
@@ -253,6 +261,10 @@ public:
     //! @brief C2b: this rescued receiver term is a duplicate of a natural receiver and does not
     //! carry the multiplier (trace_tau_allowed cleared by the rule, not by the edge gate).
     bool                multiplier_silenced = false;
+    //! @brief CLOSURE_GALERKIN: the term is an auxiliary's flux jump (InterfaceReceiverEdge::flux_jump): sat_coeffs is
+    //! added to the receiving row as it stands, before the multipliers are eliminated.
+    bool                flux_jump          = false;
+    size_t              flux_coeff         = std::numeric_limits<size_t>::max();   //!< see InterfaceReceiverEdge::flux_coeff
     //! @brief Pre-compiled sparse SAT coefficient list for IC_WEAK evaluation.
     //!
     //! Each entry (col, coeff) satisfies coeff = prefactor * w_lagrange[k].
@@ -385,6 +397,8 @@ public:
     int    sat_flux        = 0;     //!< OCFEBASE::Options::SatFlux, likewise
     double sat_penalty     = 0.0;   //!< OCFEBASE::Options::t_Interface::SAT_PENALTY, likewise
     double trace_tau_scale = 1.0;
+    int    row_weight    = 0;     //!< OCFEBASE::Options::RowWeight the multipliers' coefficients were computed with
+    int    closure       = 0;     //!< OCFEBASE::Options::Closure the claims and their receivers were chosen by
   };
 
   //! @brief Setup-time diagnostic counters for interface-plan construction.
@@ -907,6 +921,12 @@ struct PlanOptions
   bool        trace_dofs  = false;    // rev155a (shadow): non-nodal trace functionals become abstract DOFs (design item 2)
   bool        weak_multipliers = false;   // IC_WEAK realises PlanInput::rescued_claims as TAU (CRONOS_WEAK_TAU_RESCUED)
   bool        weak_natural_only = false;  // ... and a claim WITH a natural receiver feeds its multiplier only there (CRONOS_WEAK_TAU_NATURAL)
+  bool        galerkin = false;           // CLOSURE_GALERKIN: a claim that a row can receive consumes no row copy -- it is a multiplier, eliminated
+                                          // between the copies that receive it, so that both sides' rows enter the face's row with their weights.
+                                          // A claim NO row can receive (a state no row differentiates across the face) has one realisation
+                                          // under either closure: it consumes a copy (24 Nov 2026; until then a multiplier with an empty column --
+                                          // IC_STRONG's elimination stalled on it, OCFE_autoelim, and IC_TRACE kept a multiplier nothing determined);
+                                          // with no copy to consume either -- every row at the node a condition of its own -- it is not made
   bool        force_bad_keep_explicit = false;   // attribution testing (CRONOS_FORCE_BAD_KEEP_EXPLICIT): invert the first STRONG explicit choice so the adequacy check must catch it    // experiment: within a seam, add edges in DESCENDING transverse face order (drop low-side cycle edges)
 };
 
@@ -1157,6 +1177,7 @@ struct PlanReport
     size_t n_tree_edges = 0, n_redundant_edges = 0;
     size_t n_corner_rule = 0, n_corner_rule_forest_drops = 0, n_forest_drops_not_corner_rule = 0;
     size_t n_dropped_by_drop = 0, n_aux_implied = 0;
+    size_t n_unreceived = 0;   // CLOSURE_GALERKIN: claims no row can receive, with no copy to consume -- not made
     size_t n_exact = 0, n_tau = 0, n_sat = 0, n_explicit = 0;
     size_t n_weak_tau = 0, n_weak_tau_norecv = 0, n_weak_standalone_sat = 0;   // IC_WEAK with multipliers
     size_t n_promoted = 0;   // rev281: IC_STRONG taus promoted to explicit for the projection
@@ -1605,8 +1626,22 @@ OCPlanGlobalBuilder::build( PlanInput const& in, PlanDecisions& dec, PlanReport&
       else if( upwind ){
         exact = false;                                  // first-order seam: continuity ADDS a condition (TAU); replacing a row starves the element
       }
+      else if( in.options.galerkin && has_tau_receiver ){
+        exact = false;                                  // CLOSURE_GALERKIN: a consumed copy would take one side's row out of the face's weighted sum
+      }                                                 // (a claim NO row can receive has no such sum: it consumes a copy, as under CLOSURE_COLLOCATION)
       else{
         exact = ( cand != nullptr );
+      }
+      // CLOSURE_GALERKIN: a claim that no row can receive and that has no copy to consume -- at its node every row, on
+      // both sides, is a condition of its own (an essential condition that reads another state, on a boundary the
+      // claim's face meets: the liquid's surface value given by the gas, OCFE_PDE2).  CLOSURE_COLLOCATION lifts its
+      // multiplier into the auxiliary's definition there; the closure withdraws that edge (the definition holds on each
+      // side).  The two copies have their rows and the claim has nowhere to act: it is not made -- the conditions on
+      // the two sides give the value.  (Made, it is a multiplier with an empty column.)
+      if( in.options.galerkin && !is_weak && !upwind && !exact && !has_tau_receiver ){
+        C.realisation[ e.key ] = 2;  ++sh.n_unreceived;
+        realised_at_locus[ std::make_tuple( e.key.state_id, e.key.dom_id, e.key.iel_lo, e.key.face ) ] = 2;
+        continue;
       }
       if( exact ){ consumed.insert( *cand ); C.consumed_rows.push_back( *cand ); dec.exact_replacement_rows.insert( *cand );
                    C.realisation[ e.key ] = 0; ++sh.n_exact; }
@@ -1985,7 +2020,7 @@ struct OCPlanReport
        << " | rows@dof=" << s.n_rows_at_dof << " replaceable=" << s.n_rows_replaceable
        << "\n  [plan/shadow] drop: by-DROP=" << s.n_dropped_by_drop << " corner-rule=" << s.n_corner_rule
        << " (forest drops " << s.n_corner_rule_forest_drops << " of them; drops " << s.n_forest_drops_not_corner_rule << " others)"
-       << " aux-implied=" << s.n_aux_implied
+       << " aux-implied=" << s.n_aux_implied << ( s.n_unreceived? " unreceived=" + std::to_string( s.n_unreceived ): std::string() )
        << "\n  [plan/shadow] forest: tree=" << s.n_tree_edges << " redundant=" << s.n_redundant_edges
        << " | realisation: exact=" << s.n_exact << " tau=" << s.n_tau << " (explicit " << s.n_explicit << ") sat=" << s.n_sat
        << ( ( s.n_weak_tau || s.n_weak_tau_norecv || s.n_weak_standalone_sat )

@@ -22,6 +22,385 @@
   SuiteSparse BTF is found and linked (`-lbtf` in `makeoptions.mk`). `ffblock.hpp` is installed, and `test/BLOCK`
   is built and registered with CTest under `ENABLE_EXAMPLES`.
 
+### The Galerkin closure: Chebyshev-Gauss-Lobatto elements; claims no row can receive
+
+Three changes, all found by the corpus sweep under `CRONOS_GALERKIN=1` (24 Nov 2026). Plans under
+CLOSURE_COLLOCATION are unchanged: every changed line is on a path taken under the closure only.
+
+* **`CLOSURE_GALERKIN` on Chebyshev-Gauss-Lobatto elements** (`FFDom::CGL`; refused until now -- and CGL is the
+  family of most OCFESLV drivers). The closure needs a node at each end of an element and the quadrature weights of
+  those two nodes; on CGL they are the Clenshaw-Curtis weights, which `FFDom` already holds. Nothing else changes:
+  the same face rows, flux jumps and natural flux conditions, each with the family's own end weight. On Gauss-Lobatto
+  nodes the quadrature makes the integration by parts exact and the scheme is the spectral-element method; on CGL it
+  does not, the rows inside an element stay collocated, and the gain is smaller and not uniform. Measured
+  (DAESLV_molburger (G), DAESLV_molnatural (H)): Burgers on 10 x 8, 2.5e-8 against CLOSURE_COLLOCATION's 3.4e-7
+  (Gauss-Lobatto: 2.3e-9 against 7.8e-7); `eps = 1e-2` on 20 x 8 over six end times, 2.0e-4 against 1.3e-3 -- no
+  growing interface mode; the Robin / Neumann problem on 3, 6, 12 x 6: 1.2e-4, 1.2e-6, 1.3e-8 against 3.3e-4,
+  3.0e-6, 4.2e-8; in two directions on 4 x 4 elements of 5 x 5 nodes, 4.3e-4 against 9.1e-4, with flux conditions on
+  two faces 7.5e-4 against 3.3e-3; the same on OCFESLV and under IC_TRACE. Under the variable, on the drivers'
+  own CGL meshes: OCFE_PDE5 (2-D heat) 2.2e-6 to 2.2e-7, OCFE_PDE9 1.9e-6 to 7.3e-7, OCFE_PDE0 monolithic 1.2e-3
+  to 2.6e-4 -- and OCFE_PDE0 marching 3.5e-6 to 7.9e-6, the one field measured that gets worse. Gauss and Radau
+  elements have no node at an end (or at either): an auxiliary along such a direction is still refused, by name.
+* **A claim that no row can receive consumes a row copy under the closure too.** A state with several elements
+  along a direction in which no row differentiates it -- `d(r,z)` with `d_rr` only, `u(t,x,y)` with `u_xx` only --
+  makes continuity claims across the faces of that direction that no row receives. OCPlan's rule for such a claim is
+  that it "has exactly one realisation: consume a copy"; the closure overrode it and made every claim a multiplier.
+  With nothing to receive them, IC_STRONG's elimination stalled without a named reason (OCFE_autoelim under the
+  variable: `frozen_strong_tau_elimination`, rank 17 of 23), and IC_TRACE kept multipliers that nothing determined --
+  a Jacobian with as many empty columns, which the Levenberg-Marquardt step tolerates and SuperLU may not (a
+  segmentation fault in `dpivotL` on the gate below, without the change). Now only a claim that a row can receive
+  is a multiplier. Gate: DAESLV_molnatural (F) on OCFESLV -- 7.8e-5 where CLOSURE_COLLOCATION has 2.7e-3, IC_TRACE
+  equal to IC_STRONG to 2e-15, the faces of the idle direction costing nothing (7.2e-5 with one element there) --
+  and OCFE_autoelim, two runs under the closure.
+* **... and where there is no copy to consume, it is not made.** An essential condition that reads another state --
+  the liquid's surface value given by the gas, `Cl = H Cg` on `rl = 0` in OCFE_PDE2 and OCFE_PDE3 -- is the row of
+  both copies of the field at a node of that boundary on an element face of the other direction. The field's claim
+  there has no balance row to act in (none is collocated on the boundary) and no copy to consume (a boundary
+  condition is not given up). CLOSURE_COLLOCATION lifts its multiplier into the auxiliary's definition; the closure
+  withdraws that edge, and the claim was left a multiplier with an empty column: IC_STRONG stalled on those two
+  drivers (2 multipliers of 236 uncovered), IC_TRACE carried them. The claim is now not made, and a PLAN line counts
+  them: the two conditions give the value. OCFE_PDE2 under the variable: IC_STRONG sets up and equals IC_TRACE
+  (234 multipliers) to round-off. Gate: DAESLV_molnatural (G), `u = w(t,y)` on a face, `w` a state -- the error of
+  the Dirichlet problem to 0.1 %, IC_TRACE equal to IC_STRONG to 1e-15. Not applied to the claims of a first-order
+  seam (an inflow condition is not implied by anything).
+* Observed, not changed: the method of lines refuses the model of gate (F) under either closure ("structural
+  index > 1": the continuity rows across the idle direction tie differential unknowns), as before.
+
+### A moving coordinate: the model declared in the physical coordinate
+
+* **`FFModel::set_moving_coordinate( x, X )`** (new; also `( x, X, J )`, and `reset_moving_coordinate()`): the model is
+  declared in the physical coordinate x, as on a fixed mesh, and the direction x is said to MOVE with the map
+  `X( t, xi )` from a reference coordinate xi -- the declared domain of x, with its elements and nodes -- to the
+  physical one. The map is an expression of the model: a state distributed along x, or an expression of lumped
+  states, inputs and the coordinate (the breakpoints of the elements times hat functions), or a function of the
+  coordinate and of time. `setup()` writes the rows and the outputs in the reference coordinate by the chain rule,
+  after the order reduction: `d/dx f -> ( d/dxi f ) / J`, `d/dt f -> d/dt f - X_t d/dx f` (the ALE term),
+  `int f dx -> int f J dxi`, `x -> X`, with `J = dX/dxi` and `X_t` formed from the map. It is the first of the pieces
+  of the moving mesh as an internal transformation: the map is still given by the caller; the mesh equations and the
+  representation of the map come next.
+* **What it writes, beyond the chain rule.** `d/dx f` of a state that has a state for its derivative -- one defined
+  by a row `a - d/dx f = 0`, the rows the order reduction writes among them -- is that state: the ALE term is
+  `X_t a`, a mass coefficient the method of lines takes, and a boundary condition on the derivative reads the
+  auxiliary (so the natural flux conditions of the Galerkin closure see it). A balance or definition row in which a
+  `1 / J` appears is written TIMES J: the interface plan weighs the two sides of an element boundary by the reference
+  elements' weights, and with the metric in the rows that is the weighting by the physical widths (the weighting
+  DAESLV_molburger_elem measured). `1 / J` is carried as a placeholder while the row is rewritten, so the row
+  holds no `J / J`: `J ( u_t - X_t q + u q ) - eps q_xi` for Burgers, the row one writes by hand.
+* **`EqnOptions::reference_frame`** (new): a row written in the reference coordinate -- the rows of the map itself,
+  its definition, the equations that move it -- is left as declared, and so are the rows the order reduction mints
+  from it (an integral named as a state keeps the coordinate of the row it came from).
+* **Gates: the rows written by hand, to round-off.** DAESLV_molmove (new): an analytic map
+  `x = xi + a t xi (1 - xi)`, Burgers against Cole-Hopf, both solvers -- declared in x against the rows by hand at
+  the nodes, 1.7e-14 under the method of lines and 0 on OCFESLV; `u_xx` declared (the order reduction's auxiliary
+  carries the ALE term), 1.1e-14; the identity map against the fixed mesh, bit for bit; the output `OpI( u, x )`;
+  J not given on OCFESLV (the collocation's derivative of the map), 1e-15. DAESLV_molburger_elem (F): breakpoints
+  as lumped states and hats, frozen, prescribed and moved by the mesh equations under both closures, 1e-13.
+  DAESLV_molburger_move (G): the map a field with its own PDE, 6e-13 against the hand rows written times `x_xi`
+  (`--weighted`); the rows as that study declared them, not times `x_xi`, differ by 6e-8.
+* The three declarations of the convective term in x -- `u u_x`, `( u^2 / 2 )_x`, their split -- give ONE
+  discretisation, the hand rows with `u q`: the order reduction reads `u_x` from `q` there, as it does on a fixed
+  mesh. The three hand forms in xi are three discretisations on a moving mesh (they differ by 9e-8 at eps = 5e-2).
+* Refused by `setup()`, by name: a second moving direction; a derivative of order above one, or a mixed one, along x
+  after the reduction; an evaluation or an output at a fixed x inside the direction; transitions; a map that holds
+  a derivative, an integral or an evaluation. Under
+  CLOSURE_GALERKIN, a boundary row that differentiates along the moving direction a state whose auxiliary is not
+  that derivative is refused (the condition is to be written on the auxiliary).
+* Not built: an output written in the reference coordinate (a diagnostic of the mesh: the model declared in x has
+  physical outputs only); Python bindings of the call and of the option.
+* Two things the rewrite met, closed. A LINK row the order reduction mints from a declared row did not know that
+  row's options. An INITIAL row of a field that reads a LUMPED state -- `u(0) = u0( x )` with x an expression of the
+  breakpoints -- left the lumped state unbound when the row was composed at a node, and the composition threw an
+  exception that no caller catches; the lumped state is bound to its column.
+
+### A moving coordinate: quantities of one element, with no new operator
+
+The second piece of the moving mesh as an internal transformation was to be an operator for the mean of an expression
+over one element (the monitor of a mesh equation, the width of an element). Measured first, it is not needed: the
+collocation already has every such quantity, as the DERIVATIVE of a piecewise-linear function of the coordinate,
+which it takes element by element and exactly. With N elements on the reference coordinate xi in [0, 1]:
+
+    the indicator of element k     OpP( max( 0, N xi - k ) - max( 0, N xi - k - 1 ), xi ) / N
+    the Jacobian of the map        OpP( X, xi )           (N times the width, for breakpoints times hat functions)
+    an integral over element k     OpI( indicator_k * f, xi )
+
+so the mesh equations of DAESLV_molburger_elem are declared with no input at all -- that driver gave the indicators
+and the width as inputs attached to the nodes, the one piece of plumbing the caller had to supply -- and
+`set_moving_coordinate( x, X )` needs no J under the method of lines. What stood in the way was three limits of the
+existing machinery, each lifted where it was:
+
+* **Method of lines: a derivative in a mass coefficient** -- `( 1 + u_z^2 ) u_t`, the ALE term `x_t u_xi / x_xi`, the
+  Jacobian of a map -- was refused ("it holds a derivative"). A first derivative along a spatial direction of the row
+  has a value from the unknowns of the row's ELEMENT: the operand at each node of the element along that direction,
+  by the weights of the differentiation matrix at the row's node. `OCFEMOL::t_MassTerm::deriv` carries them (the
+  operand may hold a derivative in turn), `mass_expression` composes them. One-sided at an element boundary, as the
+  row is. Still refused, by name: a derivative of order above one in a coefficient, or along a direction the row
+  does not span.
+* **A coordinate read under an integral in a lumped row** -- `c(t) = int x u dx`, or a hat function of the
+  coordinate in the integrand of a breakpoint's row -- was counted as a direction of the row, and `setup()` threw
+  "setminus: not a subset". A coordinate read by an expression is now treated as a variable declared over that one
+  direction: an integral or an evaluation along it consumes it, as it does a state's.
+* **Order reduction: the derivative of a piecewise function of the coordinate** (max, min, |.| of an expression
+  reading the coordinate) was expanded by the chain rule into a step function: one value at a kink, where the
+  derivative has two, one for each element (and the structural pass has no step function: "structural residual pass
+  failed (unknown exception)"). The partial is left to the collocation, which has it element by element, exactly
+  where the kinks are at element boundaries. A smooth operand is expanded as before.
+
+* Gates. DAESLV_molburger_elem (G), at tolerance 1e-10, against the rows with the indicator inputs: a prescribed
+  motion with the width from the ramps, 1.2e-14; the mesh equations with the integrals over the elements from the
+  ramps, and the width too, 9.3e-10 (eps = 5e-2) and 1.2e-9 (eps = 1e-2 under CLOSURE_GALERKIN), with one unknown
+  FEWER per element (179 for 189: the N integrals are no longer named as states); the model declared in x with J not
+  given, 2.3e-11. DAESLV_molmove (D): J not given under the method of lines against J given, 4.3e-11; the lumped row
+  `c = int x u dx` on a fixed and on a moving mesh. DAESLV_molmass (D): `( 1 + u_z^2 ) u_t` against the first-order
+  form where `q = u_z` is a state -- 1.1e-10 on one element; 9.7e-6 on 4 elements of 6 nodes, where the two differ
+  as discretisations (the derivative one-sided at an element boundary, the state continuous; 2.8e-4 under
+  CRONOS_GALERKIN, where the auxiliary of `u_zz` is one-sided and the declared `q` is not). DAESLV_molburger_move
+  (F): the ALE term written `x_t u_xi / x_xi`, refused until now, runs (4.5e-6 against the exact solution).
+* The integrals being algebraic unknowns or not is seen by the integrator: at tolerance 1e-8 the two declarations of
+  the mesh equations differ by 6e-8, at 1e-10 by 1e-9. Same scheme, different error control.
+* A statement of the 12 Nov entry below is struck: "a coefficient holding ... an integral or a point evaluation ...
+  is refused by name". It was never measured. The order reduction names an integral or a point evaluation as a
+  state before the coefficient is bound, and the model runs: `( 1 + int u^2 dz ) u_t` and `( 1 + u(0.5)^2 ) u_t`
+  against their divided forms, 1.6e-10 and 6.1e-11 (DAESLV_molmass (D), now gates). The refusal stays in
+  `_bind_at_node` for what reaches it.
+
+### Moving meshes under the method of lines: a first study
+
+* **Burgers' equation by the method of lines** (DAESLV_molburger, new): the MoL port of OCFE_Burger_fixed, against
+  the Cole-Hopf solution and OCFESLV. On 10 x 8 LGL at eps = 5e-2 MoL is within 8e-7 of the exact solution under
+  IC_STRONG and IC_TRACE; OCFESLV on the same spatial mesh converges to it as its time mesh is refined (2e-4 on 5 time
+  elements, 5e-7 on 40). The second-order and the conservative declarations give the same answer; IC_WEAK takes the
+  conservative one and refuses the others' non-constant convective coefficient by name. On the fixed mesh the error
+  grows from 8e-7 to 5e-3 between eps = 5e-2 and 1e-2 for both solvers, and eps = 1e-2 takes 40 uniform elements to
+  reach 1e-5.
+* **The same equation in moving-mesh coordinates** (DAESLV_molburger_move, new): the mesh map `x(t, xi)` declared as
+  a state with MMPDE5 and a smoothed arc-length monitor, in today's FFModel, the two evolution rows as one writes
+  them, `u_t - x_t q = eps q_xi / x_xi - u q` and `tau x_t = g_xi`. What it gates: the coordinates alone (a prescribed
+  motion: 2e-7); the solution kept to 1e-5 for tau from 100 to 1e-2; at eps = 1e-2 the moving mesh 8.6x closer to the
+  exact solution than the fixed one on the same 80 nodes; the three things the study first wrote around, below; the
+  sensitivities of `int u dx` and of the mesh displacement to eps and tau through the moving mesh (forward = central
+  difference to 1e-5, adjoint = forward to 1e-6); and what is refused by name -- the ALE term with `u_x` written as a
+  derivative, the mesh speed as an algebraic state, a consistent initialisation whose line search stalls. What
+  `--repro` shows and does not gate: the unsmoothed monitor (no integration for tau <= 1), the tangling of the
+  degree-7 mesh map at eps = 5e-3, and the adjoint of the substituted form, whose backward integration stops.
+
+* **Moving elements** (DAESLV_molburger_elem, new): a prototype in which only the element boundaries move --
+  breakpoints `s_k(t)` as lumped states, the map affine in each element, MMPDE5 differenced at the breakpoints on the
+  element's mean arc-length monitor smoothed over its neighbours. Declared in today's FFModel: the element width at a
+  node is a sum over indicator inputs on 2 nodes per element, the evolution row carries the rates of the lumped
+  breakpoints, the mesh rows read the field through integrals. On the same 80 nodes and over six end times from 0.25
+  to 0.5 it stays below the fixed mesh at eps = 5e-2, 125x below it at 2e-2 and, at eps = 1e-2, 770x below 10 fixed
+  elements and 36x below 20 (8.9e-5 against 6.9e-2 and 3.2e-3), with 189 unknowns where the field mesh map has 560.
+  The fixed 10 x 8 mesh's 5e-3 at eps = 1e-2, t = 0.5 -- the reference of DAESLV_molburger_move (C) -- is a placement:
+  the front is then at a breakpoint, and the same mesh is at 2e-2 to 7e-2 at the five earlier times.
+  **The interface row weighs its two sides as their rows are written.** With the evolution row written times the
+  element's width, a 50x smaller element cut into a uniform mesh leaves the error unchanged (7.5e-7); the fixed mesh
+  declared on those breakpoints, whose rows weigh the sides equally, is at 5.7e-6 (see `INTERFACE.ROW_WEIGHT`
+  below), and on moving elements at eps = 1e-2 the unweighted row lets a node-to-node error grow 25x between
+  t = 0.25 and 0.5. At eps = 5e-3 the run completes (the field map tangles) and 16 moving elements are below 40 fixed ones, but
+  the error grows 100x after the front has formed -- see the next entry; the unsmoothed monitor gives no usable mesh.
+
+* **Why the error grew on moving elements at eps = 5e-3, and that it is the fixed-mesh scheme's**
+  (DAESLV_molburger_elem (D), with an instrument: the growth rates of the semi-discrete system, the finite eigenvalues
+  of `-F_y v = lambda F_y' v` at the end of a solve). The system has ONE growing mode, of rate about 0.22 max |u_x| (20
+  at t = 0.25, where max |u_x| = 91): the top Legendre mode P7 of each element, alternating from one element to the
+  next (measured on the nodes: 1, 0.412, 0.324, 0.294, P7's values there). Its derivative vanishes at the interior LGL
+  nodes and cancels in the interface rows, so the auxiliary `q = u_x` does not see it and the diffusion never damps
+  it; where the solution is compressive the term `-u_x du` amplifies it. The same rate is found on the moving mesh
+  frozen (20.2) and on 40 fixed uniform elements (18.7), where the mode stays below the resolution error; on CGL nodes
+  (7.8 against 7.7 at eps = 1e-2: T7 there); none at eps = 5e-2. Equal interface weights double it (45). The three
+  declarations of the convective term -- `u q`, `(u^2/2)_x`, their split -- give one discretisation, to every digit.
+  Damped in each element by hand (`u_t = ... - kappa c_k P7`, `c_k` the mode's amplitude as a lumped state), the growing
+  mode is gone and 16 moving elements stay below 1e-5 over six times at eps = 5e-3 (1.7e-3 undamped; 40 fixed
+  elements: 3e-3), 24 below 3e-5 at eps = 2e-3. A diagnosis and a model-level cure; the library's own treatment of
+  that mode is open.
+
+### Interface plan: the Galerkin closure
+
+* **`INTERFACE.CLOSURE`** (new): `CLOSURE_COLLOCATION` (default: the plans as they were) or `CLOSURE_GALERKIN`, on
+  OCFESLV and under the method of lines. It is an option OF the impositions that keep continuity rows, not an
+  imposition: the closure says which continuity claims are made at an element boundary and which rows receive them;
+  `INTERFACE.IMPOSITION` says how they are imposed, as before. Read under IC_STRONG (the multipliers eliminated) and
+  under IC_TRACE (the multipliers kept as unknowns): the two give the same solution (measured: 2e-11 between them
+  under the method of lines, 1e-15 on OCFESLV). Refused by name under IC_WEAK, which has no continuity row to close.
+* **What it is.** A FIELD keeps one value at an element boundary, exactly, and its AUXILIARIES -- the first
+  derivatives an order reduction introduces -- keep their two one-sided values. The field's multiplier is received by
+  the rows that differentiate its auxiliaries (the balance rows), each with the reciprocal of its element's end-node
+  quadrature weight; eliminated, it leaves one row for the two copies at the face,
+  `w_l R_l + w_r R_r + c (a_r - a_l) = 0`: the two sides by their weights and the jump of the flux, `c` the row's
+  coefficient of the auxiliary's derivative. No strength to choose and no weighting option: on Gauss-Lobatto nodes it
+  is the spectral-element method with quadrature at the nodes.
+* **The LINK rule: which states are auxiliaries.** A state is an auxiliary when the row that defines it has the role
+  `EqnRole::LINK` and differentiates another state across the face. The rows `reduce_order()` writes are such rows: a
+  model declared with `OpP( OpP( u, x ), x )` needs nothing. A first-order form written by hand declares its
+  definition rows (`q - OpP( u, x ) = 0`) with the role LINK; declared INTERIOR, `q` is a field, it is made continuous,
+  and the closure is CLOSURE_COLLOCATION's with the widths as weights, digit for digit (gated). The state a LINK row
+  defines is the one named by `EqnOptions::defines`, else the one state the row is linear in without differentiating
+  it; a LINK row for which neither says is refused by name. Documented with `OCFEBASE::Options::Closure`,
+  `EqnRole::LINK` and `EqnOptions::defines`.
+* **The flux-condition rule: boundary conditions.** A BOUNDARY row on a face of a Lobatto direction that reads there
+  an auxiliary of that direction which a balance row differentiates -- a Neumann, Robin or Danckwerts condition,
+  written on the auxiliary or on the derivative of its parent -- is imposed the NATURAL way: its row becomes the
+  balance row at the boundary node, by that node's quadrature weight, with the condition's residual `B` in place of
+  the one-sided flux in the boundary term, `w_end R +- ( c / beta ) B = 0` (+ at the lower face, - at the upper),
+  `beta = dB/da`. The count of rows is unchanged; the field at that node becomes a differential unknown. Nothing is
+  asked of the model -- the balance row is the one declared on the interior, the condition the one declared on the
+  face -- and the same model runs under both closures. A condition that reads fields only (Dirichlet) stays a row of
+  its own. Refused by name: a condition that reads more than one such auxiliary; a condition with no balance row to
+  go to, or whose auxiliary it does not determine; a condition declared where its balance row is collocated too.
+  Under the method of lines `IMPOSITION.NEUMANN_NODE`, a choice between two collocated
+  treatments of that node, is not read for a condition imposed the natural way (same digits either way; under
+  CLOSURE_COLLOCATION, NEUMANN_DIFFERENTIAL has 6.9e-4, 1.1e-5 and 2.1e-7 on the problem of the table below, where
+  NEUMANN_ALGEBRAIC has 5.4e-4, 6.2e-6 and 8.7e-8).
+* **The node rule: edges and corners, in any number of space directions.** The elements are tensor products, and on
+  the interior of a face the row above is the row of every node (the weights of the directions along the face divide
+  out). Where several faces pass through a node the masks of a collocated model give the node to ONE of their
+  conditions; the natural form does not go by the masks. A node on a face whose condition for the balance row is
+  essential (Dirichlet) is that condition's, whichever condition the masks gave it to. Otherwise the node's row is
+  the balance row with the flux condition of EVERY face through it, `R + sum_faces +- ( c / beta ) B / w_end = 0`,
+  each with the end weight normal to its own face, the conditions read at the node whether or not they were declared
+  there. The declared row is replaced by one row per set of nodes (the interior of the face, each edge, each corner)
+  where these differ. Refused by name: a flux condition declared on an edge or a corner alone. Convection-diffusion
+  on the unit square and cube (D = 0.02, U = (1.3, 0.7, 0.4), manufactured), Robin on x = 0, Neumann on the lower
+  faces of y and z, Dirichlet on the upper faces, declared as a collocated model would; max nodal error at t = 0.5,
+  the method of lines; the Galerkin numbers are those of an emulator of the scheme, written first, to every digit
+  shown:
+
+  | elements x nodes | CLOSURE_COLLOCATION | CLOSURE_GALERKIN | CLOSURE_GALERKIN, Dirichlet on every face |
+  |---|---|---|---|
+  | 2-D, 2 x 2 of 5 x 5 | 6.5e-2 | 5.636e-2 | 1.312e-2 |
+  | 4 x 4 of 5 x 5 | 4.5e-3 | 9.209e-4 | 3.621e-4 |
+  | 3 x 3 of 6 x 6 | 3.9e-3 | 1.189e-4 | 1.769e-4 |
+  | 3-D, 2 x 2 x 2 of 4 x 4 x 4 | does not set up (structural index > 1) | 1.003e-1 | 1.275e-1 |
+
+  On OCFESLV (10 x 4 Radau nodes in t) 4 x 4 gives 9.208e-4; IC_TRACE gives IC_STRONG's values to 3e-11. With the
+  corners left to the masks the emulator has 8.5e-5 for 7.1e-6 on 8 x 8 elements, and a growing mode on 2 x 2: the
+  corner between the two flux faces then carries one of its two conditions.
+* **Where the faces of several directions meet inside the domain** (four elements in 2-D, eight in 3-D) the copies of
+  a balance row are summed by the products of their weights, with the flux jump of each face. The plan's corner rule
+  -- which drops the continuity claims that are redundant there -- had dropped an auxiliary's claim and, with it, one
+  of the four flux jumps: 5.16e-4 for 3.62e-4 on the 4 x 4 mesh above with Dirichlet conditions, found against the
+  emulator. The jump is a term of the node's row, not a condition: the auxiliaries' edges are now kept there.
+* **Why.** CLOSURE_COLLOCATION makes the auxiliary continuous too and sums its definition rows, and the top Legendre
+  mode of each element is then invisible to `q = u_x`: on Burgers the semi-discrete system has a growing mode of rate
+  about 0.22 max|u_x| (above). Under CLOSURE_GALERKIN it is not there: on 40 fixed elements at eps = 5e-3 the largest
+  growth rate goes from +18.7 to 0.0. Measured against exact solutions, the numbers an emulator of the scheme gave
+  before it was in the library:
+
+  | max nodal error | CLOSURE_COLLOCATION | CLOSURE_GALERKIN |
+  |---|---|---|
+  | Burgers, 8 Lobatto nodes: eps = 5e-2, 10 elements, t = 0.5 (MoL) | 7.8e-7 | 2.3e-9 |
+  | the same with an element of width 0.002 cut in | 5.7e-6 (7.8e-7 with ROW_WEIGHT_WIDTH) | 2.3e-9 |
+  | the same on OCFESLV, 40 x 6 Radau nodes in t | 7.8e-7 | 2.1e-9 |
+  | eps = 1e-2, 20 elements, six end times | 3.2e-3 | 1.3e-4 |
+  | eps = 1e-2, 40 elements | 2.8e-5 | 3.1e-7 |
+  | eps = 5e-3, 80 elements | 6.1e-5 | 3.5e-7 |
+  | eps = 1e-2, 10 MOVING elements (DAESLV_molburger_elem) | 8.9e-5 | 2.3e-6 |
+  | eps = 5e-3, 16 moving elements, nothing damped | 1.7e-3 (1e-5 with the mode damped) | 1.2e-6 |
+  | Convection-diffusion (U = 1.3, D = 0.02), 6 nodes, Robin inlet, Neumann outlet: 3 elements (MoL) | 5.4e-4 | 9.8e-5 |
+  | 6 elements (the same on OCFESLV, 40 x 6 in t) | 6.2e-6 | 9.2e-7 |
+  | 12 elements | 8.7e-8 | 8.5e-9 |
+  | the same with Dirichlet ends, 3 / 6 / 12 elements | 2.1e-4 / 5.2e-6 / 7.2e-8 | 1.9e-4 / 1.3e-6 / 9.4e-9 |
+
+  The flux conditions cost nothing against Dirichlet ends. At a Neumann outlet the value itself gains most:
+  DAESLV_molsat's rod (degree 4, 12 elements, `u_z = 0` at the outlet, the outlet value and the integral against the
+  closed form) goes from 5.0e-8 to 7.3e-12 under `CRONOS_GALERKIN=1`, its Peclet-10 column on 6 elements from 1.5e-5
+  to 2.7e-10 (one mesh each: the rate is not measured). With the conditions left collocated under the closure the
+  three numbers were 5.1e-4, 7.6e-6 and 1.4e-7: no gain, which is why the rule is part of the closure. The unknown
+  count is CLOSURE_COLLOCATION's. On moving elements the weights are those of the reference elements and the metric
+  is in the rows, so the widths of the moment weigh the two sides with no option of the plan involved.
+* **The coefficient of the flux jump** is taken from the row, `d(row)/d(d_x a)`. A constant is used as it is. An
+  expression -- `D(u)` in `D(u)*OpP( OpP( u, x ), x )`, a parameter -- is evaluated at the face's node on the row's
+  element, by the evaluation that gave the row; in divergence form, `OpP( D(u)*OpP( u, x ), x )`, the order reduction
+  makes the flux the auxiliary and the coefficient is 1. A nonlinear diffusion with a manufactured solution, 4
+  elements of 6 nodes: 7.1e-7 in divergence form (CLOSURE_COLLOCATION 1.4e-5), 1.0e-8 written `D u_xx + D' u_x^2`
+  (5.1e-7).
+* **What it covers.** Directions whose elements have Gauss-Lobatto nodes (and, since 24 Nov, Chebyshev-Gauss-Lobatto
+  nodes: the section above); elsewhere -- OCFESLV's time direction, on Radau nodes -- the plan is
+  CLOSURE_COLLOCATION's. Refused at setup, by name: an auxiliary along a direction whose elements have no node at
+  each end; an auxiliary that another definition row differentiates (an operator of order three or more); a
+  coefficient that is not a constant in a row that also holds an integral or a point evaluation; a LINK row that does
+  not say which state it defines.
+* **What it costs: an auxiliary read at a face.** Under the closure an auxiliary at an element boundary is a
+  one-sided derivative, less accurate there than the continuous one. OCFE_PDE20f under `CRONOS_GALERKIN=1`: the
+  field's error goes from 4.5e-6, 4.8e-6 and 3.9e-6 to 1.8e-6, 1.8e-6 and 1.4e-6 on its three models; a state
+  defined algebraically as `u_z` (model C) goes from 4.3e-5 to 1.5e-4, and that model's IC_STRONG cells leave their
+  tolerance on it. The fields are what the closure improves.
+* **Measured, not gated.** The 2-D heat equation of DAESLV_molgate on Lobatto nodes (5 x 5 per element): 1.4e-4 on
+  4 x 4 elements and 1.4e-5 on 6 x 6, where CLOSURE_COLLOCATION has 1.4e-3 and 3.3e-4 (3.0e-4 and 7.0e-5 before the
+  flux jump was restored where four elements meet). The convection-diffusion problem above on 8 x 8 elements of
+  5 x 5 nodes: 7.11e-6 with the flux conditions (the emulator: 7.115e-6); in 3-D on 2 x 2 x 2 elements of 5 x 5 x 5
+  nodes: 5.653e-2, the emulator's.
+* **A transition whose data jump across element boundaries** (DAESLV_moltime (H2): `u(tau+) = u(tau-) + w(z)`, `w`
+  on 2 nodes per element) is not conservative under CLOSURE_GALERKIN: the face's value takes the increment of ONE
+  side (the copy that is the differential unknown), where the closure's own mass row asks for the weighted mean of
+  the two. Value off by 1.9e-3 there, and the sensitivities to the two face values of `w` by 10 % each way; with `w`
+  continuous, 4.5e-6. CLOSURE_COLLOCATION applies the transition at the same nodes and does not show it: there the
+  six sensitivities are all h/2 to 2e-4, so the face's own value carries no weight in what it conserves (an inference
+  from those numbers). Not changed here.
+* `CRONOS_GALERKIN=1` makes every plan asked for IC_STRONG or IC_TRACE take the closure, for a sweep of drivers
+  without editing them (doc/ENVIRONMENT.md). Plans under CLOSURE_COLLOCATION are unchanged: the DAESLV method-of-lines drivers
+  and the OCFESLV drivers swept give the same output, line for line.
+* Gates: DAESLV_molburger (E), on both solvers -- the emulator's numbers, the LINK rule, the two forms of the
+  nonlinear diffusion, three of the four refusals (the integral case is not gated: an integral over the whole domain
+  is a lumped state by the time the row is evaluated, and such a row is taken); (F), the flux conditions against the
+  emulator on both solvers, IC_TRACE against IC_STRONG, the refusal under IC_WEAK; DAESLV_molburger_elem (E), the
+  growth rates and the moving elements; DAESLV_molnatural (new), two and three space directions against the
+  emulator -- the closure where four and eight elements meet, the node rule on both solvers and under IC_TRACE, the
+  refusal.
+
+### Interface plan: elements that differ in width
+
+* **`INTERFACE.ROW_WEIGHT`** (new; `ROW_WEIGHT_EQUAL`, the default and today's behaviour, or `ROW_WEIGHT_WIDTH`),
+  for IC_STRONG and IC_TRACE on OCFESLV and under the method of lines. An interface multiplier enters the two
+  collocation rows at a face, and eliminating it leaves one row: their combination. With the same coefficient in both
+  it is their plain sum; with each coefficient divided by the receiving element's width it is `h_l R_l + h_r R_r`, the
+  weighting of a Galerkin element. On Burgers at eps = 5e-2, 10 x 8 LGL with an element of width 0.002 cut in at
+  x = 0.4 -- a refinement -- the error goes from 7.8e-7 to 5.7e-6 with equal weights and stays at 7.7e-7 with the
+  widths (OCFESLV on 40 time elements: 1.2e-6, 6.1e-6, 1.2e-6). On a domain declared with uniform elements the factor
+  is exactly 1 and no digit changes. `CRONOS_ROW_WEIGHT = WIDTH | EQUAL` forces the option for a corpus-wide
+  comparison (doc/ENVIRONMENT.md). The default is left at EQUAL until that comparison is run. Gates:
+  DAESLV_molburger (D), both solvers; DAESLV_molburger_elem (A), where the fixed mesh under WIDTH is the frozen
+  moving-element system node by node.
+
+### Method of lines: what the moving mesh needed
+
+* **A mass coefficient that is not a number** -- `M( z, u, q, p ) u_t = R`, the coefficient reading a coordinate, an
+  input, the row's own state or an algebraic one -- was refused ("this hand-over takes constant mass coefficients
+  only"). It is now composed at the row's node, as an INITIAL row is: the fields it reads are their unknowns there,
+  an input its value there (its interpolant, for an input on its own collocation), and the integrator takes
+  `M( x ) x_t + R = 0` as it takes any DAE. At an interface the row is the sum of the two sides' rows (the fold of the
+  exact elimination), each side's coefficient at its own node. A coefficient holding a derivative, an integral or a
+  point evaluation has no value at a node and is refused by name, with the remedy: name the term as an algebraic
+  state (superseded 14 Nov: a first derivative is taken through the element's nodes, and an integral or a point
+  evaluation never reached the refusal -- see "quantities of one element" above). A model with constant coefficients
+  is built as before. `OCFEMOL::t_MassEntry::coeff` is now the constant part and `terms` the rest; `OCFEMOL::mass_expression` composes an entry. Gate: DAESLV_molmass (new) -- each form
+  against the same model divided by its coefficient, to 1e-9 where the coefficient is continuous across interfaces;
+  a capacity that jumps at an interface, where the two are different discretisations converging to one limit (the
+  undivided one from 2 elements on); forward, adjoint and central-difference gradients.
+* **An INITIAL row reading two differential states** -- `u(0, xi) = u0( x )`, the mesh map `x` a state -- was taken as
+  an initial condition of each, and the consistent initialisation was not square (207 initial rows for 138
+  differential unknowns). It is the condition of the state it closes (the one it is affine in), the attribution
+  OCFESLV's marching uses. A row reading one differential state is unaffected. Gate: DAESLV_molburger_move (D), an
+  initial mesh that is not uniform.
+
+### DAESLV, ODESLV: the consistent initialisation
+
+* **Convergence to the round-off of the rows.** A residual cannot be driven below the rounding of the terms it
+  cancels, about `eps sum_j |J_ij| |y_j|` for row i. A row carrying large terms -- one divided by a small time
+  constant -- has that floor above the absolute `FTOL`; KINSOL then reached the root to the last bit and reported a
+  line-search failure (-5; `|F|` = 2.4e-10 to 2.5e-8 for `FTOL` = 1e-10). A point where every row is below `FTOL` or
+  within 10x of its floor is now the root. Only an iteration that gave up -- the line search, the iteration or step
+  bounds -- is tested, so only what was a failure is concerned. Gate: DAESLV_molburger_move (D), the row divided by
+  tau = 1e-3 against the row multiplied by it.
+* **A stall far from a root is a failure.** An iteration that ran out of steps, or whose step fell below the step
+  tolerance, was reported as the rank-deficiency diagnosis ("accurate only to about sqrt(FTOL)") whatever its
+  residual, and the integrator started from that point: `|F|` = 41 after 200 iterations on the moving mesh, then
+  "IDASolve to the stage boundary failed". The diagnosis now requires a residual no larger than `sqrt(FTOL)`; beyond
+  it the solve fails, and says so with the residual and, under the line search, that plain Newton
+  (`INITIAL.KIN.LINESEARCH = false`) may converge -- it does on that model. Gate: DAESLV_molburger_move (F).
+* **DAESLV took `SOLVE.ASAINTERP` as HERMITE whatever it was set to.** The option is passed to IDAS. Gate:
+  DAESLV_molmass (C).
+
 ## 5.2.0 (2026-11-12)
 
 ### Results that change from 5.1.0

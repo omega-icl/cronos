@@ -2028,7 +2028,7 @@ DAESLV_IDAS::solve
       }
       _asaCur = 0;
       if( !ok ) break;
-      if( IDAAdjInit( mem, (int)options.SOLVE.ASACHKPT, IDA_HERMITE ) != IDA_SUCCESS ){
+      if( IDAAdjInit( mem, (int)options.SOLVE.ASACHKPT, (int)options.SOLVE.ASAINTERP ) != IDA_SUCCESS ){
         ok = false; why = "IDAAdjInit"; break; }
     }
     for( size_t sg = 0; sg < _ns && ok; ++sg ){

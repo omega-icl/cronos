@@ -35,7 +35,10 @@ public:
   : public OCFEBASE::Options
   {
     //! @brief What a Neumann/Robin (flux) boundary node is in the semi-discrete DAE.  After order reduction the node
-    //! holds the field u and its spatial derivative D, and needs two rows.
+    //! holds the field u and its spatial derivative D, and needs two rows.  A choice between two COLLOCATED treatments:
+    //! a flux condition that INTERFACE.CLOSURE = CLOSURE_GALERKIN imposes the natural way (OCFEBASE::Options::Closure,
+    //! the flux-condition rule) is neither, and this option is not read for it -- the node then holds the LINK row and
+    //! the balance row with the condition in it, and u there is differential.
     // NEUMANN_ALGEBRAIC is OCFESLV's rule (leg 1 and leg 3 of DAESLV_molgate are then the same discrete system);
     // NEUMANN_DIFFERENTIAL is more accurate on the rod (2.3e-4 vs 7.0e-4 at 3x5) and differs from OCFESLV at that
     // node by spatial error.  Default NEUMANN_ALGEBRAIC (decision 31 Oct 2026: the exactness gate first).
@@ -131,11 +134,38 @@ public:
   //! @brief The INITIAL rows set aside as the Ini stream (working model, order-reduced), by equation index.
   std::vector<t_Eqn> const& ini_rows() const { return _iniEqn; }
 
+  //! @brief A state-dependent part of a mass entry: @p factor times the model expression @p coeff AT A NODE -- the
+  //! fields it reads are their unknowns there (@p cols), an input its value there (@p icols: a combination of its
+  //! slots), the coordinates the node's (@p coord).  A row's own coefficient is one term with factor 1 at the row's
+  //! node; a pivot row the exact interface elimination folded into the row is one with minus its fold coefficient, at
+  //! the pivot's node.
+  //! A DERIVATIVE in the expression -- of the map of a moving direction, of a field in an ALE term, of a hat function
+  //! of the coordinate -- has no value from the unknowns at one node, and has one from those of the node's ELEMENT: it
+  //! is the operand at each node of the element along the direction, by the weights of the differentiation matrix
+  //! there (@p deriv: the variable that stands for it in @p coeff, the weights, the operand bound at each node; an
+  //! operand may hold a derivative in turn).  One-sided at an element boundary, as the row itself is.
+  struct t_MassTerm
+  {
+    double factor = 1.;
+    FFVar  coeff;                                       //!< in the model's variables (and those of @p deriv)
+    std::vector< std::pair<FFVar,size_t> > cols;        //!< (field, column of its value at the node)
+    std::vector< std::pair< FFVar, std::vector< std::pair<size_t,double> > > > icols;   //!< (input, its slots and weights)
+    std::vector< std::pair<FFVar,double> > coord;       //!< (direction, coordinate of the node)
+    struct t_Deriv;
+    std::vector<t_Deriv> deriv;                         //!< the derivatives @p coeff holds, each through its element's nodes
+  };
+  struct t_MassTerm::t_Deriv
+  {
+    FFVar var;                                          //!< stands for the derivative in the term's @p coeff
+    std::vector<double> w;                              //!< the weights of the operand's nodal values
+    std::vector<t_MassTerm> at;                         //!< the operand, bound at each node of the element (factor unused)
+  };
   //! @brief One entry of Mc, the mass matrix of the semi-discrete DAE  Mc(xc) d_t xc = Rc(t, xc): row @p row of Rc
-  //! carries the derivative of unknown @p col with coefficient @p coeff -- a DAG expression in the model's variables,
-  //! to be evaluated at the row's node (pointwise: Mc is block-diagonal over nodes).  Phase 3 records the structure
-  //! and the expressions; the hand-over (phase 5) evaluates them.
-  struct t_MassEntry { size_t row; size_t col; FFVar coeff; };
+  //! carries the derivative of unknown @p col with the coefficient  @p coeff + sum of @p terms  -- @p coeff the
+  //! CONSTANT part (a number; all there is for a model with constant mass), @p terms the state-dependent parts, each
+  //! a model expression at a node (pointwise: Mc is block-diagonal over nodes).  mass_expression() composes the entry
+  //! in an integrator's variables.
+  struct t_MassEntry { size_t row; size_t col; FFVar coeff; std::vector<t_MassTerm> terms; };
   //! @brief Mc's entries, in row order (valid after setup).
   std::vector<t_MassEntry> const& mass() const { return _mass; }
   //! @brief Whether unknown @p col is differential (some row carries its d_t): the integrator's id vector.
@@ -371,23 +401,25 @@ public:
     const
     {
       auto const& e = _iniStream.at( k );
-      std::vector<FFVar> vars, vals;
-      for( auto const& [y, c] : e.cols ){ vars.push_back( y ); vals.push_back( xc.at( c ) ); }
-      for( auto const& [w, comb] : e.icols ){
-        FFVar v( 0. );
-        for( auto const& [c, a] : comb ){
-          if( c >= uc.size() ) throw std::invalid_argument( "OCFEMOL::initial_expression ** an INITIAL row reads the input "
-                                                           + w.name() + ": its variables must be given (uc)" );
-          v = ( comb.size() == 1 && a == 1. )? uc[c]: v + a*uc[c];      // the field's collocation: the slot itself
-        }
-        vars.push_back( w );  vals.push_back( v );
+      return _pointwise( _iniEqn[e.row].var, e.cols, e.icols, e.coord, xc, t, uc, "initial_expression ** an INITIAL row" );
+    }
+
+  //! @brief The coefficient of mass entry @p m as an ORDINARY scalar expression in the DAG of @p xc: its constant
+  //! part plus each state-dependent term composed at its node, as initial_expression composes an INITIAL row -- for
+  //! the ALE term  x_t u_x  of a moving mesh, minus the unknown of u_x at the row's node.  A constant entry is its
+  //! number.  @p uc as in initial_expression.
+  FFVar mass_expression
+    ( t_MassEntry const& m, std::vector<FFVar> const& xc, FFVar const& t, std::vector<FFVar> const& uc = {} )
+    const
+    {
+      double const c0 = m.coeff.num().val();
+      FFVar v( c0 );  bool first = ( c0 == 0. );
+      for( auto const& T : m.terms ){
+        FFVar const p = _pointwise_term( T, xc, t, uc, "mass_expression ** a mass coefficient" );
+        FFVar const q = T.factor == 1.? p: T.factor * p;
+        if( first ){ v = q;  first = false; } else v = v + q;
       }
-      for( auto const& [d, z] : e.coord ){ vars.push_back( d ); vals.push_back( FFVar( z ) ); }
-      if( _evolution_dom_set ){ vars.push_back( _evolution_dom_var ); vals.push_back( t ); }
-      for( size_t i = 0; i < _vCst.size() && i < _vCstVal.size(); ++i ){ vars.push_back( _vCst[i] ); vals.push_back( FFVar( _vCstVal[i] ) ); }
-      std::vector<FFVar> out( 1 );
-      _dag->eval( std::vector<FFVar>{ _iniEqn[e.row].var }, out, vars, vals );
-      return out[0];
+      return v;
     }
 
   //! @brief Transitions are taken (MoL 6c): registered into the working model by FFModel::setup like the rows, and
@@ -727,8 +759,64 @@ protected:
 
   //! @brief Mc from the two halves of the row provenance: row r is equation k at node n, and k has mass entries
   //! (field i, coefficient) -> Mc[r, column of field i at n] = coefficient.  Fills _mass, _colDiff, _rowAlg.
-  void _build_mass
+  bool _build_mass
     ();
+
+  //! @brief Bind the pointwise model expression @p expr at the node @p rec of a row: every field it reads to its
+  //! column there (_column_of, in the full numbering), every input to its value there (a lumped one its slot, one
+  //! distributed over directions of the row its interpolant: _input_at_node), the row's directions to the node's
+  //! coordinates.  False with @p why naming what has no value at a node: a field or an input over a direction the row
+  //! does not span, or a spatial operator in @p expr (a derivative, an integral, a point evaluation).
+  bool _bind_at_node
+    ( FFVar const& expr, t_RowNode const& rec, t_MassTerm& T, std::string& why )
+    const;
+
+  //! @brief The model expression @p expr composed at a node, in the DAG of @p xc: the fields as their columns, the
+  //! inputs as the combinations of their slots in @p uc, the coordinates and the model's constants by value, the
+  //! evolution variable as @p t.  An input read with no @p uc given is refused (std::invalid_argument), never bound
+  //! to zero.  What initial_expression and mass_expression share.
+  FFVar _pointwise
+    ( FFVar const& expr, std::vector< std::pair<FFVar,size_t> > const& cols,
+      std::vector< std::pair< FFVar, std::vector< std::pair<size_t,double> > > > const& icols,
+      std::vector< std::pair<FFVar,double> > const& coord, std::vector<FFVar> const& xc, FFVar const& t,
+      std::vector<FFVar> const& uc, char const* who, std::vector< std::pair<FFVar,FFVar> > const* more = nullptr )
+    const
+    {
+      std::vector<FFVar> vars, vals;
+      if( more ) for( auto const& [v, val] : *more ){ vars.push_back( v ); vals.push_back( val ); }
+      for( auto const& [y, c] : cols ){ vars.push_back( y ); vals.push_back( xc.at( c ) ); }
+      for( auto const& [w, comb] : icols ){
+        FFVar v( 0. );
+        for( auto const& [c, a] : comb ){
+          if( c >= uc.size() ) throw std::invalid_argument( std::string( "OCFEMOL::" ) + who + " reads the input "
+                                                           + w.name() + ": its variables must be given (uc)" );
+          v = ( comb.size() == 1 && a == 1. )? uc[c]: v + a*uc[c];      // the field's collocation: the slot itself
+        }
+        vars.push_back( w );  vals.push_back( v );
+      }
+      for( auto const& [d, z] : coord ){ vars.push_back( d ); vals.push_back( FFVar( z ) ); }
+      if( _evolution_dom_set ){ vars.push_back( _evolution_dom_var ); vals.push_back( t ); }
+      for( size_t i = 0; i < _vCst.size() && i < _vCstVal.size(); ++i ){ vars.push_back( _vCst[i] ); vals.push_back( FFVar( _vCstVal[i] ) ); }
+      std::vector<FFVar> out( 1 );
+      _dag->eval( std::vector<FFVar>{ expr }, out, vars, vals );
+      return out[0];
+    }
+
+  //! @brief A term composed at its node: _pointwise, with each derivative the term holds (t_MassTerm::deriv) as the
+  //! combination of its operand composed at the nodes of the element.
+  FFVar _pointwise_term
+    ( t_MassTerm const& T, std::vector<FFVar> const& xc, FFVar const& t, std::vector<FFVar> const& uc, char const* who )
+    const
+    {
+      if( T.deriv.empty() ) return _pointwise( T.coeff, T.cols, T.icols, T.coord, xc, t, uc, who );
+      std::vector< std::pair<FFVar,FFVar> > more;
+      for( auto const& D : T.deriv ){
+        FFVar v( 0. );
+        for( size_t j = 0; j < D.at.size(); ++j ){ if( D.w[j] == 0. ) continue;  v = v + D.w[j] * _pointwise_term( D.at[j], xc, t, uc, who ); }
+        more.emplace_back( D.var, v );
+      }
+      return _pointwise( T.coeff, T.cols, T.icols, T.coord, xc, t, uc, who, &more );
+    }
 
   //! @brief Section 2.1 step 5, node-level: for every field, every node: a differential unknown needs an INITIAL row
   //! of its field covering the node (the Ini stream); an INITIAL row at an algebraic node is dropped, its value to be
@@ -768,7 +856,7 @@ OCFEMOL::_on_model_discretise
   // 1. the peel on the WORKING model (order-reduced), roles resolved by now -- WITH the structural-index hook: the
   //    decomposition reads _mEqn, _mVar and the DAG only, by the equations' block ids (0 unless the model set them),
   //    so it runs here, on the full (t, z) model, before t is taken out.  An index above 1 along t refuses (phase 8).
-  bool const peeled = _peel_evolution( t, _peel, false, true );
+  bool peeled = _peel_evolution( t, _peel, false, true );
 
   // 1b. FFModel's classification of the FULL (t, z) model -- the layout and the classifier OCFESLV runs on the same
   //     model -- recorded as what the model IS.  (The plan's classification, later, is of the spatial operator at
@@ -779,6 +867,12 @@ OCFEMOL::_on_model_discretise
   for( auto const& [bid, ty] : _shape.model_class )
     _disp( 1 ) << "OCFEMOL::setup [mol] model along " << t << ", block " << bid << ": " << pde_type_name( ty )
                << "  (the classification that follows is of the spatial operator at fixed " << t << ", which is what the plan collocates)\n";
+
+  // 1c. CLOSURE_GALERKIN: the flux conditions imposed the natural way are rewritten on the full model -- the boundary
+  //     row becomes the balance row at its face, with its d_t term -- and t is peeled again
+  { size_t nflux = 0;
+    if( !_natural_flux_conditions( nflux ) ){ _setupStatus = SetupStatus::INCONSISTENT_MODEL;  return false; }
+    if( nflux ) peeled = _peel_evolution( t, _peel, false, true ); }
 
   if( !peeled ){
     bool reduced = false;
@@ -881,7 +975,11 @@ OCFEMOL::_on_model_ready
 
   _build_column_map();
   _build_input_layout();
-  _build_mass();
+  if( !_build_mass() ){
+    std::cerr << "OCFEMOL::setup ** " << _setupError << std::endl;
+    _setupStatus = SetupStatus::INCONSISTENT_MODEL;
+    return false;
+  }
   if( !_build_jacobian_pattern() ){
     std::cerr << "OCFEMOL::setup ** the Jacobian pattern of Rc could not be built" << std::endl;
     _setupStatus = SetupStatus::INCONSISTENT_MODEL;
@@ -1002,10 +1100,20 @@ OCFEMOL::_eliminate_multipliers
   for( size_t r = 0; r < m; ++r ){ if( dropRow[r] ) continue;  size_t const rt = find( ufr, r );  if( numR[rt] == npos ) numR[rt] = _nsM++;  _nsRow[r] = numR[rt]; }
   _nsTau = _nTraceVar - eliminated;
   // the stored structures, in the reduced numbering
-  { std::map< std::pair<size_t,size_t>, FFVar > acc;
-    for( auto const& e : _mass ){ size_t const rr = _nsRow[e.row], cc = _nsCol[e.col];  if( rr == npos || cc == npos ) continue;
-      auto it = acc.find( { rr, cc } );  if( it == acc.end() ) acc.emplace( std::make_pair( rr, cc ), e.coeff );  else it->second = it->second + e.coeff; }
-    _mass.clear();  for( auto const& [k, v] : acc ){ t_MassEntry e;  e.row = k.first;  e.col = k.second;  e.coeff = v;  _mass.push_back( e ); } }
+  { std::map< std::pair<size_t,size_t>, t_MassEntry > acc;        // constant parts add as numbers, terms are gathered
+    for( auto& e : _mass ){ size_t const rr = _nsRow[e.row], cc = _nsCol[e.col];  if( rr == npos || cc == npos ) continue;
+      std::function<bool(t_MassTerm&)> renumber = [&]( t_MassTerm& T ){
+        for( auto& [y, c] : T.cols ){
+          if( _nsCol[c] == npos ){ why = "a mass coefficient reads " + y.name() + " at an eliminated unknown";  return false; }
+          c = _nsCol[c]; }
+        for( auto& D : T.deriv ) for( auto& S : D.at ) if( !renumber( S ) ) return false;
+        return true; };
+      for( auto& T : e.terms ) if( !renumber( T ) ) return false;
+      auto it = acc.find( { rr, cc } );
+      if( it == acc.end() ){ e.row = rr;  e.col = cc;  acc.emplace( std::make_pair( rr, cc ), std::move( e ) );  continue; }
+      it->second.coeff = FFVar( it->second.coeff.num().val() + e.coeff.num().val() );
+      for( auto& T : e.terms ) it->second.terms.push_back( std::move( T ) ); }
+    _mass.clear();  for( auto& [k, e] : acc ) if( e.coeff.num().val() != 0. || !e.terms.empty() ) _mass.push_back( std::move( e ) ); }
   { std::vector<bool> cd( _nsN, false ), ra( _nsM, true );
     for( size_t c = 0; c < n; ++c ) if( _nsCol[c] != npos && _colDiff[c] ) cd[ _nsCol[c] ] = true;
     for( size_t r = 0; r < m; ++r ) if( _nsRow[r] != npos && !_rowAlg[r] ) ra[ _nsRow[r] ] = false;
@@ -1577,7 +1685,7 @@ OCFEMOL::_build_input_layout
   }
 }
 
-inline void
+inline bool
 OCFEMOL::_build_mass
 ()
 {
@@ -1619,37 +1727,149 @@ OCFEMOL::_build_mass
   size_t n_folded = 0;
   for( size_t r = 0; r < nrow; ++r ){
     int const k = _rowEqnNdx[r];
-    std::map<size_t,FFVar> row;                                     // column -> coefficient (merged)
-    // merge: two CONSTANT coefficients are added as numbers -- the sum of two constant FFVars is a DAG node, not a constant
-    auto add = [&]( size_t col, FFVar const& c ){
-      auto it = row.find( col );
-      if( it == row.end() ){ row.emplace( col, c ); return; }
-      if( it->second.cst() && c.cst() ) it->second = FFVar( it->second.num().val() + c.num().val() );   // a plain constant: no DAG needed
-      else                              it->second = it->second + c; };
+    // column -> the entry, merged: constant coefficients add as numbers (the sum of two constant FFVars is a DAG node,
+    // not a constant); a state-dependent one is a term of its own, bound at ITS node -- the row's for the row's own
+    // coefficient, the pivot's for a folded one
+    std::map<size_t,t_MassEntry> row;
+    bool ok = true;
+    auto add = [&]( size_t col, double const factor, FFVar const& c, t_RowNode const& at ){
+      auto& e = row.try_emplace( col, t_MassEntry{ r, col, FFVar( 0. ), {} } ).first->second;
+      if( c.cst() ){ e.coeff = FFVar( e.coeff.num().val() + factor * c.num().val() );  return; }
+      t_MassTerm T;  T.factor = factor;  T.coeff = c;  std::string why;
+      if( !_bind_at_node( c, at, T, why ) ){
+        if( ok ){ FFVar fld;  double ref = 0.;
+          _setupError = "the mass coefficient of " + ( column_field( col, fld, ref )? "d_t " + fld.name(): "column " + std::to_string( col ) )
+                      + " in equation #" + std::to_string( k ) + " has no value at a node: " + why; }
+        ok = false;  return; }
+      e.terms.push_back( std::move( T ) ); };
     if( k >= 0 && (size_t)k < _massByEqn.size() )
-      for( auto const& [i, coeff] : _massByEqn[k] ){ size_t col = 0; if( _column_of( _peel.states[i], _rowNode[r], col ) ) add( col, coeff ); }
+      for( auto const& [i, coeff] : _massByEqn[k] ){ size_t col = 0; if( _column_of( _peel.states[i], _rowNode[r], col ) ) add( col, 1., coeff, _rowNode[r] ); }
     if( r < _rowFold.size() )
       for( auto const& f : _rowFold[r] ){
         if( f.eqn < 0 || (size_t)f.eqn >= _massByEqn.size() ) continue;
         for( auto const& [i, coeff] : _massByEqn[f.eqn] ){
-          FFVar fc;  if( coeff.cst() ) fc = FFVar( -f.coeff * coeff.num().val() );  else fc = -f.coeff * coeff;
           size_t col = 0, pcol = 0;
           bool const has_pcol = _column_of( _peel.states[i], f.node, pcol );
           bool const onto_receiver = k >= 0 && has_pcol && pcol < own_diff.size() && !own_diff[pcol]
                                   && same_point( f.node, _rowNode[r] ) && _column_of( _peel.states[i], _rowNode[r], col );
-          if( onto_receiver ){ add( col, fc ); ++n_folded; }
-          else if( has_pcol ){ add( pcol, fc ); ++n_folded; }
+          if( onto_receiver ){ add( col, -f.coeff, coeff, f.node ); ++n_folded; }
+          else if( has_pcol ){ add( pcol, -f.coeff, coeff, f.node ); ++n_folded; }
         }
       }
-    for( auto const& [col, c] : row ){
-      if( c.cst() && c.num().val() == 0. ) continue;
-      _mass.push_back({ r, col, c });
+    if( !ok ) return false;
+    for( auto& [col, e] : row ){
+      if( e.terms.empty() && e.coeff.num().val() == 0. ) continue;
+      _mass.push_back( std::move( e ) );
       if( col < _colDiff.size() ) _colDiff[col] = true;
       _rowAlg[r] = false;
     }
   }
   if( n_folded ) _disp( 1 ) << "OCFEMOL::setup [mol] Mc: " << n_folded << " mass entr" << ( n_folded == 1? "y": "ies" )
                             << " folded from rows the exact interface elimination dropped\n";
+  return true;
+}
+
+inline bool
+OCFEMOL::_bind_at_node
+( FFVar const& expr, t_RowNode const& rec, t_MassTerm& T, std::string& why )
+const
+{
+  T.cols.clear();  T.icols.clear();  T.coord.clear();  T.deriv.clear();
+  // A coefficient is an expression AT A NODE.  A first derivative along a direction of the row has a value from the
+  // unknowns of the node's element: its operand at the element's nodes, by the weights of the differentiation matrix at
+  // the node.  An integral or a point evaluation has none, nor a derivative of higher order or along the evolution
+  // direction.
+  FFVar e = expr;
+  { std::vector<FFVar> targ, repl;  std::set<FFVar::pt_idVar> inside;
+    FFSubgraph const sg = _dag->subgraph( 1, &expr );
+    for( auto it = sg.l_op.rbegin(); it != sg.l_op.rend(); ++it ){   // the outermost first: what an operand holds is the operand's
+      auto const* op = *it;
+      if( !op || op->type < FFOp::EXTERN ) continue;
+      bool in = false;  for( auto const* vo : op->varout ) if( vo && inside.count( vo->id() ) ) in = true;
+      if( in ) continue;
+      auto const* pop = mc::type_cast<FFPartial const>( op );
+      char const* const what = pop? nullptr: mc::type_cast<FFIntegral const>( op )? "an integral": mc::type_cast<FFEval const>( op )? "a point evaluation": nullptr;
+      if( what ){ why = std::string( "it holds " ) + what + " (" + op->name() + "); name that term as an algebraic state"
+                        " and write the coefficient with the state";  return false; }
+      if( !pop ) continue;
+      // the direction: one, of order one, a direction of the row
+      size_t idim = rec.dims.size();  FFDom const* dm = nullptr;
+      if( pop->Indep().tord == 1 ){
+        FFVar const& dv = pop->Indep().expr.begin()->first;
+        if( !( _evolution_dom_set && dv.id() == _evolution_dom_var.id() ) )
+          for( size_t q = 0; q < rec.dims.size(); ++q ) if( rec.dims[q].dir_id == dv.id().second ){ idim = q;  auto itd = _mDom.find( dv );  if( itd != _mDom.end() ) dm = &itd->second; }
+      }
+      if( idim == rec.dims.size() || !dm ){
+        why = "it holds a derivative (" + op->name() + ") of order above one, or along a direction the row does not span; name that term as an"
+              " algebraic state and write the coefficient with the state";  return false; }
+      auto const& d = rec.dims[idim];
+      std::vector<double> const xn = dm->lgnodes();  size_t const nn = xn.size();
+      double const z = d.lim == FFDom::LB? -1.: d.lim == FFDom::UB? 1.: xn.at( d.node ), scale = 2./( dm->elem_up( d.iel ) - dm->elem_lo( d.iel ) );
+      // the derivative of the Lagrange basis at z: the row of the differentiation matrix where z is a node
+      std::vector<double> w( nn, 0. );
+      size_t at = nn;  for( size_t i = 0; i < nn; ++i ) if( std::fabs( z - xn[i] ) < 1e-14 ) at = i;
+      for( size_t j = 0; j < nn; ++j ){
+        if( at < nn ){ if( j == at ) continue;
+          double r = 1.;  for( size_t k = 0; k < nn; ++k ){ if( k != j && k != at ) r *= ( xn[at] - xn[k] )/( xn[j] - xn[k] ); }
+          w[j] = r/( xn[j] - xn[at] );  w[at] -= w[j]; }
+        else{ double l = 1., sum = 0.;  for( size_t k = 0; k < nn; ++k ){ if( k == j ) continue;  l *= ( z - xn[k] )/( xn[j] - xn[k] );  sum += 1./( z - xn[k] ); }
+          w[j] = l*sum; }
+      }
+      for( size_t jout = 0; jout < op->varout.size(); ++jout ){
+        if( !op->varout[jout] || jout >= op->varin.size() || !op->varin[jout] ) continue;
+        FFVar const operand = *op->varin[jout];
+        t_MassTerm::t_Deriv D;  D.var = _dag->add_var( "mol_d" + std::to_string( T.deriv.size() ) );
+        for( size_t j = 0; j < nn; ++j ){
+          t_RowNode rj = rec;  rj.dims[idim].node = j;  rj.dims[idim].lim = FFDom::ALL;
+          t_MassTerm S;  S.coeff = operand;
+          if( operand.dag() && !_bind_at_node( operand, rj, S, why ) ) return false;
+          D.w.push_back( scale * w[j] );  D.at.push_back( std::move( S ) );
+        }
+        targ.push_back( *op->varout[jout] );  repl.push_back( D.var );  T.deriv.push_back( std::move( D ) );
+        if( operand.dag() ) for( auto const* io : _dag->subgraph( 1, &operand ).l_op ) for( auto const* vo : io->varout ) if( vo ) inside.insert( vo->id() );
+      }
+    }
+    if( !targ.empty() ){ e = _dag->substitute( std::vector<FFVar>{ expr }, targ, repl )[0];  T.coeff = e; }
+  }
+  FFDep const dep = e.dag()? _deps_of( e ): FFDep();
+  auto reads = [&]( FFVar const& v ){ return dep.dep().count( v.id().second ) > 0; };
+  // the node: per direction of the row, its element, its node there and its coordinate
+  std::map<FFVar,size_t,lt_FFVar> ndx_el;  std::map<FFVar,size_t,lt_FFVar> ind;
+  for( auto const& d : rec.dims )
+    for( auto const& [v, dm] : _mDom ){
+      if( v.id().second != d.dir_id ) continue;
+      size_t const node = d.lim == FFDom::LB? 0: d.lim == FFDom::UB? dm.n_node - 1: d.node;
+      double const lo = dm.elem_lo( d.iel ), hi = dm.elem_up( d.iel );
+      double const xi = d.lim == FFDom::LB? -1.: d.lim == FFDom::UB? 1.: dm.lgnodes().at( d.node );
+      ndx_el[v] = d.iel;  ind[v] = node;
+      T.coord.emplace_back( v, 0.5*( lo + hi ) + 0.5*( hi - lo )*xi );
+      break;
+    }
+  for( auto const& [v, dm] : _mDom ){
+    if( ( _evolution_dom_set && v.id() == _evolution_dom_var.id() ) || ndx_el.count( v ) || !reads( v ) ) continue;
+    why = "it reads the coordinate " + v.name() + ", a direction the row does not span";  return false;
+  }
+  for( auto const& y : _peel.states ){
+    if( !reads( y ) ) continue;
+    size_t col = 0;
+    if( !_column_of( y, rec, col ) ){ why = "it reads " + y.name() + ", a state over a direction the row does not span";  return false; }
+    T.cols.emplace_back( y, col );
+  }
+  for( auto const& [w, wdom] : _mInp ){
+    if( ( _evolution_dom_set && w.id() == _evolution_dom_var.id() ) || !reads( w ) ) continue;
+    if( wdom.empty() ){ T.icols.emplace_back( w, std::vector< std::pair<size_t,double> >{ { pos_input( w, {} ), 1. } } );  continue; }
+    std::vector<FFVar> dirs;  std::map<FFVar,size_t,lt_FFVar> el;  std::vector<size_t> nd;
+    for( auto const& v : wdom ){
+      if( _evolution_dom_set && v.id() == _evolution_dom_var.id() ) continue;        // its time slots are the integrator's
+      if( !ndx_el.count( v ) ){ why = "it reads the input " + w.name() + ", declared over a direction the row does not span";  return false; }
+      dirs.push_back( v );  el[v] = ndx_el.at( v );  nd.push_back( ind.at( v ) );
+    }
+    std::vector< std::pair<size_t,double> > comb;
+    if( dirs.empty() ) comb.emplace_back( pos_input( w, {} ), 1. );
+    else if( !_input_at_node( w, dirs, el, nd, comb ) ){ why = "the input " + w.name() + " could not be interpolated at the node";  return false; }
+    T.icols.emplace_back( w, std::move( comb ) );
+  }
+  return true;
 }
 
 inline bool
@@ -1707,6 +1927,20 @@ OCFEMOL::_audit_initial_coverage
   // the INITIAL rows reading each field, with their spatial masks
   std::vector<FFDep> ini_dep;  ini_dep.reserve( _iniEqn.size() );
   for( auto const& e : _iniEqn ) ini_dep.push_back( _deps_of( e.var ) );
+  // An INITIAL row is the initial condition of ONE state: the only differential state it reads or, when it reads
+  // several, the one it CLOSES -- FFModel::_match_initial_closures, the attribution OCFESLV's marching uses: the state
+  // the row is affine in, as u in  u(0, .) = u0( x )  with the mesh map x a state too.  Taken as a condition of every
+  // state it reads (until 13 Nov 2026), such a row was in the stream once per state and the consistent initialisation
+  // had more initial rows than differential unknowns.  A row reading one differential state is unaffected.
+  std::set<FFVar,lt_FFVar> ini_cand;
+  for( size_t i = 0; i < _peel.states.size(); ++i ) if( i < _peel.differential.size() && _peel.differential[i] ) ini_cand.insert( _peel.states[i] );
+  auto const ini_closure = _match_initial_closures( _iniEqn, _mVar, ini_cand, "initial_stream" );
+  auto is_ic_of = [&]( size_t const q, FFVar const& x ) -> bool {
+    if( !ini_dep[q].dep().count( x.id().second ) ) return false;
+    size_t nref = 0;  for( auto const& y : ini_cand ) nref += ini_dep[q].dep().count( y.id().second );
+    if( nref <= 1 ) return true;
+    auto const itc = ini_closure.find( x );
+    return itc != ini_closure.end() && itc->second == q; };
 
   for( size_t i = 0; i < _peel.states.size(); ++i ){
     FFVar const& x = _peel.states[i];
@@ -1717,11 +1951,11 @@ OCFEMOL::_audit_initial_coverage
       size_t const colFull0 = pos_state( x, {} ), col = _nsActive? _nsCol[ colFull0 ]: colFull0;
       bool const diff = col < _colDiff.size() && _colDiff[col];
       bool covered = false;
-      for( size_t q = 0; q < _iniEqn.size() && !covered; ++q ) covered = ini_dep[q].dep().count( x.id().second ) > 0;
+      for( size_t q = 0; q < _iniEqn.size() && !covered; ++q ) covered = is_ic_of( q, x );
       if( covered ){
         if( diff ) ++_shape.n_ini_stream; else ++_shape.n_ini_dropped;
         for( size_t q = 0; q < _iniEqn.size(); ++q ){
-          if( !ini_dep[q].dep().count( x.id().second ) ) continue;
+          if( !is_ic_of( q, x ) ) continue;
           t_IniEntry e; e.row = q; e.target = col; e.dropped = !diff;
           for( auto const& y : _peel.states ) if( ini_dep[q].dep().count( y.id().second ) && _mVar.count( y ) && _mVar.at( y ).empty() )
             { size_t const cy = pos_state( y, {} );  e.cols.emplace_back( y, _nsActive? _nsCol[ cy ]: cy ); }
@@ -1752,7 +1986,7 @@ OCFEMOL::_audit_initial_coverage
       // INITIAL coverage: a row reading x whose mask along every direction admits this node
       bool covered = false;
       for( size_t q = 0; q < _iniEqn.size() && !covered; ++q ){
-        if( !ini_dep[q].dep().count( x.id().second ) ) continue;
+        if( !is_ic_of( q, x ) ) continue;
         bool ok = true;
         for( size_t d = 0; d < dirs.size() && ok; ++d ){
           auto itm = _iniEqn[q].dom.find( dirs[d] );
@@ -1768,7 +2002,7 @@ OCFEMOL::_audit_initial_coverage
         if( diff ) ++_shape.n_ini_stream; else ++_shape.n_ini_dropped;
         // every INITIAL row reading x and admitting this node is an entry; its other fields' values at the same node
         for( size_t q = 0; q < _iniEqn.size(); ++q ){
-          if( !ini_dep[q].dep().count( x.id().second ) ) continue;
+          if( !is_ic_of( q, x ) ) continue;
           bool ok = true;
           for( size_t d = 0; d < dirs.size() && ok; ++d ){
             auto itm = _iniEqn[q].dom.find( dirs[d] );
@@ -1788,6 +2022,8 @@ OCFEMOL::_audit_initial_coverage
             FFVar const& y = _peel.states[i2];
             if( !ini_dep[q].dep().count( y.id().second ) ) continue;
             auto ity = _mVar.find( y ); auto itby = _blkVar.find( y );
+            if( ity != _mVar.end() && ity->second.empty() ){            // a lumped state: its one column (the breakpoints of a moving mesh in u0( x ))
+              size_t const cl = pos_state( y, {} );  e.cols.emplace_back( y, _nsActive? _nsCol[ cl ]: cl );  continue; }
             if( ity == _mVar.end() || itby == _blkVar.end() || ity->second != var_dom ) continue;   // same grid only
             size_t const cy = pos_state( y, ndx_el ) + ( colFull - pos_state( x, ndx_el ) );
             e.cols.emplace_back( y, _nsActive? _nsCol[ cy ]: cy );

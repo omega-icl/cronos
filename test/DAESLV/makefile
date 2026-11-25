@@ -5,7 +5,7 @@ include $(PATH_CRONOS)/src/makeoptions.mk
 
 #####
 
-all: DAESLV_test1 DAESLV_test2 DAESLV_switched DAESLV_jacobian DAESLV_inputs DAESLV_outputs DAESLV_restart DAESLV_hidden DAESLV_icseed DAESLV_trans DAESLV_icsens DAESLV_fsens DAESLV_asens DAESLV_asensmulti DAESLV_jypprobe DAESLV_fdiff DAESLV_ffdae DAESLV_record DAESLV_eqnrole DAESLV_threads DAESLV_dummy DAESLV_reduction DAESLV_scaling DAESLV_mol DAESLV_molpeel DAESLV_molsetup DAESLV_molbench DAESLV_molgate DAESLV_molpde DAESLV_quadacc DAESLV_molsens DAESLV_moltime DAESLV_molpsa DAESLV_molindex DAESLV_molsat DAESLV_kinls DAESLV_sides
+all: DAESLV_test1 DAESLV_test2 DAESLV_switched DAESLV_jacobian DAESLV_inputs DAESLV_outputs DAESLV_restart DAESLV_hidden DAESLV_icseed DAESLV_trans DAESLV_icsens DAESLV_fsens DAESLV_asens DAESLV_asensmulti DAESLV_jypprobe DAESLV_fdiff DAESLV_ffdae DAESLV_record DAESLV_eqnrole DAESLV_threads DAESLV_dummy DAESLV_reduction DAESLV_scaling DAESLV_mol DAESLV_molpeel DAESLV_molsetup DAESLV_molbench DAESLV_molgate DAESLV_molpde DAESLV_quadacc DAESLV_molsens DAESLV_moltime DAESLV_molpsa DAESLV_molindex DAESLV_molsat DAESLV_kinls DAESLV_sides DAESLV_molburger DAESLV_molburger_move DAESLV_molburger_elem DAESLV_molmass DAESLV_molnatural DAESLV_molmove
 
 DAESLV_test1 : DAESLV_test1.o
 	$(LINK) $(FLAG_LINK) -o $@ $< $(LIB_CRONOS) $(LIB_DEP)
@@ -115,6 +115,24 @@ DAESLV_kinls : DAESLV_kinls.o
 DAESLV_sides : DAESLV_sides.o
 	$(LINK) $(FLAG_LINK) -o $@ $< $(LIB_CRONOS) $(LIB_DEP)
 
+DAESLV_molburger : DAESLV_molburger.o
+	$(LINK) $(FLAG_LINK) -o $@ $< $(LIB_CRONOS) $(LIB_DEP)
+
+DAESLV_molburger_move : DAESLV_molburger_move.o
+	$(LINK) $(FLAG_LINK) -o $@ $< $(LIB_CRONOS) $(LIB_DEP)
+
+DAESLV_molburger_elem : DAESLV_molburger_elem.o
+	$(LINK) $(FLAG_LINK) -o $@ $< $(LIB_CRONOS) $(LIB_DEP)
+
+DAESLV_molmass : DAESLV_molmass.o
+	$(LINK) $(FLAG_LINK) -o $@ $< $(LIB_CRONOS) $(LIB_DEP)
+
+DAESLV_molnatural : DAESLV_molnatural.o
+	$(LINK) $(FLAG_LINK) -o $@ $< $(LIB_CRONOS) $(LIB_DEP)
+
+DAESLV_molmove : DAESLV_molmove.o
+	$(LINK) $(FLAG_LINK) -o $@ $< $(LIB_CRONOS) $(LIB_DEP)
+
 DAESLV_molpsa : DAESLV_molpsa.o
 	$(LINK) $(FLAG_LINK) -o $@ $< $(LIB_CRONOS) $(LIB_DEP)
 
@@ -124,5 +142,5 @@ DAESLV_molpsa : DAESLV_molpsa.o
 #####
 
 clean :
-	rm -f DAESLV_test1 DAESLV_test2 DAESLV_switched DAESLV_jacobian DAESLV_inputs DAESLV_outputs DAESLV_restart DAESLV_hidden DAESLV_icseed DAESLV_trans DAESLV_icsens DAESLV_fsens DAESLV_asens DAESLV_asensmulti DAESLV_jypprobe DAESLV_fdiff DAESLV_ffdae DAESLV_record DAESLV_eqnrole DAESLV_threads DAESLV_dummy DAESLV_reduction DAESLV_scaling DAESLV_mol DAESLV_molpeel DAESLV_molsetup DAESLV_molbench DAESLV_molgate DAESLV_molpde DAESLV_quadacc DAESLV_molsens DAESLV_moltime DAESLV_molpsa DAESLV_molindex DAESLV_molsat DAESLV_kinls DAESLV_sides
+	rm -f DAESLV_test1 DAESLV_test2 DAESLV_switched DAESLV_jacobian DAESLV_inputs DAESLV_outputs DAESLV_restart DAESLV_hidden DAESLV_icseed DAESLV_trans DAESLV_icsens DAESLV_fsens DAESLV_asens DAESLV_asensmulti DAESLV_jypprobe DAESLV_fdiff DAESLV_ffdae DAESLV_record DAESLV_eqnrole DAESLV_threads DAESLV_dummy DAESLV_reduction DAESLV_scaling DAESLV_mol DAESLV_molpeel DAESLV_molsetup DAESLV_molbench DAESLV_molgate DAESLV_molpde DAESLV_quadacc DAESLV_molsens DAESLV_moltime DAESLV_molpsa DAESLV_molindex DAESLV_molsat DAESLV_kinls DAESLV_sides DAESLV_molburger DAESLV_molburger_move DAESLV_molburger_elem DAESLV_molmass DAESLV_molnatural DAESLV_molmove
 	rm -f *.o *.out *.dat *.eps *.dot *.png *.lp *.gp *.log *~

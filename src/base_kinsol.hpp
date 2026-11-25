@@ -6,6 +6,7 @@
 #ifndef CRONOS__BASE_KINSOL_HPP
 #define CRONOS__BASE_KINSOL_HPP
 
+#include <sstream>
 #include <cmath>
 #include <string>
 #include <limits>
@@ -138,6 +139,35 @@ public:
       Sparsity const* sp = nullptr, std::vector<double> const* uscale = nullptr,
       std::vector<double> const* fscale = nullptr, char const* what = "initial-condition" );
 
+  //! @brief The margin over eps sum_j |J_ij| |y_j| within which a row's residual counts as rounding (see at_roundoff)
+  static constexpr double ROUNDOFF_MARGIN = 10.;
+  //! @brief Whether F(y) is zero TO ROUNDING: every row below @p ftol, or within ROUNDOFF_MARGIN of the rounding of
+  //! the terms it cancels, eps sum_j |J_ij| |y_j| (the componentwise backward-error bound; the Jacobian at @p y, sparse
+  //! or dense as supplied).  @p worst: the largest |F_i| over that bound among the rows above @p ftol.  False when no
+  //! analytic Jacobian is at hand, or a callback fails.
+  static bool at_roundoff
+    ( int const n, ResFn res, JacFn jac, void* user, std::vector<double> const& y, Sparsity const* sp, double const ftol,
+      double& worst )
+    {
+      worst = 0.;
+      std::vector<double> f( n ), fl( n, 0. );
+      if( res( n, y.data(), f.data(), user ) ) return false;
+      if( sp && sp->jac && !sp->colptr.empty() ){
+        std::vector<double> val( sp->rowidx.size() );
+        if( sp->jac( n, y.data(), val.data(), user ) ) return false;
+        for( int j = 0; j < n; ++j ) for( sunindextype e = sp->colptr[j]; e < sp->colptr[j+1]; ++e ) fl[ sp->rowidx[e] ] += std::fabs( val[e]*y[j] ); }
+      else if( jac ){
+        std::vector<double> J( (size_t)n*n );
+        if( jac( n, y.data(), J.data(), user ) ) return false;
+        for( int j = 0; j < n; ++j ) for( int i = 0; i < n; ++i ) fl[i] += std::fabs( J[ i + (size_t)n*j ]*y[j] ); }
+      else return false;
+      for( int i = 0; i < n; ++i ){
+        if( !( std::fabs( f[i] ) > ftol ) ) continue;
+        double const bound = std::numeric_limits<double>::epsilon()*fl[i];
+        worst = std::max( worst, bound > 0.? std::fabs( f[i] )/bound: std::numeric_limits<double>::infinity() ); }
+      return worst <= ROUNDOFF_MARGIN;
+    }
+
 protected:
   BASE_KINSOL() {}
   virtual ~BASE_KINSOL() {}
@@ -255,17 +285,44 @@ BASE_KINSOL::solve
               + " Jacobian is SINGULAR at this configuration"
               + ( std::string( what ) == "initial-condition"? " -- the free initial data is degenerate here": "" );
   }
-  else if( converged || R.kin_flag == KIN_STEP_LT_STPTOL || R.kin_flag == KIN_MAXITER_REACHED ){
+  else if( converged || ( ( R.kin_flag == KIN_STEP_LT_STPTOL || R.kin_flag == KIN_MAXITER_REACHED ) && R.fnorm <= std::sqrt( k.FTOL ) ) ){
     // the §3.12 signature: the error has been HALVING rather than squaring.  At a double root F ~ y^2, so a
     // residual that meets FTOL says nothing about the solution, which is accurate only to ~sqrt(FTOL).
     // The Jacobian is rank-deficient at this root; no corrector does better, and the caller should know.
+    // A stall is this signature only NEAR a root: a point "accurate to about sqrt(FTOL)" has a residual no larger than
+    // that.  An iteration that ran out of steps far from one -- a line search crawling on rows of very different scales,
+    // |F| = 40 after 200 iterations -- is a failure, below; read as this diagnosis (until 13 Nov 2026) it was handed to
+    // the integrator as a usable point.
     R.status = RANK_DEFICIENT;
     R.message = std::string( converged? "converged LINEARLY": "stalled" ) + " (" + std::to_string( R.iterations )
               + " iterations, |F| = " + std::to_string( R.fnorm ) + "): the " + std::string( what ) + " Jacobian is"
                 " rank-deficient at this configuration -- the free initial data is degenerate here, and the"
                 " solution is accurate only to about sqrt(FTOL)";
   }
-  else { R.status = FAILED; R.message = "KINSol returned " + std::to_string( R.kin_flag ); }
+  else {
+    // The ROUND-OFF FLOOR of the rows: a residual cannot be driven below the rounding of the terms it cancels, about
+    // eps sum_j |J_ij| |y_j| for row i (the componentwise backward-error bound).  A row carrying large terms -- one
+    // divided by a small time constant, say -- has a floor above an ABSOLUTE FTOL: KINSOL then reaches the root to the
+    // last bit, cannot decrease |F| any further, and reports a line-search failure where it has converged (measured:
+    // |F| = 2.4e-10 .. 2.5e-8 for FTOL = 1e-10, the rows above FTOL at 0.07 .. 0.43 of that bound).  Such a point is
+    // the root: every row is below FTOL or within ROUNDOFF_MARGIN of its floor.  Only what was a FAILURE comes here.
+    // The test is for an iteration that GAVE UP -- the line search, the iteration or step bounds -- not for one the
+    // system function stopped (OCFESLV ends its KINSOL solves that way, at its own criterion: nothing to evaluate there).
+    bool const gave_up = R.kin_flag == KIN_LINESEARCH_NONCONV || R.kin_flag == KIN_LINESEARCH_BCFAIL || R.kin_flag == KIN_MAXITER_REACHED
+                      || R.kin_flag == KIN_STEP_LT_STPTOL || R.kin_flag == KIN_MXNEWT_5X_EXCEEDED;
+    double worst = 0.;
+    if( gave_up && at_roundoff( n, res, jac, user, y, sp, k.FTOL, worst ) ){
+      std::ostringstream m;  m << "converged to the round-off of its rows (|F| = " << R.fnorm << ", " << worst << " of eps sum |J||y|; KINSol " << R.kin_flag << ")";
+      R.status = OK; R.message = m.str(); }
+    else{
+      std::ostringstream m;
+      if( R.kin_flag == KIN_MAXITER_REACHED )     m << "no convergence in " << R.iterations << " iterations, |F| = " << R.fnorm;
+      else if( R.kin_flag == KIN_STEP_LT_STPTOL ) m << "stalled away from a root after " << R.iterations << " iteration(s), |F| = " << R.fnorm;
+      else m << "KINSol returned " << R.kin_flag << " after " << R.iterations << " iteration(s), |F| = " << R.fnorm;
+      if( k.LINESEARCH && ( R.kin_flag == KIN_MAXITER_REACHED || R.kin_flag == KIN_STEP_LT_STPTOL || R.kin_flag == KIN_LINESEARCH_NONCONV ) )
+        m << " -- under the line search; plain Newton (the solve's LINESEARCH knob off) may converge where the line search shortens every step";
+      if( worst > 0. && worst < std::numeric_limits<double>::infinity() ) m << " (" << worst << " of the round-off of its rows, eps sum |J||y|)";
+      R.status = FAILED; R.message = m.str(); } }
 
   // THE POLISH: from the residual-consistent point, KINSOL's scaled-step criterion in the integrator's error-weighted
   // norm, the weights from this point (near the solution, so they are the integrator's own).  The residual tolerance
@@ -281,7 +338,9 @@ BASE_KINSOL::solve
     for( int i = 0; i < n; ++i ) y2[i] = N_VGetArrayPointer( uu )[i];
     double nrm = std::numeric_limits<double>::infinity();
     if( res( n, y2.data(), f.data(), user ) == 0 ){ nrm = 0.; for( double const v : f ) nrm = std::max( nrm, std::fabs( v ) ); }
-    bool const polished = ( flag2 == KIN_SUCCESS || flag2 == KIN_INITIAL_GUESS_OK || flag2 == KIN_STEP_LT_STPTOL ) && nrm <= k.FTOL;
+    double w2 = 0.;                                    // (a root accepted at the round-off of its rows stays one under the polish)
+    bool const polished = ( flag2 == KIN_SUCCESS || flag2 == KIN_INITIAL_GUESS_OK || flag2 == KIN_STEP_LT_STPTOL )
+                       && ( nrm <= k.FTOL || ( !converged && at_roundoff( n, res, jac, user, y2, sp, k.FTOL, w2 ) ) );
     if( polished ){ y = y2;  R.iterations += it2;  R.fnorm = nrm; }
     else{
       R.status = RANK_DEFICIENT;

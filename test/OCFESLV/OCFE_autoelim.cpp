@@ -50,7 +50,7 @@ static inline double TM ( double z ){ return 2.0 + 3.0*z; }
 static inline double dM ( double r, double z ){ return (1.0+z)*(r + r*r); }
 static inline double wM ( double z ){ return 1.0 + z; }
 
-static void run( char const* tag, bool auto_elim, int nspecies )
+static void run( char const* tag, bool auto_elim, int nspecies, bool galerkin = false )
 {
   std::cout << "\n---- " << tag << " ----\n";
   size_t const n_el = 2, n_nd = 4;
@@ -113,6 +113,7 @@ static void run( char const* tag, bool auto_elim, int nspecies )
   oc.options.INTERFACE.TYPE   = OCFESLV::Options::IC_AUTO;
   oc.options.INTERFACE.IMPOSITION  = OCFESLV::Options::IC_STRONG;
   oc.options.AUTO.DIFF_ELIM   = auto_elim;
+  if( galerkin ) oc.options.INTERFACE.CLOSURE = OCFESLV::Options::CLOSURE_GALERKIN;
   oc.options.DISPLAY_LEVEL    = 1;
   oc.options.SOLVE.VERBOSE    = true;
   
@@ -169,6 +170,13 @@ int main()
   std::cout << "\n=== 2-SPECIES (two eliminations into one consumer + fixpoint = MBC multiplicity) ===\n";
   run( "2sp flag OFF (expect c1 & c2 ELIMINABLE, defect=2)",           false, 2 );
   run( "2sp flag ON  (expect 2 eliminations -> square -> MMS-exact)",  true,  2 );
+
+  // INTERFACE.CLOSURE = CLOSURE_GALERKIN (24 Nov 2026).  d(r,z) is differentiated along r only: its claims across the
+  // faces of z are received by no row, and consume a row copy under either closure.  Until then the closure made them
+  // multipliers: six empty columns, and IC_STRONG's elimination stalled (this driver under CRONOS_GALERKIN=1).
+  std::cout << "\n=== under INTERFACE.CLOSURE = CLOSURE_GALERKIN (d's claims along z are received by no row) ===\n";
+  run( "1sp flag ON, CLOSURE_GALERKIN (expect square -> MMS-exact)", true, 1, true );
+  run( "2sp flag ON, CLOSURE_GALERKIN (expect square -> MMS-exact)", true, 2, true );
 
   std::cout << "\n  Read: 2sp flag-ON must print TWO 'eliminated d/dz c*' lines and square the block.\n";
   return 0;

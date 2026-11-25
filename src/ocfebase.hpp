@@ -586,6 +586,9 @@ protected:
   //! synthesis (recorded at the suppression point; no behavioural effect).  Packed into
   //! PlanInput::corner_suppressed_edges for the GLOBAL builder's shadow check.
   mutable std::set<t_InterfaceClaimKey>    _cornerSuppressedClaims;
+  //! @brief CLOSURE_GALERKIN: the claims of LINK-rule auxiliaries that the corner rule would have suppressed and that
+  //! were emitted with their receiver edges, for the jump of the flux (_prepare_interface_plan_tables, _galerkin_closure)
+  mutable std::set<t_InterfaceClaimKey>    _galerkinCornerKept;
   //! @brief claim keys suppressed as "pinned pointwise by an ALL-mask IC/BC"
   //! (never realised by a claim); packed as PlanInput::unrealised_claims.
   mutable std::set<t_InterfaceClaimKey>    _pinSuppressedClaims;
@@ -736,6 +739,106 @@ public:
       SAT_FLUX_CENTRAL,      //!< BR1 lifting (1/2, 1/2); p+1 at odd degree on pure diffusion only with SAT_PENALTY = 1
       SAT_FLUX_ALTERNATING   //!< LDG (value and flux from opposite sides)
     };
+    //! @brief Under IC_STRONG and IC_TRACE, how an interface multiplier enters the two rows that receive it -- the
+    //! values of INTERFACE.ROW_WEIGHT.  Eliminating the multiplier leaves ONE row for the two collocation rows at the
+    //! face, their combination with these weights: equal coefficients give their plain sum, R_l + R_r; coefficients in
+    //! inverse proportion to the receiving elements' widths give  h_l R_l + h_r R_r, the weighting of a Galerkin element
+    //! (each side by its end-node quadrature weight).  The two are the same row where the elements have one width --
+    //! the WIDTHS decide, not the nodes within the elements: uniform elements of Chebyshev nodes are not concerned.
+    //! Measured 14 Nov 2026 (Burgers, 10 x 8 LGL and one element of width 0.002 cut in): 7.5e-7 with the widths, as
+    //! without the cut; 5.7e-6 with equal weights.
+    enum RowWeight {
+      ROW_WEIGHT_EQUAL = 0,   //!< LEGACY: the same coefficient in both receivers, the rows summed as they are written
+      ROW_WEIGHT_WIDTH        //!< each receiver's coefficient divided by its element's width, relative to the face's mean
+    };
+    //! @brief THE CLOSURE at element boundaries -- which continuity claims are made and which rows receive them -- the
+    //! values of INTERFACE.CLOSURE, read under IC_STRONG and IC_TRACE (they then impose the claims, each in its way).
+    //! CLOSURE_COLLOCATION: every state the equations differentiate across a face is continuous there, the auxiliaries
+    //! of an order reduction included; each claim's multiplier is received by the rows that differentiate its state.
+    //! CLOSURE_GALERKIN: the continuous Galerkin closure.  On Gauss-Lobatto nodes it is the spectral-element method with
+    //! quadrature at the nodes (on Chebyshev-Gauss-Lobatto nodes, see WHAT IT COVERS):
+    //!   - a FIELD keeps one value at a face, exactly.  Its multiplier is received by the rows that differentiate one
+    //!     of its AUXILIARIES across the face (the balance rows -- the rows that would differentiate the field twice had
+    //!     the order not been reduced) and by the rows that differentiate the field itself, other than the auxiliaries'
+    //!     definitions; in each with the reciprocal of the receiving element's end-node quadrature weight.  Eliminated,
+    //!     that leaves ONE row for the two copies at the face,  w_l R_l + w_r R_r .
+    //!   - an AUXILIARY keeps its two one-sided values: no continuity is imposed on it.  Its jump enters each of the
+    //!     rows that differentiate it as the boundary term of the integration by parts,  c (a_r - a_l) / (2 w_end) , c the
+    //!     row's coefficient of the auxiliary's derivative: no strength to choose.  Summed with the weights above, the
+    //!     face's row carries the whole jump of the flux,  w_l R_l + w_r R_r + c (a_r - a_l) = 0 .  The coefficient is
+    //!     taken from the row itself, d(row)/d(d_x a): a constant is used as it is; an expression -- D(u) in
+    //!     D(u)*OpP( OpP( u, x ), x ), a parameter of the model -- is evaluated at the face's node with the row.
+    //! THE LINK RULE -- which states are auxiliaries.  A state is an auxiliary when the row that DEFINES it has the role
+    //! EqnRole::LINK and differentiates another state across the face.  The rows reduce_order() writes for a second
+    //! derivative are such rows, so a model declared with OpP( OpP( u, x ), x ) needs nothing.  A first-order form written
+    //! by hand does: its definition rows ( q - OpP( u, x ) = 0 ) must be added with the role LINK, or q is taken for a
+    //! field, made continuous, and the closure is CLOSURE_COLLOCATION's with the widths as weights.  The state a LINK row defines
+    //! is the one named by EqnOptions::defines; where none is named, the one state the row is linear in without
+    //! differentiating it (OCFEBASE::_defining_rows); a LINK row for which neither says is refused by setup(), by name.
+    //! THE FLUX-CONDITION RULE -- boundary conditions under CLOSURE_GALERKIN.  A BOUNDARY row declared on a face of a
+    //! direction the closure covers (WHAT IT COVERS) is a flux condition when it reads there an auxiliary of that direction (as the state, or as the
+    //! derivative of its parent, written out) that a balance row differentiates along it: a Neumann, Robin or Danckwerts
+    //! condition.  It is imposed the NATURAL way: its row becomes the balance row at the boundary node, by that node's
+    //! quadrature weight, with the condition's residual B in place of the one-sided flux in the boundary term,
+    //!     w_end R  +-  ( c / beta ) B  =  0        ( + at the lower face, - at the upper ),
+    //! c = d(row)/d(d_x a) and beta = dB/da taken from the two rows (expressions where they are not constants).  The
+    //! count of unknowns is unchanged; the field at that node becomes differential and takes its initial condition.  The
+    //! balance row is the one the user declared on the interior of the direction: nothing is asked of the model, and the
+    //! same model runs under both closures.  A condition that reads fields only (an ESSENTIAL condition: Dirichlet)
+    //! stays a row of its own.
+    //! THE NODE RULE -- edges and corners, in any number of space directions.  The elements are tensor products, and
+    //! the row above is the row of every node in the interior of a face: the weights of the directions along the face
+    //! divide out.  Where several faces pass through a node -- an edge, a corner -- the masks of a collocated model
+    //! give the node to ONE of their conditions.  The natural form does not go by the masks:
+    //!   - a node on a face whose condition for the balance row is essential is that condition's -- the field is
+    //!     prescribed there -- whichever condition the masks gave the node to;
+    //!   - otherwise the node's row is the balance row with the flux condition of EVERY face through the node,
+    //!         R  +  sum over those faces of  +- ( c / beta ) B / w_end  =  0 ,
+    //!     each with the end weight normal to its own face; a condition is read at a node of its face's edge whether or
+    //!     not it was declared there.
+    //! The declared row is replaced by one row per set of nodes (the interior of the face, each edge, each corner) where
+    //! these differ.  Left to the masks, a corner between two flux faces carries one of its two conditions: 8.5e-5
+    //! for 7.1e-6 on the 2-D problem below (8 x 8 elements), and a growing mode on 2 x 2 (an emulator of the scheme).
+    //! Refused by name: a condition reading more than one such auxiliary; a flux condition declared on an edge or a
+    //! corner alone; a condition declared where its balance row is collocated too.  Under the method of lines, OCFEMOL's
+    //! IMPOSITION.NEUMANN_NODE -- a choice between two collocated treatments of a flux node -- is not read for a
+    //! condition imposed the natural way.
+    //! WHAT IT COVERS.  Directions whose elements have a node at each end: Gauss-Lobatto (FFDom::LGL) and Chebyshev-Gauss-
+    //! Lobatto (FFDom::CGL).  The weights are those of the family's quadrature at the two end nodes -- on CGL the
+    //! Clenshaw-Curtis weights.  On LGL the quadrature makes the integration by parts exact, so the collocated rows
+    //! inside an element ARE the Galerkin rows: the spectral-element method.  On CGL it does not (it is exact to the
+    //! degree of the element only): the rows inside an element stay collocated, the rows at the faces are the weighted
+    //! balances above -- consistent, with a smaller gain (below).  In any other direction -- Gauss or Radau elements: no node at
+    //! an end, the time direction of OCFESLV -- the plan is CLOSURE_COLLOCATION's, and an auxiliary along such a direction
+    //! is refused.  An auxiliary no row differentiates across the face (a derivative used as a plain operand only) is
+    //! left as CLOSURE_COLLOCATION leaves it, and so is the claim of any state that no row can receive across a face
+    //! (a field with elements along a direction nothing differentiates it in: it consumes a row copy).  Where there is
+    //! no copy to consume either -- a node whose rows, on both sides, are conditions of their own: an essential
+    //! condition that reads another state, on a boundary the face meets -- the claim is not made, and a PLAN line
+    //! counts such claims: the two conditions give the value (OCPlan; DAESLV_molnatural (F), (G)).  In DIVERGENCE form,
+    //! OpP( D(u)*OpP( u, x ), x ), reduce_order() makes the flux D(u) u_x the auxiliary: the coefficient is 1 and the
+    //! jump is the flux's, which is what the integration by parts asks for.  Refused by setup(), by name: an auxiliary
+    //! that another LINK row differentiates (an operator of order three or more); a coefficient that is not a constant
+    //! in a row that also holds an integral or a point evaluation.
+    //! Measured 14 Nov 2026.  Burgers (8 Lobatto nodes): no growing interface mode where CLOSURE_COLLOCATION has one of
+    //! rate 0.22 max|u_x|; nodal error 2.3e-9 on 10 elements at eps = 5e-2 where CLOSURE_COLLOCATION has 7.8e-7, on both
+    //! solvers.  Convection-diffusion with a Robin inlet and a Neumann outlet (6 nodes, 12 elements): 8.5e-9 against 8.7e-8.
+    //! In two and three space directions (convection-diffusion, Robin on x = 0, Neumann on the other lower faces,
+    //! Dirichlet on the upper ones; DAESLV_molnatural): the spectral-element scheme with quadrature at the nodes, to the
+    //! digits of an emulator of it -- 9.2e-4 on 4 x 4 elements of 5 x 5 nodes, where CLOSURE_COLLOCATION has 4.5e-3.
+    //! Where the faces of several directions meet inside the domain (four elements in 2-D, eight in 3-D) the copies of
+    //! a balance row are summed by the products of their weights, with the flux jump of each face.
+    //! What it costs: an auxiliary read at a face is a one-sided derivative, less accurate there than the continuous one
+    //! (OCFE_PDE20f, a state defined as u_z: 4.3e-5 becomes 1.5e-4).
+    //! On Chebyshev-Gauss-Lobatto nodes, measured 24 Nov 2026 (DAESLV_molburger (G), DAESLV_molnatural (H)): Burgers on
+    //! 10 x 8, 2.5e-8 against CLOSURE_COLLOCATION's 3.4e-7 (on LGL 2.3e-9 against 7.8e-7), no growing interface mode at
+    //! eps = 1e-2 (2.0e-4 against 1.3e-3 over six end times); the Robin / Neumann problem on 12 x 6, 1.3e-8 against
+    //! 4.2e-8; in two directions on 4 x 4 x (5 x 5), 4.3e-4 against 9.1e-4, with flux conditions 7.5e-4 against 3.3e-3.
+    //! Until then a CGL direction was refused.
+    enum Closure {
+      CLOSURE_COLLOCATION = 0,   //!< every differentiated state continuous at a face, auxiliaries included (the default; all there was until 14 Nov 2026)
+      CLOSURE_GALERKIN           //!< fields continuous, auxiliaries (the LINK rule) one-sided, the flux jump in the balance rows
+    };
     //! @brief What setup() does with interface continuity claims the structural analysis finds redundant -- the
     //! values of INTERFACE.DROP_POLICY: drop and verify after the solve, re-derive what verification flags, or keep all.
     enum InterfaceDropPolicy
@@ -807,6 +910,18 @@ public:
       //! continuity plus a constitutive LINK; a mesh relation g = M(q) x_xi is not constitutive in
       //! that sense and the implication fails.  CRONOS_DROP_POLICY=0 restores the drop.
       InterfaceDropPolicy DROP_POLICY;
+      //! @brief How an interface multiplier is shared between the rows that receive it (RowWeight; default
+      //! ROW_WEIGHT_EQUAL).  Matters on a mesh whose elements differ in width, and only there: on a uniform mesh the
+      //! factor is exactly 1.  CRONOS_ROW_WEIGHT = WIDTH | EQUAL forces it whatever the caller set (a corpus-wide
+      //! comparison, as CRONOS_SOLVE_NLSOLVER).
+      RowWeight ROW_WEIGHT;
+      //! @brief The closure at element boundaries, under IC_STRONG and IC_TRACE: CLOSURE_COLLOCATION (the default: every
+      //! differentiated state continuous) or CLOSURE_GALERKIN (the fields continuous, their auxiliaries one-sided with
+      //! the flux jump in the balance rows; flux boundary conditions imposed the natural way) -- see Options::Closure for
+      //! THE LINK RULE, which says which states are auxiliaries, and for what the closure covers.  Refused under IC_WEAK.
+      //! CRONOS_GALERKIN = 1 makes every IC_STRONG and IC_TRACE plan take CLOSURE_GALERKIN (a sweep of drivers, without
+      //! editing them).
+      Closure CLOSURE;
       //! @brief Column scaling for generated IC_TRACE tau variables.
       //! Claim-centred multipliers enter receiver rows as INTERFACE.TRACE_TAU_SCALE*lambda.
       //! The projected u-solution is unchanged, but a non-unit value can improve
@@ -915,6 +1030,8 @@ public:
         INTERFACE.SAT_FLUX            = opt.INTERFACE.SAT_FLUX;
         INTERFACE.SAT_PENALTY         = opt.INTERFACE.SAT_PENALTY;
         INTERFACE.TRACE_TAU_SCALE     = opt.INTERFACE.TRACE_TAU_SCALE;
+        INTERFACE.ROW_WEIGHT        = opt.INTERFACE.ROW_WEIGHT;
+        INTERFACE.CLOSURE           = opt.INTERFACE.CLOSURE;
         OUTPUT.GRID_POLICY  = opt.OUTPUT.GRID_POLICY;
         AUDIT.EQN_LEGEND    = opt.AUDIT.EQN_LEGEND;
         AUDIT.COVERAGE      = opt.AUDIT.COVERAGE;
@@ -959,6 +1076,8 @@ public:
         INTERFACE.SAT_FLUX            = SAT_FLUX_AUTO;
         INTERFACE.SAT_PENALTY         = 0.0;
         INTERFACE.TRACE_TAU_SCALE     = 1.0;
+        INTERFACE.ROW_WEIGHT        = ROW_WEIGHT_EQUAL;
+        INTERFACE.CLOSURE           = CLOSURE_COLLOCATION;
         OUTPUT.GRID_POLICY  = OUT_ELEMENT_LOCAL;
         {
           // CRONOS_AUDIT enables the two CHEAP setup-time reports (legend + coverage).
@@ -1088,6 +1207,11 @@ protected:
   //! integral of a constant part standing on one element -- `J - int (1 + u) dz` pinned J to int u + 1/n_elem.)
   mutable std::vector<FFVar>         _eqnVarNoInt;
   mutable std::vector<std::shared_ptr<FFSubgraph>> _sgEqnNoInt;   // FFSubgraph is not assignable: held by pointer
+  //! @brief CLOSURE_GALERKIN: the coefficients of flux jumps that are not constants -- a receiving row's coefficient of its
+  //! auxiliary's derivative, d(row)/d(d_x a), as an expression of the model's DAG -- and their subgraphs.  Built by
+  //! _galerkin_closure with the plan; evaluated by _eval_eqn at the receiver's node, on the element the row is on.
+  mutable std::vector<FFVar>         _fluxCoef;
+  mutable std::vector<std::shared_ptr<FFSubgraph>> _sgFluxCoef;
 
   //! @brief Count of collocated equation residuals during setup
   size_t                             _nCollEqn = 0;
@@ -1342,6 +1466,28 @@ public:
   //!
   //! Since 2026-10-07 the option alone decides: the CRONOS_SAT_SIGMA0 override, which replaced even a value the driver
   //! set, is retired (WORKPLAN 3.A).
+  //! @brief INTERFACE.ROW_WEIGHT as the plan uses it: the option, or CRONOS_ROW_WEIGHT = WIDTH | EQUAL when set.
+  Options::RowWeight _eff_row_weight() const
+    {
+      if( char const* e = std::getenv( "CRONOS_ROW_WEIGHT" ) ){
+        std::string const v( e );
+        if( v == "WIDTH" ) return Options::ROW_WEIGHT_WIDTH;
+        if( v == "EQUAL" ) return Options::ROW_WEIGHT_EQUAL;
+      }
+      return options.INTERFACE.ROW_WEIGHT;
+    }
+  //! @brief The factor on an interface multiplier's coefficient in the row of element @p receiver_iel, for the face
+  //! between elements @p iel_lo and @p iel_lo + 1 of @p dom: the mean of the two widths over the receiver's under
+  //! ROW_WEIGHT_WIDTH (exactly 1 where the two are equal), 1 otherwise.
+  double _row_weight
+    ( FFDom const& dom, size_t const iel_lo, size_t const receiver_iel )
+    const
+    {
+      if( _galerkin() && _closure_nodes( dom ) ) return 1.;        // the strength carries the quadrature weights (_sat_strength)
+      if( _eff_row_weight() != Options::ROW_WEIGHT_WIDTH || iel_lo + 1 >= dom.n_elem || receiver_iel >= dom.n_elem ) return 1.;
+      double const wr = dom.elem_width( receiver_iel );
+      return wr > 0.? 0.5*( dom.elem_width( iel_lo ) + dom.elem_width( iel_lo + 1 ) )/wr: 1.;
+    }
   double _eff_sat_sigma0() const
     {
       return options.INTERFACE.SAT_SIGMA0;   // the CRONOS_SAT_SIGMA0 override (B1 audit) retired 2026-10-07
@@ -1620,6 +1766,32 @@ protected:
   //! that the stale plan cannot be consumed by eval()/deriv().
   void _clear_frozen_interface_consumers() const
     { _plan.reset(); _interfacePlanBuildAllowed = false; }
+
+  //! @brief Whether CLOSURE_GALERKIN is defined along a direction: its elements have a node at each end, whose
+  //! quadrature weights weigh the rows at a face -- Gauss-Lobatto (FFDom::LGL) and Chebyshev-Gauss-Lobatto (FFDom::CGL,
+  //! the Clenshaw-Curtis weights).  Gauss and Radau elements have no node at one end or at either.
+  static bool _closure_nodes( FFDom const& dom )
+    { return dom.type == FFDom::LGL || dom.type == FFDom::CGL; }
+  //! @brief The quadrature weight of an end node of element @p iel of @p dom (its upper end if @p upper), in the
+  //! physical coordinate.  On Gauss-Lobatto nodes the closed form width / ( n (n-1) ); on any other family with a node
+  //! at each end, the family's own weight (FFDom::lgweights) scaled to the element.
+  static double _end_weight( FFDom const& dom, size_t const iel, bool const upper )
+    {
+      double const h = dom.elem_width( iel );
+      if( dom.type == FFDom::LGL ) return h / ( (double)dom.n_node * ( (double)dom.n_node - 1. ) );
+      auto const& w = dom.lgweights();
+      double sw = 0.;  for( double v : w ) sw += v;
+      return !w.empty() && sw > 0.? h * ( upper? w.back(): w.front() ) / sw: 0.;
+    }
+  //! @brief Whether the closure at element boundaries is the Galerkin one: INTERFACE.CLOSURE = CLOSURE_GALERKIN under
+  //! IC_STRONG or IC_TRACE, or such a plan with CRONOS_GALERKIN = 1 in the environment
+  bool _galerkin() const
+    {
+      if( options.INTERFACE.IMPOSITION == Options::IC_WEAK ) return false;
+      if( options.INTERFACE.CLOSURE == Options::CLOSURE_GALERKIN ) return true;
+      char const* e = std::getenv( "CRONOS_GALERKIN" );
+      return e && e[0] == '1' && !e[1];
+    }
 
   //! @brief Validate a completed draft before commit (delegates to OCPlan).
   bool _validate_interface_plan_draft
@@ -2038,7 +2210,8 @@ public:
   //! free, and no proxy substitution is needed.  Tie-break: a unique L beats any S; a unique S is taken; otherwise
   //! the state is AMBIGUOUS and gets no inferred row (declare it).  Measured on OCFE_Burger_move --form q:
   //! q -> QDEF (S; the PDE is excluded as an evolution row), g -> DEF (L), xg -> XGDEF (L over DEF's S).
-  std::map<size_t,size_t> _defining_rows() const;
+  //! @p evo: the evolution rows to read instead of _evoDerivRows, for a call made before that set is filled.
+  std::map<size_t,size_t> _defining_rows( std::set<size_t> const* evo = nullptr ) const;
 
   //! @brief true once CRONOS_AUDIT_TAUCOL has been read.  Static so the
   //! getenv cost is paid once per process, matching kEvoFace / kEvoFaceH.
@@ -2860,6 +3033,19 @@ protected:
       bool const penalty = false, double const upwind = 0. )
     const
     {
+      if( _galerkin() && _closure_nodes( dom ) ){
+        // the end-node quadrature weight of the RECEIVING element.  A multiplier (claim_on_aux false: here "the edge is
+        // a flux jump", see _edge_strength) enters with its reciprocal, so that its elimination weighs the two rows at
+        // the face by their weights.  A flux jump enters at half weight on each side, with the sign that makes
+        // coupling * orientation * strength * ( a_lo - a_hi )  the boundary term  coupling * ( a_hi - a_lo ) / ( 2 w_end )
+        // of the integration by parts on BOTH sides (the orientation is +1 in the face's left element, -1 in its right).
+        auto const& w = dom.lgweights();
+        double sw = 0.;  for( double v : w ) sw += v;
+        if( w.empty() || sw <= 0. || receiver_iel >= dom.n_elem ) return 0.;
+        double const wend = ( receiver_iel == iel_lo? w.back(): w.front() ) * dom.elem_width( receiver_iel ) / sw;
+        if( !( wend > 0. ) ) return 0.;
+        return claim_on_aux? ( receiver_iel == iel_lo? -0.5: 0.5 ) / wend: 1. / wend;
+      }
       if( options.INTERFACE.SAT_FORM == Options::SAT_ENERGY ){
         auto const& w = dom.lgweights();
         double sw = 0.;  for( double v : w ) sw += v;
@@ -3313,6 +3499,44 @@ protected:
   //! @brief Build the frozen weak-SAT consumer list from the receiver graph.
   bool _build_frozen_weak_sat_terms
     ( InterfacePlanDraft& draft ) const;
+
+  //! @brief A state defined by a LINK row (THE LINK RULE, Options::Closure): its definition row and, per
+  //! direction, the states that row differentiates -- the auxiliary's parents there.
+  struct t_LinkAux { size_t row = 0;  std::map<size_t,std::set<size_t>> parents; };
+  //! @brief The states the LINK rows define, state id -> t_LinkAux.  The state a LINK row defines is the one its
+  //! options name (EqnOptions::defines), else the one _defining_rows() infers for it; a LINK row that differentiates
+  //! a state and defines none by either is an error, named in @p why (false returned).
+  bool _link_auxiliaries
+    ( std::map<size_t,t_LinkAux>& aux, std::string& why, std::set<size_t> const* evo = nullptr ) const;
+  //! @brief The coefficient of the derivative along direction @p d of the auxiliary @p a in the row @p row,
+  //! d(row)/d(d_x a), as an expression of the model's DAG (the constant 0 when the row does not differentiate it).
+  //! False, the reason in @p bad, where it cannot be formed.
+  bool _flux_coefficient
+    ( FFVar const& row, size_t const a, size_t const d, FFVar& C, std::string& bad ) const;
+  //! @brief CLOSURE_GALERKIN, THE FLUX-CONDITION RULE and THE NODE RULE (Options::Closure): the boundary rows that
+  //! prescribe an auxiliary's value on a face become the balance rows there, with the conditions of every flux face
+  //! through a node at the edges and corners -- a rewrite of the working model, before it is laid out for the plan
+  //! (and, under the method of lines, before the evolution direction is taken out); a row whose nodes do not all take
+  //! one expression is replaced by one row per set of nodes.  @p n: how many conditions.  False, the reason on the
+  //! error stream, for a condition the rules do not cover.
+  bool _natural_flux_conditions
+    ( size_t& n );
+  //! @brief CLOSURE_GALERKIN's closure, applied to the claims and the receiver graph before the plan is decided:
+  //!   - the claim of an auxiliary across a face its definition differentiates across is WITHDRAWN where a balance row
+  //!     differentiates the auxiliary there; its natural edges into those rows become flux-jump edges (weak only),
+  //!     its other edges are removed;
+  //!   - the claim of each of the auxiliary's parents loses its edges into the auxiliary's definition rows and gains
+  //!     one, with a unit coupling, into every row copy that receives the flux jump.
+  //! Everything else is left as the receiver graph built it.  Returns false, the reason on the error stream, for what
+  //! the closure does not cover (see Options::Closure).
+  bool _galerkin_closure
+    ( std::map<t_InterfaceClaimKey,size_t>& claims, InterfacePlanDraft& draft ) const;
+  //! @brief The strength of a receiver edge's term (_sat_strength): under CLOSURE_GALERKIN what decides between the two
+  //! forms is whether the edge is a flux jump, otherwise whether the claimed state is an order-reduction auxiliary.
+  double _edge_strength
+    ( FFDom const& dom, OCPlan::InterfaceReceiverEdge const& e ) const
+    { return _sat_strength( dom, e.claim_key.iel_lo, e.claim_key.kind, e.receiver_iel,
+                            _galerkin()? e.flux_jump: _is_aux_state_id( e.claim_key.state_id ) ); }
 
   //! @brief Whether an equation-node trace is retained after exact interface replacement.
   bool _keep_eqn_node
@@ -8565,6 +8789,7 @@ OCFEBASE::_pack_plan_input
   // (2026-10-07, WORKPLAN 3.B batch 1), and with them (4.0, 2026-10-09) the PlanOptions fields they set: the builder
   // hard-codes those defaults -- the plan every sweep since rev156 validated.
   in.options.force_bad_keep_explicit = Options::_env_flag( "CRONOS_FORCE_BAD_KEEP_EXPLICIT", false );
+  in.options.galerkin = _galerkin();
 
   in.claims         = claims;
   in.receiver_edges = &draft.receiver_edges;
@@ -8824,7 +9049,7 @@ OCFEBASE::_pack_plan_input
       for( int b : blks ) in.block_drop_eligible[ b ] = _block_drop_eligible( b );
     }
     // True tau-column coefficient per receiver edge (mirrors the weak_sat_terms scalar:
-    // sigma0/1 * face factor [/ iface width for C1] * coupling * orientation; the global
+    // sigma0/1 * face factor [/ iface width for C1] * the receiver's weight * coupling * orientation; the global
     // INTERFACE.TRACE_TAU_SCALE cancels in any dependency test and is omitted).
     in.edge_trace_coeff.reserve( draft.receiver_edges.size() );
     for( auto const& edge : draft.receiver_edges ){
@@ -8832,7 +9057,8 @@ OCFEBASE::_pack_plan_input
       for( auto const& kd : _mDom )
         if( static_cast<size_t>( kd.first.id().second ) == edge.claim_key.dom_id ){ face_dom = &kd.second; break; }
       double tf = 1.;
-      if( face_dom ) tf = _sat_strength( *face_dom, edge.claim_key.iel_lo, edge.claim_key.kind, edge.receiver_iel, _is_aux_state_id( edge.claim_key.state_id ) );
+      if( face_dom ) tf = _edge_strength( *face_dom, edge )
+                        * _row_weight( *face_dom, edge.claim_key.iel_lo, edge.receiver_iel );    // (as the weak_sat_terms scalar)
       in.edge_trace_coeff.push_back( tf * edge.coupling * edge.orientation );
     }
     // Receiver row copies tagged with the DOF on their side.
@@ -8923,6 +9149,9 @@ OCFEBASE::_store_frozen_interface_plan
       _disp( 1 ) << "OCFESLV::setup ** PLAN: GLOBAL decisions APPLIED: exact="
                 << gdec.exact_replacement_rows.size() << " tau=" << gdec.n_trace_var
                 << " constraints=" << gdec.n_trace_constraint << std::endl;
+      if( grep.shadow.n_unreceived )
+        _disp( 1 ) << "OCFESLV::setup ** PLAN: CLOSURE_GALERKIN -- " << grep.shadow.n_unreceived << " continuity claim(s) that no row can receive, at nodes"
+                      " where every row is a condition of its own, are not made: the conditions on the two sides give the value" << std::endl;
       // A weak plan WITHOUT multipliers can still number tau ids (standalone claims) that no column or row
       // realises; they reach _nTraceVar and switch the solver path.  Reported, not changed (NOTES_20260917a).
       if( in.options.imposition == PlanOptions::Imposition::WEAK && !in.options.weak_multipliers && gdec.n_trace_var )
@@ -9370,7 +9599,9 @@ OCFEBASE::_assert_frozen_interface_options_current() const
     || frozen.sat_form        != static_cast<int>( options.INTERFACE.SAT_FORM )
     || frozen.sat_flux        != static_cast<int>( options.INTERFACE.SAT_FLUX )
     || frozen.sat_penalty     != options.INTERFACE.SAT_PENALTY
-    || frozen.trace_tau_scale != options.INTERFACE.TRACE_TAU_SCALE;
+    || frozen.trace_tau_scale != options.INTERFACE.TRACE_TAU_SCALE
+    || frozen.row_weight    != static_cast<int>( _eff_row_weight() )
+    || frozen.closure       != static_cast<int>( _galerkin() );
 
   if( changed ){
     _disp( 2 ) << "OCFESLV::_eval_eqn ** interface-plan options changed after "
@@ -9984,6 +10215,8 @@ OCFEBASE::_build_interface_plan_draft
   draft.options.sat_flux        = static_cast<int>( options.INTERFACE.SAT_FLUX );
   draft.options.sat_penalty     = options.INTERFACE.SAT_PENALTY;
   draft.options.trace_tau_scale = options.INTERFACE.TRACE_TAU_SCALE;
+  draft.options.row_weight    = static_cast<int>( _eff_row_weight() );
+  draft.options.closure       = static_cast<int>( _galerkin() );
 
   bool const prev_build_allowed = _interfacePlanBuildAllowed;
   _interfacePlanBuildAllowed = true;
@@ -10064,7 +10297,9 @@ OCFEBASE::_build_interface_plan_draft
       // else is left exactly as it was (unmatched rescue edges stay rescue, to be silenced and restorable).
       size_t n_promoted = 0, n_pruned = 0;
       std::map<size_t, std::vector<size_t>> by_node;                                  // node -> edge indices
-      for( size_t i = 0; i < draft.receiver_edges.size(); ++i ) by_node[ draft.receiver_edges[i].receiver_emit_flat ].push_back( i );
+      for( size_t i = 0; i < draft.receiver_edges.size(); ++i )
+        if( !draft.receiver_edges[i].flux_jump )                                      // (CLOSURE_GALERKIN) a flux jump is no claim: it takes no row
+          by_node[ draft.receiver_edges[i].receiver_emit_flat ].push_back( i );
       std::vector<OCPlan::InterfaceReceiverEdge> kept = draft.receiver_edges;
       for( auto const& [node, idx] : by_node ){
         // class of each edge at this node: 2 natural, 1 defining row, 0 other
@@ -10444,10 +10679,14 @@ OCFEBASE::_build_frozen_weak_sat_terms
 
     // rev51: _eff_sat_sigma0/1 apply the B1 audit override (CRONOS_SAT_SIGMA0/1) if set,
     // otherwise return options.INTERFACE.SAT_SIGMA0/1 unchanged.  This is the ONLY consumption site.
-    double const tau = _sat_strength( *face_dom, edge.claim_key.iel_lo, edge.claim_key.kind, edge.receiver_iel, _is_aux_state_id( edge.claim_key.state_id ) );
+    double const tau = _edge_strength( *face_dom, edge );
+    term.flux_jump = edge.flux_jump;  term.flux_coeff = edge.flux_coeff;   // CLOSURE_GALERKIN: added to the row as it stands (_eval_eqn)
 
     term.prefactor = tau * term.coupling * term.orientation;   // (rev320: the IC_CONS flux-form branch retired)
-    term.trace_prefactor = term.prefactor * options.INTERFACE.TRACE_TAU_SCALE;
+    // the multiplier's coefficient in this receiver: under ROW_WEIGHT_WIDTH, in inverse proportion to the receiving
+    // element's width, so that its elimination weighs the two rows at the face by their widths (the IC_WEAK penalty
+    // keeps its own strength, _sat_strength)
+    term.trace_prefactor = term.prefactor * options.INTERFACE.TRACE_TAU_SCALE * _row_weight( *face_dom, edge.claim_key.iel_lo, edge.receiver_iel );
 
     // Pre-compile the sparse SAT coefficient list for IC_WEAK evaluation.
     // eval time: buf[flat] += sum_k sat_coeffs[k].second * var[sat_coeffs[k].first]
@@ -10681,7 +10920,14 @@ OCFEBASE::_build_frozen_trace_constraints_and_tau_terms
   // trace-count side channel is used.
   try{
     std::map<t_InterfaceClaimKey,size_t> claims;
+    if( options.INTERFACE.CLOSURE == Options::CLOSURE_GALERKIN && options.INTERFACE.IMPOSITION == Options::IC_WEAK ){
+      std::cerr << "OCFESLV::setup ** CLOSURE_GALERKIN: INTERFACE.CLOSURE = CLOSURE_GALERKIN is a closure of the impositions that keep"
+                   " continuity rows (IC_STRONG, IC_TRACE); IC_WEAK has none -- set CLOSURE_COLLOCATION, or one of those impositions" << std::endl;
+      return false;
+    }
     _prepare_interface_plan_tables( claims, draft, false );
+    // CLOSURE_GALERKIN: which claims are made and which rows receive them, before anything is decided on them
+    if( _galerkin() && !_galerkin_closure( claims, draft ) ) return false;
 
     // Two-pass DROP (pass 2): remove the redundant (column-dependent / implied)
     // continuity claims identified in pass 1 BEFORE any count is taken, so
@@ -12383,9 +12629,525 @@ OCFEBASE::_build_frozen_strong_tau_elimination
   return true;
 }
 
-inline std::map<size_t,size_t>
-OCFEBASE::_defining_rows() const
+inline bool
+OCFEBASE::_link_auxiliaries
+( std::map<size_t,t_LinkAux>& aux, std::string& why, std::set<size_t> const* evo ) const
 {
+  aux.clear();
+  if( !_dag ) return true;
+  std::set<size_t> state_ids;
+  for( auto const& kv : _mVar ) state_ids.insert( static_cast<size_t>( kv.first.id().second ) );
+  // the states a row reads as leaves, and what it differentiates: direction -> states read by a differentiated operand
+  auto leaves = [&]( FFVar const& v ){
+    std::set<size_t> out;
+    if( state_ids.count( static_cast<size_t>( v.id().second ) ) && v.id().first == FFVar::VAR ) out.insert( static_cast<size_t>( v.id().second ) );
+    FFSubgraph const sg = _dag->subgraph( 1, &v );
+    for( FFVar const* l : sg.v_indep ) if( l && state_ids.count( static_cast<size_t>( l->id().second ) ) ) out.insert( static_cast<size_t>( l->id().second ) );
+    return out; };
+  std::map<size_t,size_t> const inferred = _defining_rows( evo );   // state id -> row (a declaration wins there too)
+  for( size_t k = 0; k < _mEqn.size(); ++k ){
+    if( !_mEqn[k].opt || _mEqn[k].opt->role != EqnRole::LINK ) continue;
+    std::map<size_t,std::set<size_t>> diff;
+    FFSubgraph const sg = _dag->subgraph( 1, &_mEqn[k].var );
+    for( auto const& op : sg.l_op ){
+      if( !op || !op->sameid( typeid( FFPartial ) ) ) continue;
+      auto const* pop = mc::type_cast<FFPartial const>( op );
+      if( !pop ) continue;
+      std::set<size_t> reads;
+      for( auto const* vin : op->varin ) if( vin ){ auto const r = leaves( *vin );  reads.insert( r.begin(), r.end() ); }
+      for( auto const& [dv, ord] : pop->Indep().expr ) if( ord ) diff[ static_cast<size_t>( dv.id().second ) ].insert( reads.begin(), reads.end() );
+    }
+    if( diff.empty() ) continue;                                    // differentiates nothing: no derivative is defined here
+    // THE STATE THE ROW DEFINES: (1) declared; (2) reduce_order()'s own record -- the auxiliary the row reads together
+    // with that auxiliary's parent; (3) inferred, the one state the row is linear in without differentiating it
+    size_t a = std::numeric_limits<size_t>::max();
+    if( _mEqn[k].opt->defines.dag() ) a = static_cast<size_t>( _mEqn[k].opt->defines.id().second );
+    if( a == std::numeric_limits<size_t>::max() ){
+      std::set<size_t> const rd = leaves( _mEqn[k].var );
+      for( auto const& d : _auxDef )
+        if( d.parent.id().second >= 0 && rd.count( static_cast<size_t>( d.aux.id().second ) ) && rd.count( static_cast<size_t>( d.parent.id().second ) ) ){
+          a = static_cast<size_t>( d.aux.id().second );  break; }
+    }
+    if( a == std::numeric_limits<size_t>::max() ){
+      size_t n = 0;
+      for( auto const& [sid, row] : inferred ) if( row == k ){ a = sid;  ++n; }
+      if( n != 1 ){
+        why = "the LINK row " + _expr_text( _dag, _mEqn[k].var ) + " differentiates a state but does not say which state it defines: name it"
+              " (EqnOptions::defines)";
+        return false; }
+    }
+    t_LinkAux& A = aux[a];  A.row = k;
+    for( auto const& [d, st] : diff ) for( size_t const p : st ) if( p != a ) A.parents[d].insert( p );
+  }
+  return true;
+}
+
+inline bool
+OCFEBASE::_flux_coefficient
+( FFVar const& row, size_t const a, size_t const d, FFVar& C, std::string& bad ) const
+{
+  // every derivative in the row replaced by a placeholder, the row differentiated in the placeholders of the derivatives
+  // along d that read the auxiliary, times the derivative of their operand in it, the placeholders put back
+  C = FFVar( 0. );  bad.clear();
+  FFVar const* av = nullptr;  for( auto const& kv : _mVar ) if( static_cast<size_t>( kv.first.id().second ) == a ){ av = &kv.first;  break; }
+  try{
+    if( !av ) throw std::runtime_error( "the auxiliary is not a state" );
+    std::vector<FFVar> targ, repl, dop;  std::vector<size_t> hit;  bool reduces = false;
+    FFSubgraph const sg = _dag->subgraph( 1, &row );
+    for( auto const* op : sg.l_op ){
+      if( !op ) continue;
+      if( mc::type_cast<FFIntegral const>( op ) || mc::type_cast<FFEval const>( op ) ) reduces = true;
+      auto const* pop = mc::type_cast<FFPartial const>( op );
+      if( !pop ) continue;
+      size_t ord_d = 0, ord_other = 0;
+      for( auto const& [dv, ord] : pop->Indep().expr ){ if( static_cast<size_t>( dv.id().second ) == d ) ord_d += ord;  else ord_other += ord; }
+      for( size_t i = 0; i < op->varout.size(); ++i ){
+        if( !op->varout[i] ) continue;
+        targ.push_back( *op->varout[i] );  repl.push_back( _dag->add_var( "gal_d" + std::to_string( targ.size() ) ) );
+        if( !ord_d ) continue;
+        FFVar const operand = i < pop->Var().size()? pop->Var()[i]: ( i < op->varin.size() && op->varin[i]? *op->varin[i]: FFVar() );
+        if( !operand.dag() ) throw std::runtime_error( "a derivative whose operand is not found" );
+        bool reads = operand.id() == av->id();
+        if( !reads ){ FFSubgraph const so = _dag->subgraph( 1, &operand );  for( FFVar const* l : so.v_indep ) if( l && l->id() == av->id() ){ reads = true;  break; } }
+        if( !reads ) continue;
+        if( ord_d != 1 || ord_other ) throw std::runtime_error( "it reads the auxiliary through a derivative of order above one" );
+        hit.push_back( targ.size() - 1 );
+        dop.push_back( operand.id() == av->id()? FFVar( 1. ): _dag->FAD( std::vector<FFVar>{ operand }, std::vector<FFVar>{ *av } )[0] );
+      }
+    }
+    if( hit.empty() ) return true;                                  // the row does not differentiate the auxiliary along d: 0
+    FFVar const plain = _dag->substitute( std::vector<FFVar>{ row }, targ, repl )[0];
+    for( size_t m = 0; m < hit.size(); ++m ){
+      FFVar const c = _dag->FAD( std::vector<FFVar>{ plain }, std::vector<FFVar>{ repl[ hit[m] ] } )[0];
+      C = m? C + c*dop[m]: c*dop[m]; }
+    if( !C.cst() ){
+      C = _dag->substitute( std::vector<FFVar>{ C }, repl, targ )[0];
+      if( reduces ) throw std::runtime_error( "the coefficient is not a constant (" + _expr_text( _dag, C ) + ") and the row holds an integral or a point evaluation,"
+                                              " for which it cannot be evaluated node by node" );
+    }
+  }
+  catch( std::exception const& x ){ bad = x.what(); }
+  catch( ... ){ bad = "its coefficient of the auxiliary's derivative could not be formed"; }
+  return bad.empty();
+}
+
+inline bool
+OCFEBASE::_natural_flux_conditions
+( size_t& n )
+{
+  n = 0;
+  if( !_galerkin() || !_dag ) return true;
+  auto fail = [&]( std::string const& what ){ std::cerr << "OCFESLV::setup ** CLOSURE_GALERKIN: " << what << std::endl;  return false; };
+  auto partials_along = [&]( FFVar const& expr, FFVar const& dv ){  // the operands the expression differentiates along dv
+    std::vector<FFVar> out;
+    FFSubgraph const sg = _dag->subgraph( 1, &expr );
+    for( auto const* op : sg.l_op ){
+      auto const* pop = op? mc::type_cast<FFPartial const>( op ): nullptr;
+      if( !pop ) continue;
+      bool along = false;  for( auto const& [v, ord] : pop->Indep().expr ) if( ord && v.id() == dv.id() ) along = true;
+      if( along ) for( size_t i = 0; i < op->varout.size(); ++i ) if( op->varout[i] )
+        out.push_back( i < pop->Var().size()? pop->Var()[i]: ( i < op->varin.size() && op->varin[i]? *op->varin[i]: FFVar() ) );
+    }
+    return out; };
+  auto reads = [&]( FFVar const& expr, FFVar const& v ){
+    if( expr.id() == v.id() ) return true;
+    FFSubgraph const sg = _dag->subgraph( 1, &expr );
+    for( FFVar const* l : sg.v_indep ) if( l && l->id() == v.id() ) return true;
+    return false; };
+  auto state_of = [&]( size_t id ) -> FFVar const* { for( auto const& kv : _mVar ) if( static_cast<size_t>( kv.first.id().second ) == id ) return &kv.first;  return nullptr; };
+
+  // the evolution rows by their structure (the plan's own set is filled later), and the auxiliaries by the LINK rule
+  std::set<size_t> evo;
+  if( _evolution_dom_set && _evolution_dom_var.dag() )
+    for( size_t k = 0; k < _mEqn.size(); ++k ) if( !partials_along( _mEqn[k].var, _evolution_dom_var ).empty() ) evo.insert( k );
+  std::map<size_t,t_LinkAux> aux;  std::string why;
+  if( !_link_auxiliaries( aux, why, &evo ) ) return fail( why );
+  if( aux.empty() ) return true;
+
+  // THE SPATIAL DIRECTIONS, and where a row is declared along one: bit 0 the lower end, bit 1 the interior, bit 2 the upper end
+  struct t_Dir { FFVar v;  FFDom const* D;  size_t id; };
+  std::vector<t_Dir> dirs;
+  for( auto const& [v, D] : _mDom ) if( !( _evolution_dom_set && v.id() == _evolution_dom_var.id() ) ) dirs.push_back( { v, &D, static_cast<size_t>( v.id().second ) } );
+  auto cover = []( int m ){ return m == FFDom::LB? 1: m == FFDom::UB? 4: m == 0? 7: m == 1? 6: m == 2? 3: m == 3? 2: 0; };
+  auto covers = [&]( t_Eqn const& e, size_t j ){ auto it = e.dom.find( dirs[j].v );  return it == e.dom.end()? -1: cover( it->second ); };
+  auto face_name = [&]( size_t j, int bit ){ return std::string( bit == 1? "lower": "upper" ) + " face of " + dirs[j].v.name(); };
+  auto end_weight = [&]( size_t j, int bit ){ FFDom const& D = *dirs[j].D;             // of the boundary node of the domain's face
+    return _end_weight( D, bit == 1? 0: D.n_elem - 1, bit != 1 ); };
+
+  // THE BALANCE ROWS: the rows that differentiate an auxiliary along its direction, with their coefficient of that derivative
+  std::map<std::tuple<size_t,size_t,size_t>,FFVar> coef;            // (row, auxiliary, direction index) -> d(row)/d(d_x a), where it is not 0
+  std::map<size_t,std::set<size_t>> fields;                         // balance row -> the parents of the auxiliaries it differentiates
+  for( size_t k = 0; k < _mEqn.size(); ++k ){
+    if( !_mEqn[k].opt || ( _mEqn[k].opt->role != EqnRole::INTERIOR && _mEqn[k].opt->role != EqnRole::SURFACE ) ) continue;
+    for( auto const& [a, A] : aux ) for( size_t j = 0; j < dirs.size(); ++j ){
+      auto itp = A.parents.find( dirs[j].id );  if( itp == A.parents.end() ) continue;
+      FFVar C;  std::string bad;
+      if( !_flux_coefficient( _mEqn[k].var, a, dirs[j].id, C, bad ) || ( C.cst() && C.num().val() == 0. ) ) continue;
+      coef[ std::make_tuple( k, a, j ) ] = C;  fields[k].insert( itp->second.begin(), itp->second.end() );
+    }
+  }
+  if( coef.empty() ) return true;
+
+  // THE CONDITIONS, face by face.  A BOUNDARY row declared on ONE face is, for a balance row,
+  //   a FLUX condition       when it reads there an auxiliary of the face's direction -- as the state, or as the derivative
+  //                          it stands for -- which the balance row differentiates along it (Lobatto nodes);
+  //   an ESSENTIAL condition when it reads none, and reads the field of an auxiliary the balance row differentiates.
+  struct t_Cond { size_t row;  bool flux;  size_t a;  std::vector<size_t> bal;  size_t of = std::numeric_limits<size_t>::max();  FFVar beta; };
+  typedef std::pair<size_t,int> t_Face;                             // (direction index, 1 lower | 4 upper)
+  std::map<t_Face,std::vector<t_Cond>> faces;
+  for( size_t b = 0; b < _mEqn.size(); ++b ){
+    t_Eqn const& be = _mEqn[b];
+    if( !be.opt || be.opt->role != EqnRole::BOUNDARY ) continue;
+    std::vector<size_t> pts;
+    for( size_t j = 0; j < dirs.size(); ++j ){ int const c = covers( be, j );  if( c == 1 || c == 4 ) pts.push_back( j ); }
+    if( pts.empty() ) continue;
+    // the auxiliaries the row reads along each of its point directions, that a balance row differentiates there
+    std::vector<std::pair<size_t,size_t>> on;                       // (direction index, auxiliary)
+    for( size_t const j : pts ){
+      if( !_closure_nodes( *dirs[j].D ) ) continue;
+      for( auto const& [a, A] : aux ){
+        auto itp = A.parents.find( dirs[j].id );  FFVar const* av = state_of( a );
+        if( itp == A.parents.end() || !av ) continue;
+        bool r = reads( be.var, *av ), written = false;
+        for( FFVar const& operand : partials_along( be.var, dirs[j].v ) )   // ... or its parent's derivative, written out
+          for( size_t const p : itp->second ){ FFVar const* pv = state_of( p );  if( pv && operand.dag() && operand.id() == pv->id() ) written = true; }
+        // a moving direction (set_moving_coordinate): the derivative left written out is along the reference coordinate,
+        // not the auxiliary -- the rewrite reads the auxiliary wherever the auxiliary IS that derivative
+        if( written && !r && _mMove.count( dirs[j].v ) )
+          return fail( "the boundary row " + _expr_text( _dag, be.var ) + " differentiates along the moving direction " + dirs[j].v.name()
+                       + " a state whose auxiliary is not that derivative: write the condition on the auxiliary " + av->name() + ", or use CLOSURE_COLLOCATION" );
+        r = r || written;
+        bool differentiated = false;
+        for( auto const& kv : coef ) if( std::get<1>( kv.first ) == a && std::get<2>( kv.first ) == j ) differentiated = true;
+        if( r && differentiated ) on.push_back( { j, a } );
+      }
+    }
+    if( pts.size() > 1 ){                                           // declared on an edge or a corner alone
+      if( !on.empty() )
+        return fail( "the boundary row " + _expr_text( _dag, be.var ) + " is a flux condition declared on an edge or a corner alone: the natural imposition gives such"
+                     " a node the balance row with the flux conditions of the faces through it -- declare the condition on its face, or use CLOSURE_COLLOCATION" );
+      continue;                                                     // an essential condition there holds its nodes, as declared
+    }
+    size_t const j = pts.front();  int const bit = covers( be, j );
+    if( on.size() > 1 )
+      return fail( "the boundary row " + _expr_text( _dag, be.var ) + " at the " + face_name( j, bit ) + " reads more than one auxiliary that a balance row differentiates"
+                   " there: one flux per condition is what the natural imposition takes -- use CLOSURE_COLLOCATION for this model" );
+    t_Cond c{ b, !on.empty(), on.empty()? 0: on.front().second, {} };
+    for( auto const& [k, par] : fields ){
+      if( c.flux ){ if( coef.count( std::make_tuple( k, c.a, j ) ) ) c.bal.push_back( k ); }
+      else for( size_t const p : par ){ FFVar const* pv = state_of( p );  if( pv && reads( be.var, *pv ) ){ c.bal.push_back( k );  break; } }
+    }
+    if( !c.bal.empty() ) faces[ t_Face( j, bit ) ].push_back( c );
+  }
+
+  // each condition takes ONE balance row on its face: a matching (augmenting paths; the faces hold a handful of rows),
+  // the flux conditions first -- each must find its row -- then the essential ones, where a row is left for them
+  std::map<std::pair<t_Face,size_t>,size_t> cond_of;                // (face, balance row) -> the condition that holds its place there
+  bool any_flux = false;
+  for( auto& [face, conds] : faces ){
+    std::map<size_t,size_t> taken;                                  // balance row -> condition
+    std::function<bool(size_t,std::set<size_t>&)> place = [&]( size_t i, std::set<size_t>& seen ){
+      for( size_t const k : conds[i].bal ){
+        if( !seen.insert( k ).second ) continue;
+        auto it = taken.find( k );
+        if( it == taken.end() || place( it->second, seen ) ){ taken[k] = i;  return true; } }
+      return false; };
+    for( int pass = 0; pass < 2; ++pass )
+      for( size_t i = 0; i < conds.size(); ++i ){
+        if( conds[i].flux != ( pass == 0 ) ) continue;
+        std::set<size_t> seen;
+        if( !place( i, seen ) && conds[i].flux )
+          return fail( "the flux condition " + _expr_text( _dag, _mEqn[ conds[i].row ].var ) + " at the " + face_name( face.first, face.second ) + " finds no balance row of"
+                       " its own (the rows that differentiate " + state_name_of_id( conds[i].a ) + " there are taken by other conditions) -- use CLOSURE_COLLOCATION for this model" ); }
+    for( auto const& [k, i] : taken ){ conds[i].of = k;  cond_of[ { face, k } ] = i;  if( conds[i].flux ) any_flux = true; }
+  }
+  if( !any_flux ) return true;
+
+  // the coefficient of each flux condition in its auxiliary, beta = dB/da (the auxiliary read as the state, or as the derivative it stands for)
+  for( auto& [face, conds] : faces ){
+    size_t const d = dirs[face.first].id;  FFVar const& dv = dirs[face.first].v;
+    for( auto& c : conds ){
+      if( !c.flux ) continue;
+      FFVar const B = _mEqn[c.row].var;  FFVar const* av = state_of( c.a );
+      try{
+        std::vector<FFVar> targ, repl;  std::vector<size_t> hit;
+        FFSubgraph const sg = _dag->subgraph( 1, &B );
+        for( auto const* op : sg.l_op ){
+          auto const* pop = op? mc::type_cast<FFPartial const>( op ): nullptr;
+          if( !pop ) continue;
+          size_t ord_d = 0, ord_other = 0;
+          for( auto const& [v, ord] : pop->Indep().expr ){ if( v.id() == dv.id() ) ord_d += ord;  else ord_other += ord; }
+          for( size_t j = 0; j < op->varout.size(); ++j ){
+            if( !op->varout[j] ) continue;
+            targ.push_back( *op->varout[j] );  repl.push_back( _dag->add_var( "gal_b" + std::to_string( targ.size() ) ) );
+            FFVar const operand = j < pop->Var().size()? pop->Var()[j]: ( j < op->varin.size() && op->varin[j]? *op->varin[j]: FFVar() );
+            bool parent = false;
+            for( size_t const p : aux.at( c.a ).parents.at( d ) ){ FFVar const* pv = state_of( p );  if( pv && operand.dag() && operand.id() == pv->id() ) parent = true; }
+            if( ord_d == 1 && !ord_other && parent ) hit.push_back( targ.size() - 1 );
+          }
+        }
+        FFVar const plain = targ.empty()? B: _dag->substitute( std::vector<FFVar>{ B }, targ, repl )[0];
+        FFVar bt = _dag->FAD( std::vector<FFVar>{ plain }, std::vector<FFVar>{ *av } )[0];
+        for( size_t const h : hit ) bt = bt + _dag->FAD( std::vector<FFVar>{ plain }, std::vector<FFVar>{ repl[h] } )[0];
+        if( !bt.cst() && !targ.empty() ) bt = _dag->substitute( std::vector<FFVar>{ bt }, repl, targ )[0];
+        if( bt.cst() && bt.num().val() == 0. ) throw std::runtime_error( "its coefficient of " + av->name() + " is zero" );
+        c.beta = bt;
+      }
+      catch( std::exception const& x ){ return fail( "the flux condition " + _expr_text( _dag, B ) + " at the " + face_name( face.first, face.second ) + ": " + x.what() + " -- use CLOSURE_COLLOCATION for this model" ); }
+      catch( ... ){ return fail( "the flux condition " + _expr_text( _dag, B ) + " at the " + face_name( face.first, face.second ) + ": its coefficient of the auxiliary could not be formed"
+                                 " -- use CLOSURE_COLLOCATION for this model" ); }
+    }
+  }
+
+  // THE ROWS.  A flux condition holds the nodes it is declared on -- the interior of its face and, where its masks say so,
+  // the edges and corners where other faces pass.  At each of them, by THE NODE RULE:
+  //   - a node that also lies on a face whose condition for the same balance row is essential is that condition's;
+  //   - otherwise the node's row is the balance row R with the residual B of the flux condition of every face through it,
+  //         w ( R  +  sum_faces  s ( c / beta ) B / w_end )  =  0,       s = +1 at a lower face, -1 at an upper one,
+  //     w the end weight of the condition's own face (a scaling: on the interior of a face this is w_end R +- (c/beta) B).
+  // One expression over the declared nodes where that is one expression; else one row per set of nodes (the interior of the
+  // face, each edge, each corner), in the place of the declared one.
+  std::vector<FFVar> B0( _mEqn.size() );  for( size_t r = 0; r < _mEqn.size(); ++r ) B0[r] = _mEqn[r].var;   // the conditions as declared
+  auto terms_of_face = [&]( size_t k, t_Face const& f, double scale, FFVar& e ) {   // + scale * s * sum ( c / beta ) B over the face's flux conditions
+    auto itf = faces.find( f );  if( itf == faces.end() ) return;
+    double const s = f.second == 1? 1.: -1.;
+    for( auto const& c : itf->second ){
+      if( !c.flux || c.of == std::numeric_limits<size_t>::max() ) continue;
+      auto itc = coef.find( std::make_tuple( k, c.a, f.first ) );  if( itc == coef.end() ) continue;
+      FFVar const& C = itc->second;
+      FFVar const g = ( C.cst() && c.beta.cst() )? FFVar( C.num().val() / c.beta.num().val() ): C / c.beta;
+      e = e + ( scale * s ) * g * B0[c.row];
+    }
+  };
+  std::vector<t_Eqn> added;
+  for( auto& [face, conds] : faces ){
+    size_t const i = face.first;  int const side = face.second;
+    for( auto const& c : conds ){
+      if( !c.flux ) continue;
+      size_t const b = c.row, k = c.of;
+      t_Eqn const be = _mEqn[b];  t_Eqn const& re = _mEqn[k];
+      std::string const what = "the flux condition " + _expr_text( _dag, B0[b] ) + " at the " + face_name( i, side );
+      // the two rows are declared along the same directions, and over the same nodes of the evolution direction
+      bool same = be.dom.size() == re.dom.size();
+      for( auto const& [v, m] : be.dom ){ auto it2 = re.dom.find( v );  if( it2 == re.dom.end() ) same = false;
+        else if( _evolution_dom_set && v.id() == _evolution_dom_var.id() && it2->second != m ) same = false; }
+      if( !same )
+        return fail( what + " and its balance row " + _expr_text( _dag, re.var ) + " are not declared along the same directions, or not over the same nodes of "
+                     + ( _evolution_dom_set? _evolution_dom_var.name(): std::string( "the evolution direction" ) ) + " -- use CLOSURE_COLLOCATION for this model" );
+      // the sets of nodes the condition is declared on: one position (lower end, interior, upper end) per spatial direction
+      std::vector<std::vector<int>> strata( 1 );
+      for( size_t j = 0; j < dirs.size(); ++j ){
+        int const cv = covers( be, j );  if( cv < 0 ) continue;
+        std::vector<std::vector<int>> next;
+        for( auto const& s0 : strata ) for( int const bit : { 1, 2, 4 } ) if( cv & bit ){ next.push_back( s0 );  next.back().push_back( bit ); }
+        strata.swap( next );
+      }
+      std::vector<size_t> jd;  for( size_t j = 0; j < dirs.size(); ++j ) if( covers( be, j ) >= 0 ) jd.push_back( j );
+      double const wi = end_weight( i, side );
+      std::vector<std::pair<std::vector<int>,FFVar>> rows;          // (the node set, its row)
+      std::map<std::string,FFVar> by_kind;  std::vector<std::string> kind_of;
+      for( auto const& st : strata ){
+        // the balance row is not collocated there: the condition holds its place
+        bool rcov = true;
+        for( size_t q = 0; q < jd.size(); ++q ) if( !( covers( re, jd[q] ) & st[q] ) ) rcov = false;
+        if( rcov )
+          return fail( what + " and its balance row " + _expr_text( _dag, re.var ) + " are declared over the same nodes: the condition is to hold the place of"
+                       " the balance row at the nodes it is declared on -- use CLOSURE_COLLOCATION for this model" );
+        // the other faces through these nodes, and the condition each has for this balance row
+        std::string kind = "n";  size_t ess = std::numeric_limits<size_t>::max();
+        for( size_t q = 0; q < jd.size(); ++q ){
+          if( jd[q] == i || st[q] == 2 ) continue;
+          auto itc = cond_of.find( { t_Face( jd[q], st[q] ), k } );
+          if( itc != cond_of.end() && !faces.at( t_Face( jd[q], st[q] ) )[ itc->second ].flux && ess == std::numeric_limits<size_t>::max() )
+            ess = faces.at( t_Face( jd[q], st[q] ) )[ itc->second ].row;
+          kind += ":" + std::to_string( jd[q] ) + ( st[q] == 1? "L": "U" );
+        }
+        if( ess != std::numeric_limits<size_t>::max() ) kind = "e" + std::to_string( ess );
+        kind_of.push_back( kind );
+        if( by_kind.count( kind ) ) continue;
+        FFVar e;
+        if( ess != std::numeric_limits<size_t>::max() ) e = B0[ess];
+        else{
+          e = wi * re.var;
+          terms_of_face( k, face, 1., e );
+          for( size_t q = 0; q < jd.size(); ++q ){
+            if( jd[q] == i || st[q] == 2 ) continue;
+            if( !_closure_nodes( *dirs[ jd[q] ].D ) ) continue;
+            terms_of_face( k, t_Face( jd[q], st[q] ), wi / end_weight( jd[q], st[q] ), e );
+          }
+        }
+        by_kind[kind] = e;
+      }
+      size_t n_ess = 0, n_multi = 0;
+      for( auto const& kd : kind_of ){ if( kd[0] == 'e' ) ++n_ess;  else if( kd.size() > 1 ) ++n_multi; }
+      _disp( 1 ) << "OCFESLV::setup ** PLAN: CLOSURE_GALERKIN -- " << what << " (on " << state_name_of_id( c.a ) << ") is imposed the natural way: its row is the balance row "
+                 << _expr_text( _dag, re.var ) << " at the boundary node, by its end weight " << wi << ", with the condition in place of the one-sided flux";
+      if( n_multi ) _disp( 1 ) << "; at " << n_multi << " edge(s) or corner(s) of the face, with the flux conditions of the other faces through them";
+      if( n_ess )   _disp( 1 ) << "; " << n_ess << " edge(s) or corner(s) of the face are held by the essential condition of another face through them";
+      _disp( 1 ) << std::endl;
+      ++n;
+      if( by_kind.size() == 1 ){ _mEqn[b].var = by_kind.begin()->second;  continue; }
+      // one row per set of nodes
+      bool first = true;
+      for( size_t r = 0; r < strata.size(); ++r ){
+        t_Eqn row{ by_kind.at( kind_of[r] ), be.dom, first? be.opt: be.opt->clone() };
+        for( size_t q = 0; q < jd.size(); ++q ) row.dom[ dirs[ jd[q] ].v ] = strata[r][q] == 1? FFDom::LB: strata[r][q] == 4? FFDom::UB: FFDom::ALL - FFDom::LB - FFDom::UB;
+        if( first ){ _mEqn[b] = row;  first = false; } else added.push_back( row );
+      }
+    }
+  }
+  for( auto& e : added ) _mEqn.push_back( std::move( e ) );
+  return true;
+}
+
+inline bool
+OCFEBASE::_galerkin_closure
+( std::map<t_InterfaceClaimKey,size_t>& claims, InterfacePlanDraft& draft ) const
+{
+  typedef OCPlan::InterfaceReceiverEdge Edge;
+  std::map<size_t,t_LinkAux> aux;  std::string why;
+  if( !_link_auxiliaries( aux, why ) ){ std::cerr << "OCFESLV::setup ** CLOSURE_GALERKIN: " << why << std::endl;  return false; }
+  auto dom_of = [&]( size_t did ) -> std::pair<FFVar const*,FFDom const*> {
+    for( auto const& [dv, dom] : _mDom ) if( static_cast<size_t>( dv.id().second ) == did ) return { &dv, &dom };
+    return { nullptr, nullptr }; };
+  auto dom_name = [&]( size_t did ){ auto const d = dom_of( did );  return d.first? d.first->name(): std::string( "?" ); };
+  auto is_link = [&]( size_t row ){ return row < _mEqn.size() && _mEqn[row].opt && _mEqn[row].opt->role == EqnRole::LINK; };
+  auto is_natural = [&]( Edge const& e ){
+    return e.source == OCPlan::InterfaceEdgeSource::PRINCIPAL_SYMBOL && e.weak_sat_allowed && e.row_id < _mEqn.size()
+        && std::fabs( e.coupling ) > 64. * DBL_EPSILON; };
+  // whether an edge's claim is an auxiliary's, across a face its definition differentiates across
+  auto aux_of = [&]( Edge const& e ) -> t_LinkAux const* {
+    auto it = aux.find( e.claim_key.state_id );
+    return it != aux.end() && it->second.parents.count( e.claim_key.dom_id )? &it->second: nullptr; };
+
+  // 1. THE GALERKIN AUXILIARIES: per direction, those a balance row differentiates.  Checked on the way: the nodes, an
+  //    auxiliary differentiated by another definition, and the coefficient of the auxiliary's derivative.
+  std::set<std::pair<size_t,size_t>> gal;                           // (auxiliary, direction)
+  for( auto const& e : draft.receiver_edges ){
+    if( !aux_of( e ) || !is_natural( e ) ) continue;
+    size_t const a = e.claim_key.state_id, d = e.claim_key.dom_id;
+    if( is_link( e.row_id ) ){
+      std::cerr << "OCFESLV::setup ** CLOSURE_GALERKIN: the auxiliary " << state_name_of_id( a ) << " is differentiated along " << dom_name( d )
+                << " by another definition row (" << _expr_text( _dag, _mEqn[ e.row_id ].var ) << "): an operator of order three or more,"
+                   " for which the closure is not defined -- use CLOSURE_COLLOCATION for this model" << std::endl;
+      return false;
+    }
+    if( !gal.insert( { a, d } ).second ) continue;
+    auto const dd = dom_of( d );
+    if( !dd.second || !_closure_nodes( *dd.second ) ){
+      std::cerr << "OCFESLV::setup ** CLOSURE_GALERKIN: " << state_name_of_id( a ) << " is an auxiliary along " << dom_name( d )
+                << ", whose elements do not have a node at each end (FFDom::LGL or FFDom::CGL): the closure weighs the rows at a"
+                   " face by the quadrature weights of its two end nodes" << std::endl;
+      return false;
+    }
+  }
+  // an auxiliary by the LINK rule that no balance row receives: said, since it is then CLOSURE_COLLOCATION's -- continuous
+  { std::string left;
+    for( auto const& [a, A] : aux ) for( auto const& [d, par] : A.parents ) if( !gal.count( { a, d } ) ) left += " " + state_name_of_id( a ) + " (along " + dom_name( d ) + ")";
+    if( !left.empty() )
+      _disp( 1 ) << "OCFESLV::setup ** PLAN: CLOSURE_GALERKIN -- defined by a LINK row, but received by no balance row (none differentiates it there, or with a"
+                    " coefficient that is 0 at the reference values): left as CLOSURE_COLLOCATION leaves it --" << left << std::endl; }
+
+  // THE COEFFICIENT of each flux jump: the receiving row's coefficient of the auxiliary's derivative across the face,
+  // d(row)/d(d_x a), taken from the row itself -- every derivative in the row replaced by a placeholder, the row
+  // differentiated in the placeholders of the derivatives that read the auxiliary, times the derivative of their
+  // operand in it, the placeholders put back.  A constant becomes the edge's coupling; anything else is kept as an
+  // expression and evaluated at the node (_eval_eqn).  (The classified symbol is not used: it holds the coefficient at
+  // the reference values only, and has no entry for a row outside the classification.)
+  struct t_Coef { bool cst = true;  double val = 0.;  size_t id = std::numeric_limits<size_t>::max(); };
+  std::map<std::tuple<size_t,size_t,size_t>,t_Coef> coef;           // (row, auxiliary, direction)
+  _fluxCoef.clear();  _sgFluxCoef.clear();
+  for( auto const& e : draft.receiver_edges ){
+    size_t const a = e.claim_key.state_id, d = e.claim_key.dom_id;
+    if( !gal.count( { a, d } ) || !is_natural( e ) || coef.count( std::make_tuple( e.row_id, a, d ) ) ) continue;
+    FFVar const row = _mEqn[ e.row_id ].var;
+    std::string bad;  FFVar C( 0. );
+    _flux_coefficient( row, a, d, C, bad );
+    if( !bad.empty() ){
+      std::cerr << "OCFESLV::setup ** CLOSURE_GALERKIN: the flux jump of " << state_name_of_id( a ) << " along " << dom_name( d ) << " in the row "
+                << _expr_text( _dag, row ) << ": " << bad << " -- use CLOSURE_COLLOCATION for this model" << std::endl;
+      return false;
+    }
+    t_Coef& K = coef[ std::make_tuple( e.row_id, a, d ) ];
+    if( C.cst() ){ K.val = C.num().val(); }
+    else{ K.cst = false;  K.val = 1.;  K.id = _fluxCoef.size();  _fluxCoef.push_back( C );  _sgFluxCoef.push_back( std::make_shared<FFSubgraph>( _dag->subgraph( 1, &_fluxCoef.back() ) ) ); }
+  }
+  // the corner rule, put back for the auxiliaries left to CLOSURE_COLLOCATION (their claims stay, and the rule with them)
+  { std::set<t_InterfaceClaimKey> back;
+    for( auto const& key : _galerkinCornerKept ) if( !gal.count( { key.state_id, key.dom_id } ) ) back.insert( key );
+    if( !back.empty() ){
+      std::vector<Edge> kept0;  kept0.reserve( draft.receiver_edges.size() );
+      for( auto const& e : draft.receiver_edges ) if( !back.count( e.claim_key ) ) kept0.push_back( e );
+      draft.receiver_edges.swap( kept0 );
+      for( auto const& key : back ){ claims.erase( key );  _cornerSuppressedClaims.insert( key ); }
+    }
+  }
+
+  if( gal.empty() ){
+    _disp( 2 ) << "OCFESLV::setup ** PLAN: CLOSURE_GALERKIN -- no auxiliary is differentiated by a balance row: the plan is CLOSURE_COLLOCATION's,"
+                  " the rows at a face weighed by their end-node weights" << std::endl;
+    return true;
+  }
+
+  // 2. THE RECEIVER GRAPH.  The definition rows of the Galerkin auxiliaries, per direction, and their parents there
+  std::set<std::tuple<size_t,size_t,size_t>> def_of_parent;         // (definition row, direction, parent)
+  for( auto const& [a, d] : gal ) for( size_t const p : aux.at( a ).parents.at( d ) ) def_of_parent.insert( std::make_tuple( aux.at( a ).row, d, p ) );
+  typedef std::tuple<size_t,size_t,size_t,size_t,std::vector<std::pair<size_t,size_t>>,size_t> EdgeId;   // (state, dom, iel_lo, face | row, block, flat)
+  auto edge_id = [&]( t_InterfaceClaimKey const& ck, Edge const& e ){
+    return std::make_tuple( ck.state_id * ( _mEqn.size() + 1 ) + e.row_id, ck.dom_id, ck.iel_lo, ck.face, e.receiver_block_el, e.receiver_emit_flat ); };
+  std::set<EdgeId> have;                                            // the edges the parents' claims already have
+  for( auto const& e : draft.receiver_edges ) have.insert( edge_id( e.claim_key, e ) );
+  auto claim_of = [&]( size_t p, t_InterfaceClaimKey const& of_aux ) -> t_InterfaceClaimKey const* {
+    for( auto const& kv : claims )
+      if( kv.first.state_id == p && kv.first.dom_id == of_aux.dom_id && kv.first.iel_lo == of_aux.iel_lo && kv.first.face == of_aux.face
+       && kv.first.kind == CLAIM_EXACT_C0 ) return &kv.first;
+    return nullptr; };
+  std::vector<Edge> kept;  kept.reserve( draft.receiver_edges.size() );
+  size_t n_flux = 0, n_mult = 0, n_dropped_aux = 0, n_dropped_def = 0, n_noclaim = 0, n_varcoef = 0;
+  for( auto const& e : draft.receiver_edges ){
+    size_t const s = e.claim_key.state_id, d = e.claim_key.dom_id;
+    if( gal.count( { s, d } ) ){
+      if( !is_natural( e ) ){ ++n_dropped_aux;  continue; }         // a rescued receiver of a claim that is no longer made
+      t_Coef const& K = coef.at( std::make_tuple( e.row_id, s, d ) );
+      if( K.cst && std::fabs( K.val ) <= 64. * DBL_EPSILON ){ ++n_dropped_aux;  continue; }   // the row does not differentiate the auxiliary after all
+      Edge f = e;  f.flux_jump = true;  f.trace_tau_allowed = false;  f.coupling = K.val;  f.flux_coeff = K.id;  f.coupling_undefined = false;
+      kept.push_back( f );  ++n_flux;  if( !K.cst ) ++n_varcoef;
+      for( size_t const p : aux.at( s ).parents.at( d ) ){          // the parent's multiplier, in the same row copy
+        t_InterfaceClaimKey const* pk = claim_of( p, e.claim_key );
+        if( !pk ){ ++n_noclaim;  continue; }                        // the parent makes no claim there (pinned, or implied)
+        if( !have.insert( edge_id( *pk, e ) ).second ) continue;    // the row differentiates the parent itself, too
+        Edge m = e;  m.claim_key = *pk;  m.coupling = 1.;  m.coupling_undefined = false;
+        kept.push_back( m );  ++n_mult;
+      }
+      continue;
+    }
+    if( def_of_parent.count( std::make_tuple( e.row_id, d, s ) ) ){ ++n_dropped_def;  continue; }   // the lifting into the definition
+    kept.push_back( e );
+  }
+  draft.receiver_edges.swap( kept );
+
+  // 3. THE CLAIMS of the Galerkin auxiliaries across those faces are withdrawn
+  size_t n_withdrawn = 0;
+  for( auto it = claims.begin(); it != claims.end(); )
+    if( gal.count( { it->first.state_id, it->first.dom_id } ) ){ it = claims.erase( it );  ++n_withdrawn; } else ++it;
+
+  _disp( 2 ) << "OCFESLV::setup ** PLAN: CLOSURE_GALERKIN --";
+  for( auto const& [a, d] : gal ){
+    _disp( 2 ) << " " << state_name_of_id( a ) << " is an auxiliary along " << dom_name( d ) << " (of";
+    for( size_t const p : aux.at( a ).parents.at( d ) ) _disp( 2 ) << " " << state_name_of_id( p );
+    _disp( 2 ) << ");";
+  }
+  _disp( 2 ) << " " << n_withdrawn << " claim(s) withdrawn, " << n_flux << " flux-jump term(s) (" << n_varcoef << " with a coefficient evaluated at the node), " << n_mult
+             << " multiplier edge(s) into the rows that receive them, " << n_dropped_def << " edge(s) into definition rows and "
+             << n_dropped_aux << " rescued edge(s) removed" << ( n_noclaim? ", " + std::to_string( n_noclaim ) + " flux-jump term(s) where the parent makes no claim": std::string() )
+             << std::endl;
+  return true;
+}
+
+inline std::map<size_t,size_t>
+OCFEBASE::_defining_rows( std::set<size_t> const* evo ) const
+{
+  std::set<size_t> const& evo_rows = evo? *evo: _evoDerivRows;
   std::map<size_t,size_t> out;
   // declared
   for( size_t ei = 0; ei < _mEqn.size(); ++ei )
@@ -12395,7 +13157,7 @@ OCFEBASE::_defining_rows() const
   std::map<size_t, std::vector<std::pair<size_t,int>>> cand;   // state -> [(row, letter)]
   for( size_t ei = 0; ei < _mEqn.size(); ++ei ){
     if( !_mEqn[ei].opt || !_mEqn[ei].opt->participate_in_classification ) continue;
-    if( _evoDerivRows.count( ei ) ) continue;                     // a definition is not an evolution row
+    if( evo_rows.count( ei ) ) continue;                          // a definition is not an evolution row
     try {
       std::vector<FFInv> invVar( _vVar.size() );
       for( size_t k = 0; k < _vVar.size(); ++k ) invVar[k].indep( (int)k );
@@ -12446,6 +13208,17 @@ OCFEBASE::_prepare_interface_plan_tables
   // unchanged.  Computed once here; the loop reads it.
   std::map<size_t,size_t> const defrow_once = _defining_rows();
   _rankImpliedClaims.clear();        // rev160
+  // CLOSURE_GALERKIN: the auxiliaries by the LINK rule, per direction.  Their claims are withdrawn by _galerkin_closure
+  // and their receiver edges carry the jump of the flux -- which is a term of the face's row, not a condition, and is
+  // there at EVERY node of a face: the corner rule below, which drops the claims that are redundant where the faces of
+  // several directions meet, must not drop it (it left one of the four jumps out where four elements meet).
+  std::set<std::pair<size_t,size_t>> galerkin_aux;
+  _galerkinCornerKept.clear();
+  if( _galerkin() ){
+    std::map<size_t,t_LinkAux> aux;  std::string why;
+    if( _link_auxiliaries( aux, why ) )
+      for( auto const& [a, A] : aux ) for( auto const& [d, par] : A.parents ) galerkin_aux.insert( { a, d } );
+  }
   size_t const invalid_claim_id = std::numeric_limits<size_t>::max();
 
   std::map<t_InterfaceClaimKey,size_t> interface_claims_master;
@@ -14142,10 +14915,15 @@ OCFEBASE::_prepare_interface_plan_tables
                   corner_dims.push_back
                     ({ 0, cp.pdom, cp.pvar, cp.pdom->n_node, cp.pdom->n_elem, cp.iel, kq });
                 }
-                bool const corner_suppressed = reduced_flux_state_continuity
+                bool const corner_hit = reduced_flux_state_continuity
                  && _suppress_tensor_interface_corner
                     ( dir_type, false, eqnopt.block_id, *cd.pvar, corner_dims,
                       state_by_id( state_id ) );
+                // CLOSURE_GALERKIN: an auxiliary's edges are kept there (see galerkin_aux above); _galerkin_closure
+                // puts the rule back for an auxiliary that it leaves to CLOSURE_COLLOCATION
+                bool const corner_kept = corner_hit && galerkin_aux.count( { state_id, static_cast<size_t>( cd.pvar->id().second ) } );
+                if( corner_kept ) _galerkinCornerKept.insert( key );
+                bool const corner_suppressed = corner_hit && !corner_kept;
 #ifdef MC__OCFESLV_CORNER_SUPPRESS_PROBE
                 {
                   // #earlier-dims that fire the corner predicate (the 2D-vs-3D
@@ -15422,6 +16200,7 @@ const
   bool const weak   = ( options.INTERFACE.IMPOSITION == Options::IC_WEAK );
   bool const trace  = ( options.INTERFACE.IMPOSITION == Options::IC_TRACE );
   bool const strong = ( options.INTERFACE.IMPOSITION == Options::IC_STRONG );
+  bool const galerkin = ( strong || trace ) && _galerkin();  // CLOSURE_GALERKIN: flux-jump terms, then the multipliers (kept or eliminated)
   bool const weak_mult = weak && _plan.weak_multipliers();   // IC_WEAK with multipliers (C2 experiment)
 
   if( !_plan.frozen() || _plan.state() != OCPlan::State::FROZEN
@@ -15783,6 +16562,65 @@ const
 
       // -- Apply SAT penalties to buf[] (IC_WEAK / IC_TRACE / IC_STRONG) - //
 
+      if( galerkin ){
+        // CLOSURE_GALERKIN: the flux-jump terms, added to the rows that receive them BEFORE the multipliers are eliminated,
+        // so that a row taken as a pivot carries its own into the row it is folded into.
+        std::map<size_t,OCVar<U>> gal_coef;                         // this element's coefficient expressions, by index
+        auto const it_outer = _plan.weak_sat_index().find( ndx );
+        if( it_outer != _plan.weak_sat_index().end() ){
+          OCPlan::BlockKey const bk = project_block_key( ndx_el );
+          auto const it_inner = it_outer->second.find( bk );
+          if( it_inner != it_outer->second.end() ){
+            auto const& terms = _plan.weak_sat_terms();
+            for( size_t ti : it_inner->second ){
+              FrozenWeakSatTerm const& term = terms[ti];
+              if( !term.flux_jump || term.sat_coeffs.empty() ) continue;
+              if( term.receiver_flat >= buf.size() ){
+                std::cerr << "OCFESLV::_eval_eqn ** CLOSURE_GALERKIN flux-jump receiver index is out of range: row=" << term.row_id
+                          << " flat=" << term.receiver_flat << " buf.size=" << buf.size() << std::endl;
+                throw Exceptions( Exceptions::INTERNAL );
+              }
+              if( term.flux_coeff == std::numeric_limits<size_t>::max() ){
+                for( auto const& [col, c] : term.sat_coeffs ) buf[ term.receiver_flat ] += U( c ) * var[ col ];
+                continue;
+              }
+              // a coefficient that is not a constant: its expression on this element, by the evaluation that gave the
+              // row (the row's own bindings are still in place), read at the receiver's node
+              auto itc = gal_coef.find( term.flux_coeff );
+              if( itc == gal_coef.end() ){
+                if( term.flux_coeff >= _fluxCoef.size() || !_sgFluxCoef[ term.flux_coeff ] ){
+                  std::cerr << "OCFESLV::_eval_eqn ** CLOSURE_GALERKIN flux-jump coefficient " << term.flux_coeff << " of row " << term.row_id << " is not built" << std::endl;
+                  throw Exceptions( Exceptions::INTERNAL ); }
+                OCVar<U> c;
+                _dag->eval( *_sgFluxCoef[ term.flux_coeff ], OCwrk,
+                            1, &_fluxCoef[ term.flux_coeff ], &c,
+                            _vVar.size(), _vVar.data(), OCvar.data(),
+                            _vInp.size(), _vInp.data(), OCinp.data(),
+                            _vCst.size(), _vCst.data(), OCcst.data(),
+                            _vDom.size(), _vDom.data(), OCdom.data() );
+                c.lift_to( OCres.dom() );                           // read on the row's nodes: an input on a coarser collocation is lifted, as in the row
+                itc = gal_coef.emplace( term.flux_coeff, std::move( c ) ).first;
+              }
+              OCVar<U> const& c = itc->second;
+              size_t fc = 0;                                        // the node in the coefficient's own directions (a subset of the row's)
+              bool on_row_nodes = true;
+              if( c.coef().size() > 1 ){ size_t rem = term.receiver_flat, mult = 1;
+                for( auto const& [pvar, pdom] : OCres.dom() ){ size_t const m = rem % pdom->n_node;  rem /= pdom->n_node;
+                  auto const itd = c.dom().find( pvar );
+                  if( itd == c.dom().end() ) continue;
+                  if( !itd->second || itd->second->n_node != pdom->n_node ) on_row_nodes = false;
+                  fc += m*mult;  mult *= pdom->n_node; } }
+              if( !on_row_nodes || fc >= c.coef().size() ){
+                std::cerr << "OCFESLV::_eval_eqn ** CLOSURE_GALERKIN flux-jump coefficient of row " << term.row_id << ": node " << term.receiver_flat
+                          << " is not on its " << c.coef().size() << " values" << std::endl;
+                throw Exceptions( Exceptions::INTERNAL ); }
+              U jump( 0. );
+              for( auto const& [col, cc] : term.sat_coeffs ) jump += U( cc ) * var[ col ];
+              buf[ term.receiver_flat ] += c.coef()[fc] * jump;
+            }
+          }
+        }
+      }
       if( weak ){
         if( !_plan.weak_sat_terms_ready() ){
           _disp( 2 ) << "OCFESLV::_eval_eqn ** IC_WEAK frozen SAT terms are "

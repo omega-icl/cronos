@@ -22,7 +22,12 @@ bind_ocfemol_options(PyOpt& c)
       c, "NeumannNode",
       "What a Neumann/Robin (flux) boundary node is in the semi-discrete DAE. "
       "After order reduction the node holds the field u and its spatial "
-      "derivative D, and needs two rows.")
+      "derivative D, and needs two rows. A choice between two COLLOCATED "
+      "treatments: a flux condition that INTERFACE.CLOSURE = CLOSURE_GALERKIN "
+      "imposes the natural way (OCFEBASE::Options::Closure, the flux-condition "
+      "rule) is neither, and this option is not read for it -- the node then "
+      "holds the LINK row and the balance row with the condition in it, and u "
+      "there is differential.")
       .value("NEUMANN_ALGEBRAIC", mc::OCFEMOL::Options::NEUMANN_ALGEBRAIC,
              "the LINK row and the boundary row: u at the node is algebraic "
              "(no d_t row, no initial condition)")

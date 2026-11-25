@@ -1075,7 +1075,7 @@ protected:
   }
 
   bool _on_model_discretise() override
-    { return _discretise_colloc_model(); }
+    { size_t nflux = 0;  return _discretise_colloc_model() && _natural_flux_conditions( nflux ); }   // (CLOSURE_GALERKIN: flux conditions the natural way)
 
 
   //! @brief Opt-in validation of user-supplied incoming BCs at hyperbolic boundary faces (count and

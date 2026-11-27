@@ -22,6 +22,194 @@
   SuiteSparse BTF is found and linked (`-lbtf` in `makeoptions.mk`). `ffblock.hpp` is installed, and `test/BLOCK`
   is built and registered with CTest under `ENABLE_EXAMPLES`.
 
+### A moving mesh at rest at the start; initial rows attributed by a matching
+
+* **`MovingMesh::INITIAL`** (new): `DECLARED` (the default: the boundaries start at the declared ones, as before) or
+  `EQUIDISTRIBUTED`: the start of each moving boundary is its mesh equation with the rate zero,
+  `W_k ( s_(k+1) - s_k ) / D_k - W_(k-1) ( s_k - s_(k-1) ) / D_(k-1) = 0`, an INITIAL row solved with the initial
+  conditions of the model (the consistent initialisation of the method of lines; OCFESLV's system at the start). The
+  initial condition of a field is already read in the physical coordinate, `u( 0, xi ) = u0( X( 0, xi ) )`: nothing
+  else changes. Python: `FFModel.MovingMesh.INITIAL`, `MovingMesh.Initial`.
+  Measured before it was built, predictions stated (Burgers, 10 x 8, CLOSURE_GALERKIN, SIGMA 1):
+
+  | | from the declared mesh | from the mesh at rest |
+  |---|---|---|
+  | largest speed of the boundaries over [0, 1e-3] (eps 1e-2, TAU 2) | 6.4 | 0.037 |
+  | integration steps to t = 0.5 (tolerance 1e-8; eps 1e-2 / 5e-3 / 2e-3) | 328 / 368 / 429 | 315 / 286 / 392 |
+  | OCFESLV, eps 5e-2, TAU 2: max error on 10 / 20 / 40 x 6 Radau nodes in t | 3.7e-4 / 2.9e-4 / 6.3e-5 | 2.7e-6 / 4.8e-6 / 5.9e-7 |
+  | ... the boundaries against the method of lines | 4.9e-5 / 3.1e-5 / 6.0e-6 | 1.8e-6 / 3.9e-7 / 5.2e-8 |
+
+  The method of lines' errors at t >= 0.1 are within 1.3x either way. The relaxation OCFESLV had to resolve at TAU = 2
+  was the start-up one. Struck: "a slow mesh (large TAU) gains most" -- at eps 1e-2 and TAU 20 the error is 2.5x
+  WORSE (1.2e-5 -> 3.0e-5), at TAU 200 mixed: the mesh at rest is that of the INITIAL state, its nodes where u0 is
+  steep, not where the front forms, and a slow mesh keeps them there. Gates: DAESLV_molburger_elem (I) (45 passed),
+  DAESLV_molmove (E) (18 passed), check_daeslv_mol (H).
+* **The initial rows are attributed to the states they close by a matching** (`FFModel::_match_initial_closures`,
+  both solvers): an INITIAL row that reads several differential states and is affine in none of them alone took the
+  first one not yet taken; the rows of the mesh at rest (each reads `s_(k-1), s_k, s_(k+1)`, bilinearly with the
+  monitor) took `s_2 .. s_(N-1)`, the last row found none and `s_1` had no initial condition ("1 differential unknown(s)
+  without an initial condition"). A row left with none is now routed along an augmenting path -- a state it reads whose
+  row can take another of its own, and so on to a state no row closes yet. An attribution the first passes complete is
+  unchanged.
+* The documented rest state of MMPDE5 is corrected: the integral of the monitor over each element is proportional to
+  its DECLARED width -- the same for every element only on uniform declared elements (a non-uniform declared mesh is a
+  grading the mesh keeps).
+
+### A moving mesh: the element boundaries and the mesh equations written by the library
+
+* **`FFModel::set_moving_mesh( x, options )`** and **`( x, monitor, options )`** (new; `reset_moving_mesh()`,
+  `moving_mesh( x )`): the model is declared in the physical coordinate, as on a fixed mesh, and ONE call says that
+  the element boundaries of the direction x move. The declared mesh is the mesh at the start and the reference
+  coordinate. `setup()` writes, through the declaration API and for the elements the direction has then:
+  the interior boundaries `s_1 .. s_(N-1)` (lumped differential states, started at the declared ones; the ends are
+  fixed); the map `X = sum_j s_j hat_j( x )`, given to `set_coordinate_map` with no J; the smoothed monitor
+  `W_0 .. W_(N-1)` (lumped algebraic states),
+  `( W_k - SIGMA^2 ( W_(k+1) - 2 W_k + W_(k-1) ) ) ( s_(k+1) - s_k ) = int of the monitor over [ s_k, s_(k+1) ]`,
+  the integral declared in x with the indicator of the element the derivative of a ramp; and the mesh equation at
+  each moving boundary, MMPDE5 -- the Galerkin closure of `tau X_t = ( W X_xi )_xi` on the affine map,
+  `TAU ( D_(k-1) + D_k ) / 2  s_k' = W_k ( s_(k+1) - s_k ) / D_k - W_(k-1) ( s_k - s_(k-1) ) / D_(k-1)`, D the
+  declared widths over the length of the domain. These are the rows DAESLV_molburger_elem declared by hand, in
+  their form for declared elements that are not uniform. Every `setup()` takes out what the previous one wrote and
+  writes it again (the number of elements may have changed); the variables of the boundaries are kept while it has
+  not, so a handle from `moving_mesh( x )` stays valid.
+* **`FFModel::MovingMesh`**, the options: `EQUATION` (MMPDE5, the only one), `TAU` (1) and `SIGMA` (1) -- FFVar: a
+  number, or an input of the model, so that they can be varied without a new setup --, `STATES` (the states the
+  built-in monitor reads), `PINNED` (below). The overload without a monitor uses the arc length of the states named,
+  `sqrt( 1 + sum ( d/dx u )^2 )`; the other takes any positive expression of the model in the physical coordinate.
+* **`MovingMesh::PINNED`**: interior boundaries that do not move -- no state and no row for them; the mesh
+  equation equidistributes within each zone. What an interface of the model, data that jump at an element
+  boundary, or an OUTPUT AT A POINT need: an evaluation or an output at a fixed x inside a moving direction was
+  refused; it is now taken where the map leaves the point where it is, at all times and whatever the states -- an
+  end, or a boundary the map holds as a number -- and refused by name elsewhere (with a moving mesh the refusal
+  names `MovingMesh::PINNED`; for a map given by hand its text is unchanged). The hats of the map are written so
+  that they are exactly 1 and 0 at the declared boundaries in floating point, which is how the change of
+  coordinate knows a pinned boundary for a fixed point. Not built: an evaluation at a point the mesh moves across
+  (the element interpolant at `xi* = X^-1( x* )`: a point evaluation whose coordinate is an expression of states).
+* **A derivative that has a name is not named again** (the order reduction; generic, independent of meshes).
+  A derivative of a state inside the operand of an integral or an evaluation is named by the reduction as a state.
+  Where a row of the model already says what that derivative is, the new state was substituted into that row too:
+  the declared `q` became an algebraic copy of it. With the monitor written `sqrt( 1 + sqr( OpP( u, x ) ) )` in a
+  model that declares `q - d/dx u = 0`: under the method of lines with a moving coordinate, refused ("structural
+  index 2 along t"); with the rows written by hand in the reference coordinate (`N h q - u_xi = 0`) under
+  CLOSURE_GALERKIN, the plan lost its auxiliary ("the plan is CLOSURE_COLLOCATION's") and the run completed with
+  errors of 8.6e-3 to 1.1e-1 for 2.3e-6 -- silently. Now: a row with one first derivative of a state in it and
+  nothing else but a state it is affine in, `alpha a + beta d/dx f = 0` with beta a number (`q - d/dx u`, a flux
+  `J + D d/dx c`, a derivative carried with a metric), says what the derivative is, and the operand reads that
+  (`FFModel::_derivative_states`, the recognition the change of coordinate had, generalised and shared). Folded
+  into the operand only; not in a row written in the reference frame of a moving direction. Looked for only in a
+  model that holds a derivative inside such an operand: any other model is reduced exactly as before.
+* The change of coordinate writes no ALE term for the rate of a quantity that is not distributed along the moving
+  direction (the rate of a lumped state in a row declared in the physical frame: the mesh equations are such rows).
+* `DAESLV_IDAS`: `moving_mesh( x )` is answered by the solver after `setup()` (the mesh is written into the
+  semi-discretisation's copy of the declaration and adopted back).
+* **Gate: DAESLV_molburger_elem (H)** (Burgers against Cole-Hopf, CLOSURE_GALERKIN, TAU 2, SIGMA 1, tolerance 1e-10;
+  the model of the fixed-mesh reference plus the one call):
+
+  | case | value |
+  |---|---|
+  | eps = 1e-2, 10 x 8, t = 0.5: against the same rows declared by hand, u at the nodes and the boundaries | 5.2e-10, the same 189 unknowns |
+  | ... the error at the six end times 0.25 .. 0.5 | 2.3e-6 2.4e-6 2.0e-6 1.6e-6 1.2e-6 8.8e-7 |
+  | eps = 5e-3, 16 x 8, t = 0.25 | 1.2e-6 |
+  | first-order form, the monitor written with `OpP( u, x )` against the monitor reading `q` | 0 (was refused) |
+  | the rows by hand in xi, the monitor written `u_xi / ( N h )` against `q` | 5.8e-10 (was 8.6e-3) |
+  | the built-in monitor against the same expression given; TAU and SIGMA inputs against numbers | 0; 0 |
+  | declared elements that are not uniform, TAU = 1e9, against the fixed mesh on them | 1.8e-8 (the boundaries moved by 5.9e-9) |
+  | ... moving from them at eps = 1e-2, against that fixed mesh | 1.1e-6 for 1.2e-3 |
+  | the middle boundary of 10 pinned: error; unknowns; the output `u( tf, 0.5 )` against the exact value | 1.25e-5 (8.8e-7 not pinned); 188; 1.2e-7 |
+  | set up twice; `reset_moving_mesh()` against the fixed mesh | 0, the same variables; 8e-14 |
+
+  Refused by `setup()`, by name: no monitor and no state named; a pinned boundary that is not an interior one; a
+  direction that has a map of its own; a direction that is not a domain or is the evolution one; no evolution
+  direction declared; and what `set_coordinate_map` refuses.
+* Pinning costs where the front has to cross the pinned boundary: 14x at t = 0.5 here (the ladder with the middle
+  boundary pinned: 3.9e-5 5.1e-5 3.1e-5 2.5e-5 1.4e-5 1.3e-5).
+* **Under OCFESLV** (DAESLV_molmove (E), new; marching, Radau nodes in t, eps = 5e-2, 10 x 8): the same model and
+  call run, and the element boundaries are the method of lines' where the elements in t resolve the relaxation of
+  the mesh -- a rate of about `N^2 W / TAU`, 250 at TAU = 2 here. Max error in u, the method of lines 6e-10 to 1.4e-9:
+
+  | TAU | elements in t (6 nodes) | max error in u | boundaries, against the method of lines |
+  |---|---|---|---|
+  | 2 | 20, 40, 80 | 2.9e-4, 6.3e-5, 4.1e-6 | 3.1e-5, 6.0e-6, 3.7e-7 |
+  | 20 | 40 | 4.1e-9 | 3.0e-10 |
+  | 200 | 40; 10 (the gate) | 1.4e-9; 3.3e-7 | 2.9e-11; 1.3e-8 |
+
+  Stated before the TAU = 20 run: within 1e-8 if the time resolution is the cause. A run takes about a minute per
+  10 elements in t (the analytic map of (B): seconds for 40) -- observed, not looked at.
+* Not measured: sensitivities through the boundaries; robust TAU and SIGMA (few elements at a sharp front are
+  sensitive to both: 2.3e-5 at eps = 5e-3 on 10 x 8); a monitor other than the arc length of one state. Not built:
+  a second moving direction.
+* **Python:** `FFModel.MovingMesh` (`EQUATION`, `TAU` and `SIGMA` -- a float or an FFVar --, `STATES`, `PINNED`),
+  `set_moving_mesh( dom, opt )` and `( dom, monitor, opt )`, `reset_moving_mesh()`, `moving_mesh( dom )` -- a fixed
+  boundary as a float, a moving one as its state (on DAESLV, `semidiscrete_nodes( s )[0][0]` is its column).
+  Gate: check_daeslv_mol (H), Burgers on 10 x 8 against Cole-Hopf at t = 0.25 (moving 2.4e-6, fixed 1.7e-3),
+  PINNED, reset. The layer below: `set_coordinate_map( dom, X )` and `( dom, X, J )`, `reset_coordinate_map()`,
+  `EqnOptions.reference_frame`; gate check_daeslv_mol (I), Burgers at eps = 5e-2 on the analytic map
+  `x = xi + t xi (1 - xi) / 2` (1.3e-9 against Cole-Hopf; the identity map = the fixed mesh, J taken = J given, to
+  4e-10), and a row `w - x = 0` that gives `w = xi` in the reference frame and `w = X` out of it.
+* **Renamed: `set_moving_coordinate` / `reset_moving_coordinate` -> `set_coordinate_map` / `reset_coordinate_map`**
+  (unreleased; no alias), so that "moving mesh" names only `set_moving_mesh`, the usual entry point, and the layer
+  below it is named for what it takes -- a map written by the model: ends that move, a prescribed motion, another
+  law for the mesh. Its diagnostics read `COORDINATE MAP:` (were `MOVING COORDINATE:`). The drivers that call it
+  (DAESLV_molmove, DAESLV_molburger_elem, DAESLV_molburger_move) are renamed with it; their results are unchanged. Tutorial `notebook/MovingMesh_tutorial`: the same model as DAESLV_molburger_mesh, declared in
+  Python, on a fixed and on a moving mesh, against the exact solution, and at eps = 0.002 where the fixed mesh fails.
+
+### The Galerkin closure on Gauss and Radau elements
+
+`CLOSURE_GALERKIN` now takes an auxiliary along a direction of Gauss (`FFDom::LG`) or Radau (`FFDom::LGR`)
+elements, refused until now; on OCFESLV (below for the method of lines). Plans along Gauss-Lobatto and
+Chebyshev-Gauss-Lobatto elements, and every plan under CLOSURE_COLLOCATION, are unchanged: each changed line is on a
+path taken only where a balance row differentiates an auxiliary along elements without a node at each end.
+
+* **The rule, for any node family.** The rows of the Galerkin method are the residual tested by the basis functions,
+  and the term of a face by their values at the face: row i of an element is
+  `R_i + sum over its faces of ( l_i(face) / w_i ) x ( the face's term )`, `l_i` the node's Lagrange basis function
+  and `w_i` its quadrature weight. With a node at the face `l_i` is 1 there and 0 at the other nodes: the closure as
+  it was, in the end node's row alone, with the reciprocal of the end weight. Without one, the face's term -- the
+  field's multiplier and the jump of the flux -- enters every row of the element. In the plan: the two edges the
+  receiver graph builds at the element's end-most node are copied to the other nodes where `l_i(face)` is not 0, and
+  an edge's strength is `l_i(face) / w_i` (`_face_lift`). On Lobatto families no edge is added, by construction: the
+  sparsity of those plans is untouched. The claims were already functionals of the traces; a coefficient that is not
+  a constant is read at the face, extrapolated.
+* **Flux conditions at a face without a node** are lifted the same way: every row of the boundary element receives
+  `+- ( l_i(face) / w_i ) ( c / beta ) B`, `B` extrapolated to the face; the balance row is written at the element's
+  end-most node too (the masks `ALL - LB`, `ALL - UB` drop that node, which is not on the face), and the condition
+  has no row of its own. The balance of the domain then closes to round-off. An emulator, written first, of the
+  alternative -- the condition left in the end-most row's place, as a collocated model has it: 3x to 50x less
+  accurate, not conservative, and a growing mode at a Peclet number of 1e4 on Gauss elements.
+* **Essential conditions at a face without a node** stay as the masks declare them: the condition, on the trace, in
+  the place of the end-most node's row. The consistent form -- its multiplier lifted into every row as well -- is
+  5x more accurate on Gauss elements on the emulator (the same on Radau elements) and is NOT built: it needs an
+  unknown per face node, or a row of the balance folded into every other row of the element.
+* **IC_STRONG's elimination** took its pivot rows in key order -- with a multiplier in every row of an element, the
+  far node first, whose coefficient is about a fiftieth of the near one's: Gauss elements failed from 4 elements on
+  (a linear problem, residual at round-off, "step failed"). Where a direction is lifted the candidates are taken
+  by the size of their largest coefficient. IC_STRONG then equals IC_TRACE to every digit printed.
+* **Several directions.** An end-most node that is not on its face is no corner: the plan's corner rule hands a
+  claim it holds redundant there to the plan as an identification, which consumes a row of the balance (LG x LGL:
+  an element afloat on 2 x 2). Where a face of a Gauss direction crosses a face of a direction with nodes at its
+  faces, the one claim the others imply is not made. A flux condition at a face with nodes is not cut at the
+  end-most nodes of a lifted direction, and carries that direction's lifted conditions.
+  **Refused by name:** Gauss elements along one direction together with a second direction without a node at each
+  end. Which claims are redundant where two such faces cross is not settled -- with the claims kept, dependent
+  multipliers and, with a flux condition on the Gauss face, divergence under refinement (1e-2, 9.5e-2, 4.5 on
+  2 x 2, 3 x 3, 4 x 4); with one dropped per crossing, 7.7e-3 for 2.6e-4. Radau with Radau, and either with a
+  Lobatto family, are taken.
+* **The method of lines** does not take Gauss or Radau space elements with a second-order operator, under either
+  closure, as before (structural index > 1: a continuity claim on a trace is an algebraic row among differential
+  unknowns). Nothing changes there.
+
+Measured (OCFESLV; DAESLV_molburger (H), DAESLV_molnatural (I)). Steady convection-diffusion, 6 nodes, 2 / 4 / 8 / 16
+elements, max nodal error, to the three digits of the emulator (`galerkin_closure_boundary_without_node.py`):
+u given at both ends, LGR 2.01e-3 2.23e-5 2.27e-7 4.92e-9, LG 9.04e-3 1.25e-4 1.37e-6 1.59e-8; a Robin inlet and a
+Neumann outlet, LGR 1.05e-3 1.45e-5 1.99e-7 3.14e-9, LG 5.90e-4 1.24e-5 2.00e-7 2.90e-9 (CLOSURE_COLLOCATION:
+1.15e-2 1.14e-4 2.39e-6 3.28e-7 and 2.65e-2 1.21e-4 1.64e-6 2.39e-8), outflow - inflow - sources at 1e-15. In
+time, marching: the flux conditions on 3 / 6 / 12 x 6, LGR 4.4e-5 4.2e-7 3.9e-9 against 5.4e-4 1.0e-5 2.8e-7, LG
+1.3e-4 1.7e-6 2.0e-8 against 1.1e-3 1.4e-5 1.9e-7; Burgers on 12 x 6, LGR 1.9e-7 against 3.1e-3, LG 1.2e-7 against
+6.7e-5. Two directions, 4 x 4 x (5 x 5), u on the four sides | flux conditions on two faces: LGL x LGR 3.1e-4 |
+5.7e-4, LGL x LG 6.2e-4 | 5.1e-4, LGR x LGL 3.7e-4 | 7.9e-4, LGR x LGR 4.2e-4 | 4.4e-4, LG x LGL 3.3e-4 | 7.4e-4,
+against 1.4e-3 .. 6.3e-3, with no multiplier kept. Reading a non-constant coefficient at the row's node instead of
+the face changes no digit on the test here: the face value is kept because it is the one the Lobatto closure reads.
+
 ### The Galerkin closure: Chebyshev-Gauss-Lobatto elements; claims no row can receive
 
 Three changes, all found by the corpus sweep under `CRONOS_GALERKIN=1` (24 Nov 2026). Plans under
@@ -66,9 +254,9 @@ CLOSURE_COLLOCATION are unchanged: every changed line is on a path taken under t
 * Observed, not changed: the method of lines refuses the model of gate (F) under either closure ("structural
   index > 1": the continuity rows across the idle direction tie differential unknowns), as before.
 
-### A moving coordinate: the model declared in the physical coordinate
+### A coordinate map: the model declared in the physical coordinate
 
-* **`FFModel::set_moving_coordinate( x, X )`** (new; also `( x, X, J )`, and `reset_moving_coordinate()`): the model is
+* **`FFModel::set_coordinate_map( x, X )`** (new; also `( x, X, J )`, and `reset_coordinate_map()`): the model is
   declared in the physical coordinate x, as on a fixed mesh, and the direction x is said to MOVE with the map
   `X( t, xi )` from a reference coordinate xi -- the declared domain of x, with its elements and nodes -- to the
   physical one. The map is an expression of the model: a state distributed along x, or an expression of lumped
@@ -112,7 +300,7 @@ CLOSURE_COLLOCATION are unchanged: every changed line is on a path taken under t
   breakpoints -- left the lumped state unbound when the row was composed at a node, and the composition threw an
   exception that no caller catches; the lumped state is bound to its column.
 
-### A moving coordinate: quantities of one element, with no new operator
+### A coordinate map: quantities of one element, with no new operator
 
 The second piece of the moving mesh as an internal transformation was to be an operator for the mean of an expression
 over one element (the monitor of a mesh equation, the width of an element). Measured first, it is not needed: the
@@ -125,7 +313,7 @@ which it takes element by element and exactly. With N elements on the reference 
 
 so the mesh equations of DAESLV_molburger_elem are declared with no input at all -- that driver gave the indicators
 and the width as inputs attached to the nodes, the one piece of plumbing the caller had to supply -- and
-`set_moving_coordinate( x, X )` needs no J under the method of lines. What stood in the way was three limits of the
+`set_coordinate_map( x, X )` needs no J under the method of lines. What stood in the way was three limits of the
 existing machinery, each lifted where it was:
 
 * **Method of lines: a derivative in a mass coefficient** -- `( 1 + u_z^2 ) u_t`, the ALE term `x_t u_xi / x_xi`, the

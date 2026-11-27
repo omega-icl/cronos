@@ -1440,6 +1440,7 @@ DAESLV_IDAS::_setup_mol
   static_cast<FFModel::Options&>( _mol->options ) = static_cast<FFModel::Options const&>( options );   // ... the model's are this solver's
   if( !_mol->setup() )
     return refuse( "its semi-discretisation did not set up" + ( _mol->setup_error().empty()? std::string( " (OCFEMOL::setup)" ): ": " + _mol->setup_error() ) );
+  adopt_moving_meshes( *_mol );                                  // set_moving_mesh(): the element boundaries its setup wrote
 
   // its semi-discrete system, declared into a record on its own DAG, seeded for DAESLV's consistent init
   _molDag.reset( new FFGraph );

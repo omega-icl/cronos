@@ -17,6 +17,8 @@
 //  is_decision=... ): one entry for the
 //    seven C++ overloads, dispatched on the keywords given (a combination C++
 //    has no overload for is refused).
+//  * moving_mesh( x ): a fixed element boundary is returned as a float, a moving
+//  one as its state (C++: an FFVar holding the number, or the state).
 // Reference values may be a float or a callable taking {FFVar: coordinate} and
 // returning a float.
 #include "ffmodel.hpp"
@@ -349,7 +351,60 @@ Return a string describing the error.
                     "True if the role was resolved from AUTO (re-resolved once "
                     "the evolution domain is known).")
       .def_readwrite("block_id", &M::EqnOptions::block_id,
-                     "classification block");
+                     "classification block")
+      .def_readwrite("reference_frame", &M::EqnOptions::reference_frame,
+                     "the row is written in the REFERENCE coordinate of a moving direction (set_coordinate_map): it is "
+                     "left as written -- the rows of the map itself, and the equations that move it");
+
+  // MovingMesh: TAU and SIGMA are FFVar in C++ (a number, or an input of the model); pymcpp converts no float to an
+  // FFVar implicitly, so they are set from either here.
+  typedef M::MovingMesh MM;
+  typedef std::variant<mc::FFVar, double> t_Par;
+  auto par = []( t_Par const& v ){ return std::holds_alternative<double>( v )? mc::FFVar( std::get<double>( v ) ): std::get<mc::FFVar>( v ); };
+  py::class_<MM> pyMM( pyM, "MovingMesh", R"doc(
+Options of a moving mesh (``set_moving_mesh``): the equation that moves the
+element boundaries of a direction, and its parameters.
+
+Attributes
+----------
+EQUATION : FFModel.MovingMesh.Equation
+    The mesh equation (``MMPDE5``: relaxation, over the time ``TAU``, to the
+    mesh that gives every element the same integral of the monitor).
+TAU : float or FFVar
+    The relaxation time (1): a number, or an input of the model.
+SIGMA : float or FFVar
+    The smoothing of the monitor over neighbouring elements, in elements (1;
+    0: none): a number, or an input of the model.
+STATES : list of FFVar
+    The states the built-in arc-length monitor reads (``set_moving_mesh``
+    without a monitor).
+PINNED : set of int
+    Interior element boundaries that do not move: 1 .. (number of elements - 1).
+INITIAL : FFModel.MovingMesh.Initial
+    Where the moving boundaries start: ``DECLARED`` (the declared boundaries;
+    the mesh then relaxes, at a rate of about N^2 W / TAU) or
+    ``EQUIDISTRIBUTED`` (where the mesh is at rest for the initial state: no
+    start-up transient; the mesh of the initial state, not of the solution to
+    come).
+)doc" );
+  py::enum_<MM::Equation>( pyMM, "Equation", "The mesh equation." )
+      .value( "MMPDE5", MM::MMPDE5, "tau X_t = ( W X_xi )_xi: relaxation, over the time TAU, to the mesh that "
+                                    "gives every element the same integral of the monitor W" )
+      .export_values();
+  py::enum_<MM::Initial>( pyMM, "Initial", "Where the moving boundaries start." )
+      .value( "DECLARED", MM::DECLARED, "at the declared boundaries" )
+      .value( "EQUIDISTRIBUTED", MM::EQUIDISTRIBUTED, "where the mesh is at rest for the initial state: each boundary's "
+                                                      "mesh equation with the rate zero, solved with the initial conditions" )
+      .export_values();
+  pyMM.def( py::init<>(), "The defaults: MMPDE5, TAU = 1, SIGMA = 1, no states, nothing pinned, the declared start." )
+      .def_readwrite( "EQUATION", &MM::EQUATION, "the mesh equation (MMPDE5)" )
+      .def_property( "TAU", []( MM const& o ){ return o.TAU; }, [par]( MM& o, t_Par const& v ){ o.TAU = par( v ); },
+                     "the relaxation time (1): a number, or an input of the model" )
+      .def_property( "SIGMA", []( MM const& o ){ return o.SIGMA; }, [par]( MM& o, t_Par const& v ){ o.SIGMA = par( v ); },
+                     "the smoothing of the monitor over neighbouring elements, in elements (1; 0: none)" )
+      .def_readwrite( "STATES", &MM::STATES, "the states the built-in arc-length monitor reads" )
+      .def_readwrite( "PINNED", &MM::PINNED, "interior element boundaries that do not move: 1 .. (elements - 1)" )
+      .def_readwrite( "INITIAL", &MM::INITIAL, "where the moving boundaries start (DECLARED)" );
 
   py::class_<M::Options> pyOpt(
       pyM, "Options",
@@ -430,6 +485,74 @@ values : list of float, optional
           { self.set_evolution_domain(t); }, py::arg("dom"),
           "Declare which domain variable is the evolution direction (time); it "
           "must have been added with ``add_domain``.")
+      .def(
+          "set_coordinate_map", [](M& self, mc::FFVar const& x, mc::FFVar const& X)
+          { self.set_coordinate_map(x, X); }, py::arg("dom"), py::arg("X"), R"doc(
+Declare that the direction ``dom`` MOVES, with the map given: the model is
+written in the physical coordinate, as on a fixed mesh, and its unknowns live
+on the declared domain of ``dom`` -- the reference coordinate xi -- mapped to
+the physical one by ``X(t, xi)``, an expression of the model (a state along
+``dom``, or lumped states, inputs and the coordinate). setup() rewrites every
+row and output by the chain rule: d/dx f -> (d/dxi f)/J, d/dt f at fixed x ->
+d/dt f at fixed xi - X_t d/dx f, int f dx -> int f J dxi, x -> X, with J =
+dX/dxi taken by the discretisation, element by element. A row declared with
+``EqnOptions.reference_frame`` is left as written: the rows of the map itself.
+
+The usual entry point is ``set_moving_mesh``, which writes the map and what
+moves it; this is the layer below it, for a map the model writes itself:
+ends that move, a prescribed motion, another law for the mesh.
+)doc")
+      .def(
+          "set_coordinate_map", [](M& self, mc::FFVar const& x, mc::FFVar const& X, mc::FFVar const& J)
+          { self.set_coordinate_map(x, X, J); }, py::arg("dom"), py::arg("X"), py::arg("J"),
+          "As above, with ``J = dX/dxi`` given as an expression of the model (where it is meant to be something "
+          "else than the derivative of X the discretisation takes).")
+      .def(
+          "reset_coordinate_map", [](M& self) { self.reset_coordinate_map(); },
+          "No direction moves (any more): the maps given by set_coordinate_map are taken out.")
+      .def(
+          "set_moving_mesh", [](M& self, mc::FFVar const& x, MM const& opt)
+          { self.set_moving_mesh(x, opt); }, py::arg("dom"), py::arg_v("opt", MM(), "FFModel.MovingMesh()"), R"doc(
+A MOVING MESH along the direction ``dom``: the model is declared in the physical
+coordinate, as on a fixed mesh, and the library moves the element boundaries
+of ``dom`` (the map is affine in each element, the nodes follow). The declared
+mesh is the mesh at the start of the evolution direction. setup() writes the
+interior boundaries as lumped differential states, the map, the smoothed
+monitor of each element and the mesh equation of ``opt.EQUATION`` at each
+moving boundary. The monitor is the arc length of the states in
+``opt.STATES``, ``sqrt(1 + sum (d/dx u)^2)``. After setup(),
+``moving_mesh(dom)`` gives the boundaries.
+
+Parameters
+----------
+dom : FFVar
+    The moving direction (one; an evolution direction must be declared).
+opt : FFModel.MovingMesh
+    The mesh equation and its parameters.
+)doc")
+      .def(
+          "set_moving_mesh", [](M& self, mc::FFVar const& x, mc::FFVar const& w, MM const& opt)
+          { self.set_moving_mesh(x, w, opt); }, py::arg("dom"), py::arg("monitor"), py::arg_v("opt", MM(), "FFModel.MovingMesh()"),
+          "As above, with the monitor given: a positive expression of the model in the physical coordinate, "
+          "e.g. ``sqrt(1 + OpP(u, x)**2)``.")
+      .def(
+          "reset_moving_mesh", [](M& self) { self.reset_moving_mesh(); },
+          "No mesh moves (any more): the states, the rows and the map the last setup() wrote are taken out.")
+      .def(
+          "moving_mesh",
+          [](M const& self, mc::FFVar const& x) {
+            py::list out;
+            for( auto const& s : self.moving_mesh( x ) ){
+              if( s.cst() ) out.append( s.num().val() );
+              else          out.append( py::cast( s ) ); }
+            return out;
+          },
+          py::arg("dom"), R"doc(
+The element boundaries of the moving mesh along ``dom``, as the last setup()
+wrote them: one entry per declared boundary, the lower end first -- a float
+where the boundary is fixed, the boundary's state where it moves (a lumped
+state: on DAESLV, ``semidiscrete_nodes(s)[0][0]`` is its column). Empty before
+setup(), or if ``dom`` has no moving mesh.)doc")
       .def(
           "add_domain",
           [](M& self, mc::FFVar const& v, mc::FFDom const& d,

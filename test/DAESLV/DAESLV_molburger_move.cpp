@@ -28,7 +28,7 @@
 //       algebraic state; a consistent initialisation whose line search stalls (a non-uniform mesh at tau = 1e-2: the
 //       rate x_t ~ 1e3 is solved for with the state, and multiplies q) -- which plain Newton solves.
 //   (G) the model declared in the PHYSICAL coordinate, as on the fixed mesh, the map x and its derivative x_xi given
-//       (FFModel::set_moving_coordinate( xi, x, xg ); --phys): the library writes the rows of u -- times x_xi, which
+//       (FFModel::set_coordinate_map( xi, x, xg ); --phys): the library writes the rows of u -- times x_xi, which
 //       is how the interface plan weighs the two sides of an element boundary by their widths (--weighted: those rows
 //       by hand); the rows as this study declared them differ from them by the spatial error.
 // What --repro shows and does not gate (integrations that fail; their messages carry times that are not reproducible
@@ -88,8 +88,8 @@ struct Par { double eps = 5e-2, tf = 0.5, tau = 1e-2, smooth = 0.05, tol = 1e-8,
                   subst = false,      // tau x_t = g_xi written INTO the first row, times tau: no d_t x in it
                   divtau = false,     // the same, the row divided by tau: u_t - (g_xi/tau) q = ...
                   deriv = false,      // the ALE term with u_x as the derivative it is, x_t u_xi / x_xi
-                  weighted = false,   // the two rows of u written TIMES x_xi: what set_moving_coordinate() writes
-                  phys = false,       // the model declared in the PHYSICAL coordinate, the map x given (set_moving_coordinate())
+                  weighted = false,   // the two rows of u written TIMES x_xi: what set_coordinate_map() writes
+                  phys = false,       // the model declared in the PHYSICAL coordinate, the map x given (set_coordinate_map())
                   nols = false,       // plain Newton in the consistent initialisation (INITIAL.KIN.LINESEARCH off)
                   dump = false,
                   log = false; };      // the solver's own account of the run, after it
@@ -120,7 +120,7 @@ static Res run( Par const& P )
     // writes the rows of u.  The rows of the map are written in xi and declared so (reference_frame).
     FFModel::EqnOptions ir = io, irb = ib, iri = ii;  ir.reference_frame = irb.reference_frame = iri.reference_frame = P.phys;
     FFVar const physx = eps*OpP( q, xi ) - u*q;                    // eps u_xx - u u_x in the physical coordinate
-    if( P.phys ){ S.set_moving_coordinate( xi, x, xg );  S.add_equation( q - OpP( u, xi ), { t, xi }, { ALL, ALL }, io ); }
+    if( P.phys ){ S.set_coordinate_map( xi, x, xg );  S.add_equation( q - OpP( u, xi ), { t, xi }, { ALL, ALL }, io ); }
     else S.add_equation( q*xg - OpP( u, xi ), { t, xi }, { ALL, ALL }, io );
     S.add_equation( xg - OpP( x, xi ),   { t, xi }, { ALL, ALL }, ir );
     if( P.prescribed != 0. ){                                    // x_t = a xi (1 - xi), known: the coordinates alone
@@ -286,7 +286,7 @@ int main( int argc, char** argv )
     P3.nols = true;  Res const R4 = run( P3 );  line( "... with plain Newton (INITIAL.KIN.LINESEARCH off):", R4 );
     check( R4.ok && !R4.back && R4.err < 1e-5, "... and integrates with the line search off: the exact solution to 1e-5", R4.err ); }
 
-  std::printf( "\n(G) the model declared in the physical coordinate, the map given (FFModel::set_moving_coordinate): the library writes the rows of u\n" );
+  std::printf( "\n(G) the model declared in the physical coordinate, the map given (FFModel::set_coordinate_map): the library writes the rows of u\n" );
   { auto diff = []( Res const& a, Res const& b ){ double d = 9.;
       if( a.ok && b.ok && a.u.size() == b.u.size() ){ d = 0.;  for( size_t k = 0; k < a.u.size(); ++k ) d = std::max( d, std::max( std::fabs( a.u[k] - b.u[k] ), std::fabs( a.x[k] - b.x[k] ) ) ); }  return d; };
     Par P;  P.smooth = 0.1;  P.tau = 1e-2;

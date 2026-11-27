@@ -848,7 +848,7 @@ public:
     //! On a LINK row it names the AUXILIARY the row defines (the LINK rule of OCFEBASE::Options::Closure), which
     //! must be said where the row is linear in more than one state it does not differentiate.
     FFVar   defines;
-    //! @brief The row is written in the REFERENCE coordinate of a moving direction (set_moving_coordinate()): it is
+    //! @brief The row is written in the REFERENCE coordinate of a moving direction (set_coordinate_map()): it is
     //! left as declared.  The rows of the map itself -- its definition, the equations that move it -- are such rows.
     //! Without a moving direction the flag is not read.
     bool    reference_frame = false;
@@ -935,7 +935,7 @@ public:
     mutable size_t nrow = 1;  //!< number of output rows (set by the solver for DISTRIBUTED)
   };
 
-  //! @brief The map of a moving direction (set_moving_coordinate()): the physical coordinate X as an expression of the
+  //! @brief The map of a moving direction (set_coordinate_map()): the physical coordinate X as an expression of the
   //! model, and its derivative J along the reference coordinate where one is given (has_J).
   struct t_Move
   {
@@ -944,6 +944,51 @@ public:
     bool  has_J = false;  //!< J was given; else it is the derivative of X, taken by the discretisation
   };
   typedef std::map< FFVar, t_Move, lt_FFVar >  t_Moves;
+
+  //! @brief The options of a moving mesh (set_moving_mesh()): the equation that moves the element boundaries of a
+  //! direction, and its parameters.
+  struct MovingMesh
+  {
+    //! @brief The mesh equation
+    enum Equation {
+      MMPDE5 = 0   //!< tau X_t = ( W X_xi )_xi, xi the declared coordinate scaled to [0,1]: relaxation, over the time
+                   //!< TAU, to the mesh on which the integral of the monitor W over each element is proportional to its
+                   //!< declared width -- the same for every element on uniform declared elements
+    };
+    Equation            EQUATION;           //!< the mesh equation (MMPDE5)
+    FFVar               TAU;                //!< its relaxation time (1): a number, or an input of the model
+    FFVar               SIGMA;              //!< the smoothing of the monitor over neighbouring elements, in elements (1;
+                                            //!< 0: none -- the element means themselves): a number, or an input
+    std::vector<FFVar>  STATES;             //!< the states the built-in arc-length monitor reads (the overload without a monitor)
+    std::set<size_t>    PINNED;             //!< interior element boundaries that do not move: 1 .. (number of elements - 1)
+    //! @brief Where the moving boundaries start
+    enum Initial {
+      DECLARED = 0,     //!< at the declared boundaries: the mesh then relaxes, at a rate of about N^2 W / TAU
+      EQUIDISTRIBUTED   //!< where the mesh is at rest for the initial state: the start of each moving boundary is
+                        //!< its mesh equation with the rate zero, solved with the initial conditions of the model (the
+                        //!< consistent initialisation of the method of lines; OCFESLV's system at the start).  No
+                        //!< start-up transient: measured, OCFESLV's error 100x lower on as many elements in t at TAU 2.
+                        //!< The mesh of the INITIAL state, not of the solution to come: a slow mesh (large TAU) keeps
+                        //!< its nodes where the initial state is steep (measured: Burgers at TAU 20, 2.5x worse)
+    };
+    Initial             INITIAL;            //!< where the moving boundaries start (DECLARED)
+    MovingMesh() : EQUATION( MMPDE5 ), TAU( 1. ), SIGMA( 1. ), INITIAL( DECLARED ) {}   // (a constructor, not initialisers: it is a default argument inside FFModel)
+  };
+  //! @brief A moving mesh as declared (set_moving_mesh()), and what the last setup() wrote for it
+  struct t_Mesh
+  {
+    bool                has_monitor = false;  //!< the monitor was given as an expression
+    bool                wrote_map = false;    //!< the map of the direction (set_coordinate_map) is the one written here
+    FFVar               monitor;              //!< ... that expression, in the physical coordinate
+    MovingMesh          opt;                  //!< the options
+    size_t              n_elem = 0;           //!< the elements of the direction when the rows were written
+    std::vector<FFVar>  s;                    //!< the element boundaries, n_elem + 1: a state where it moves, a number else
+    std::vector<FFVar>  sv;                   //!< the variables of the boundaries, kept from one setup to the next
+    std::vector<FFVar>  W;                    //!< the smoothed monitor, one state per element
+    std::vector<FFVar>  states;               //!< the states written (the moving boundaries, then W)
+    std::vector<FFVar>  rows;                 //!< the residuals of the rows written
+  };
+  typedef std::map< FFVar, t_Mesh, lt_FFVar >  t_Meshes;
 
   //! @brief Declared collocation of an input on the elements of one domain: the input shares the domain's
   //! grid and differs only in its local representation -- n_node values per element (0: as the domain's
@@ -1132,7 +1177,8 @@ protected:
     t_Eqns                             _mEqnUsr;  //!< equations
     t_Fcts                             _mFctUsr;  //!< output functions
     t_Transitions                      _mTrnUsr;  //!< transitions (add_transition)
-    t_Moves                            _mMoveUsr;  //!< moving directions and their maps (set_moving_coordinate)
+    t_Moves                            _mMoveUsr;  //!< moving directions and their maps (set_coordinate_map)
+    t_Meshes                           _mMeshUsr;  //!< moving meshes (set_moving_mesh), with what the last setup wrote for them
     FFVar                              _evolution_dom_varUsr;  //!< evolution direction (meaningful when _evolution_dom_setUsr)
     bool                               _evolution_dom_userUsr = false;  //!< evolution direction given by set_evolution_domain()
     bool                               _evolution_dom_setUsr  = false;  //!< _evolution_dom_varUsr holds a direction
@@ -1156,6 +1202,7 @@ protected:
       _mFctUsr.clear();
       _mTrnUsr.clear();
       _mMoveUsr.clear();
+      _mMeshUsr.clear();
       _classVarRefUsr.clear();
       _classInpRefUsr.clear();
       _classDomRefUsr.clear();
@@ -1210,7 +1257,7 @@ protected:
   //! @brief Output functions in declaration order (working copy).
   t_Fcts                             _mFct;
   t_Transitions                      _mTrn;   //!< transitions, on the working DAG (see add_transition)
-  t_Moves                            _mMove;  //!< moving directions and their maps, on the working DAG (see set_moving_coordinate)
+  t_Moves                            _mMove;  //!< moving directions and their maps, on the working DAG (see set_coordinate_map)
 
   //! @brief The HIDDEN constraint levels the reduction implied, on the working DAG: every level below the
   //! one it pinned with.  Materialised as INITIAL rows (REDUCE.HIDDEN_IC) and so imposed at t0, but NOT
@@ -1297,13 +1344,17 @@ public:
   //! be something else than that derivative (a state defined as the derivative, continuous across the elements).
   //! The nodes move with the map: a state's values are at X.  One moving direction; its ends may move if the map says
   //! so.  Refused by setup(), by name: a second moving direction; a derivative of order above one along x after the
-  //! reduction; an evaluation or an output at a fixed x inside the domain; transitions; a map that holds a derivative,
-  //! an integral or an evaluation.  An input distributed along x is attached to the nodes, i.e. to xi.
+  //! reduction; an evaluation or an output at a fixed x inside the domain that the map moves (it is taken at a point
+  //! the map leaves where it is, at all times and whatever the states: an end, a breakpoint the map holds as a
+  //! number -- a boundary pinned by set_moving_mesh()); transitions; a map that holds a derivative, an integral or an
+  //! evaluation.  An input distributed along x is attached to the nodes, i.e. to xi.
+  //! The usual entry point is set_moving_mesh(), which writes the map and what moves it; this is the layer below it,
+  //! for a map the model writes itself: ends that move, a prescribed motion, another law for the mesh, the map a field.
   //! Not built: an output written in the reference coordinate (a diagnostic of the mesh).
   //! Gated: DAESLV_molmove (an analytic map, both solvers), DAESLV_molburger_elem (F) (breakpoints as lumped states,
   //! with the mesh equations), DAESLV_molburger_move (G) (the map a field) -- the rows written by hand, to round-off;
   //! J not given under the method of lines: DAESLV_molmove (D), DAESLV_molburger_elem (G).
-  void set_moving_coordinate
+  void set_coordinate_map
     ( FFVar const& x, FFVar const& X )
     {
       t_Move mv;  mv.X = X;
@@ -1313,7 +1364,7 @@ public:
     }
 
   //! @brief As above, with J = dX/dxi given.
-  void set_moving_coordinate
+  void set_coordinate_map
     ( FFVar const& x, FFVar const& X, FFVar const& J )
     {
       t_Move mv;  mv.X = X;  mv.J = J;  mv.has_J = true;
@@ -1323,12 +1374,81 @@ public:
     }
 
   //! @brief No direction moves (any more).
-  void reset_moving_coordinate
+  void reset_coordinate_map
     ()
     {
       _usr._mMoveUsr.clear();
       _issetup = false;  _classified = false;
       _on_model_changed( ModelChange::DERIVATIVES );
+    }
+
+  //! @brief A MOVING MESH along the direction @p x: the model is declared in the physical coordinate, as on a fixed
+  //! mesh, and the library moves the ELEMENT BOUNDARIES of x -- the map is affine in each element, the nodes follow.
+  //! The declared mesh is the mesh at the start of the evolution direction, and the reference coordinate.  setup()
+  //! writes, for the elements the direction has then (and again at each setup(): what it wrote before is taken out):
+  //!   - s_1 .. s_(N-1), lumped differential states: the interior boundaries, started at the declared ones (or where
+  //!     the mesh is at rest for the initial state: MovingMesh::INITIAL = EQUIDISTRIBUTED).  The two
+  //!     ends are fixed; so is a boundary listed in MovingMesh::PINNED (no state, no row: an interface of the model,
+  //!     data that jump there, or a point at which an output is evaluated -- an evaluation at a pinned boundary is a
+  //!     nodal value, as on a fixed mesh);
+  //!   - the map,  X = sum_j s_j hat_j( x ),  hat_j the hat function of the declared boundary j, given to
+  //!     set_coordinate_map(): every row and output of the model is rewritten by the chain rule;
+  //!   - W_0 .. W_(N-1), lumped algebraic states: the monitor's mean over each element, smoothed over its neighbours,
+  //!         ( W_k - SIGMA^2 ( W_(k+1) - 2 W_k + W_(k-1) ) ) ( s_(k+1) - s_k )  =  integral of the monitor over [ s_k, s_(k+1) ]
+  //!     (W_(-1) = W_0, W_N = W_(N-1)), the integral declared in the physical coordinate with the indicator of the element
+  //!     written as the derivative of a ramp;
+  //!   - the mesh equation at each moving boundary.  MMPDE5: the Galerkin closure of tau X_t = ( W X_xi )_xi on the affine map,
+  //!         TAU ( D_(k-1) + D_k ) / 2  d/dt s_k  =  W_k ( s_(k+1) - s_k ) / D_k  -  W_(k-1) ( s_k - s_(k-1) ) / D_(k-1) ,
+  //!     D the declared widths over the length of the domain; at rest the integral of W over each element is
+  //!     proportional to its declared width (the same for every element on uniform declared elements: a non-uniform
+  //!     declared mesh is a grading the mesh keeps, not a start it leaves).
+  //! The monitor of this overload is the arc length of the states named in MovingMesh::STATES,
+  //!     sqrt( 1 + sum over those states of ( d/dx u )^2 ) .
+  //! One moving direction, and an evolution direction declared (set_evolution_domain); what set_coordinate_map()
+  //! refuses is refused here.  After setup(), moving_mesh( x ) gives the boundaries.
+  //! Measured (Burgers, CLOSURE_GALERKIN, TAU 2, SIGMA 1, the method of lines; DAESLV_molburger_elem (H)): the values of
+  //! the hand-declared prototype.  Under OCFESLV (DAESLV_molmove (E)) the boundaries are the method of lines' where the
+  //! elements in the evolution direction resolve the relaxation of the mesh, a rate of about N^2 W / TAU.  Robust
+  //! defaults for TAU and SIGMA are not established: few elements at a sharp front are sensitive to both.
+  void set_moving_mesh
+    ( FFVar const& x, MovingMesh const& opt = MovingMesh() )
+    {
+      t_Mesh& M = _usr._mMeshUsr[x];
+      M.has_monitor = false;  M.monitor = FFVar();  M.opt = opt;
+      _issetup = false;  _classified = false;
+      _on_model_changed( ModelChange::DERIVATIVES );
+    }
+
+  //! @brief As above, with the monitor given: @p monitor is an expression of the model in the physical coordinate,
+  //! positive -- sqrt( 1 + sqr( OpP( u, x ) ) ), a curvature, a weighted sum over several states.
+  void set_moving_mesh
+    ( FFVar const& x, FFVar const& monitor, MovingMesh const& opt = MovingMesh() )
+    {
+      t_Mesh& M = _usr._mMeshUsr[x];
+      M.has_monitor = true;  M.monitor = monitor;  M.opt = opt;
+      _issetup = false;  _classified = false;
+      _on_model_changed( ModelChange::DERIVATIVES );
+    }
+
+  //! @brief No mesh moves (any more): the states, the rows and the map the last setup() wrote are taken out.
+  void reset_moving_mesh
+    ()
+    {
+      for( auto& [x, M] : _usr._mMeshUsr ) _unwrite_moving_mesh( x, M );
+      _usr._mMeshUsr.clear();
+      _issetup = false;  _classified = false;
+      _on_model_changed( ModelChange::DERIVATIVES );
+    }
+
+  //! @brief The element boundaries of the moving mesh along @p x, as the last setup() wrote them: one entry per
+  //! declared boundary, the lower end first -- a state where the boundary moves (its values are in the solution, as
+  //! any lumped state's), a number where it is fixed.  Empty before setup(), or if @p x has no moving mesh.
+  std::vector<FFVar> moving_mesh
+    ( FFVar const& x )
+    const
+    {
+      auto it = _usr._mMeshUsr.find( x );
+      return it == _usr._mMeshUsr.end()? std::vector<FFVar>(): it->second.s;
     }
 
   //! @brief Remove the declared evolution direction (setup may then infer one).
@@ -2104,8 +2224,166 @@ public:
   //!   left( x(tau^-) ) - right( w for the post-jump states, x(tau^+) for the others ) = 0.
   //! Runs AFTER order reduction: the rows read x(tau^-/+) in-solve through pinned evaluations, which the reduction
   //! would capture as post-solve latches.
-  //! @brief set_moving_coordinate(): rewrite the rows and the outputs of the working model in the reference coordinate of
-  //! the moving direction, by the chain rule (the rules are stated with set_moving_coordinate()).  After the order
+  //! @brief THE DERIVATIVES THAT HAVE A NAME in the working model: a row with ONE derivative in it and nothing else
+  //! but a state it is affine in,
+  //!     alpha a + beta d/dx f = 0 ,
+  //! f a state, the derivative of first order along one direction, beta a number, a another state, alpha anything
+  //! that reads neither a nor the derivative -- a first-order form declared by hand ( q - d/dx u, a flux J + D d/dx c,
+  //! a derivative carried with a metric N h q - d/dxi u ) and the rows the order reduction writes.  The row says what
+  //! the derivative is: - alpha a / beta.  ( f, direction ) -> that value, the row, and whether the value IS the state
+  //! ( c ( a - d/dx f ) = 0, c a number: `is_state`); the first such row found for a pair, a state's first.  Rows in
+  //! the reference frame, INITIAL and BOUNDARY rows are not definitions.
+  //! Read by the order reduction (a derivative that has a name is not named again) and by the change of coordinate
+  //! (the derivative along the moving direction is the state that is it).
+  struct lt_FFVarPair { bool operator()( std::pair<FFVar,FFVar> const& a, std::pair<FFVar,FFVar> const& b ) const
+    { lt_FFVar lt;  return lt( a.first, b.first ) || ( !lt( b.first, a.first ) && lt( a.second, b.second ) ); } };
+  struct t_DerivName { FFVar value;  bool is_state = false;  size_t row = 0; };
+  typedef std::map<std::pair<FFVar,FFVar>,t_DerivName,lt_FFVarPair> t_DerivStates;
+  t_DerivStates _derivative_states
+    ()
+    const
+    {
+      t_DerivStates out;
+      auto external = [&]( FFOp const* op ){ return op && ( mc::type_cast<FFPartial const>( op ) || mc::type_cast<FFIntegral const>( op ) || mc::type_cast<FFEval const>( op ) ); };
+      auto leaves = [&]( FFVar const& e ){ std::vector<FFVar> lv;  if( !e.dag() ) return lv;
+        FFSubgraph const sg = _dag->subgraph( 1, &e );  for( FFVar const* l : sg.v_indep ) if( l ) lv.push_back( *l );  return lv; };
+      auto reads = [&]( FFVar const& e, FFVar const& a, FFVar const& b ){
+        for( FFVar const& l : leaves( e ) ) if( l.id() == a.id() || l.id() == b.id() ) return true;  return false; };
+      auto is_state = [&]( FFVar const& v ){ return v.dag() && _mVar.count( v ) > 0; };
+      for( size_t k = 0; k < _mEqn.size(); ++k ){
+        auto const& eq = _mEqn[k];
+        if( !eq.opt || eq.opt->reference_frame || eq.opt->role == EqnRole::INITIAL || eq.opt->role == EqnRole::BOUNDARY ) continue;
+        FFSubgraph const sg = _dag->subgraph( 1, &eq.var );
+        FFOp const* the = nullptr;  bool plain = true;
+        for( auto const* op : sg.l_op ){ if( !external( op ) ) continue;  if( the ) plain = false;  the = op; }
+        auto const* pop = the? mc::type_cast<FFPartial const>( the ): nullptr;
+        if( !plain || !pop || the->varout.size() != 1 || !the->varout[0] || the->varin.size() != 1 || !the->varin[0] ) continue;
+        if( pop->Indep().tord != 1 ) continue;
+        FFVar const dv = pop->Indep().expr.begin()->first, f = *the->varin[0];
+        if( !is_state( f ) ) continue;
+        auto const ito = out.find( { f, dv } );
+        if( ito != out.end() && ito->second.is_state ) continue;
+        FFVar const p = _dag->add_var( "mv_d" );
+        FFVar const e = _dag->substitute( std::vector<FFVar>{ eq.var }, std::vector<FFVar>{ *the->varout[0] }, std::vector<FFVar>{ p } )[0];
+        FFVar const dp = _dag->FAD( std::vector<FFVar>{ e }, std::vector<FFVar>{ p } )[0];
+        if( !dp.cst() || dp.num().val() == 0. ) continue;             // beta: a number
+        std::vector<FFVar> const lv = leaves( e );
+        FFVar const g = _dag->substitute( std::vector<FFVar>{ e }, std::vector<FFVar>{ p }, std::vector<FFVar>{ FFVar( 0. ) } )[0];   // alpha a
+        for( FFVar const& a : lv ){
+          if( a.id() == p.id() || a.id() == f.id() || !is_state( a ) ) continue;
+          FFVar const da = _dag->FAD( std::vector<FFVar>{ e }, std::vector<FFVar>{ a } )[0];
+          if( reads( da, a, p ) ) continue;                           // affine in a
+          FFVar const e0 = g.dag()? _dag->substitute( std::vector<FFVar>{ g }, std::vector<FFVar>{ a }, std::vector<FFVar>{ FFVar( 0. ) } )[0]: g;
+          if( !e0.cst() || e0.num().val() != 0. ) continue;           // and nothing else in the row
+          bool const is = lv.size() == 2 && da.cst() && da.num().val() == -dp.num().val();
+          if( ito != out.end() && !is ) break;                        // a name found before stays, unless this one is the state itself
+          out[ { f, dv } ] = t_DerivName{ is? a: ( -1./dp.num().val() )*g, is, k };
+          break;
+        }
+      }
+      return out;
+    }
+  //! @brief set_moving_mesh(): take out of the DECLARATION what a setup wrote for the mesh along @p x.
+  void _unwrite_moving_mesh
+    ( FFVar const& x, t_Mesh& M )
+    {
+      for( FFVar const& r : M.rows )
+        for( auto it = _usr._mEqnUsr.begin(); it != _usr._mEqnUsr.end(); ++it )
+          if( it->var.dag() && it->var.id() == r.id() ){ _usr._mEqnUsr.erase( it );  break; }
+      for( FFVar const& v : M.states ){ _usr._mVarUsr.erase( v );  _usr._classVarRefUsr.erase( v );  _usr._classVarRefFunUsr.erase( v ); }
+      if( M.wrote_map ) _usr._mMoveUsr.erase( x );
+      M.rows.clear();  M.states.clear();  M.wrote_map = false;
+    }
+  //! @brief set_moving_mesh(): write into the DECLARATION, through the declaration API and for the elements each
+  //! direction has now, the element boundaries, the map, the smoothed monitor and the mesh equations (stated with
+  //! set_moving_mesh()); what the previous setup wrote is taken out first.  Called by setup() before anything is
+  //! checked, so that these rows go through every check the declared ones do.  The variables are kept from one
+  //! setup to the next while the number of elements stays, so a handle from moving_mesh() stays valid.  False, the
+  //! reason on the error stream, for what is refused.
+  bool _write_moving_meshes
+    ()
+    {
+      if( _usr._mMeshUsr.empty() ) return true;
+      auto fail = [&]( std::string const& what ){
+        std::cerr << "FFModel::setup ** MOVING MESH: " << what << std::endl;
+        _setupStatus = SetupStatus::INCONSISTENT_MODEL;  return false; };
+      FFGraph* dag = _usr._dagUsr;
+      if( !dag ) return fail( "the model has no DAG" );
+      FFPartial OpP;  FFIntegral OpI;
+      for( auto& [x, M] : _usr._mMeshUsr ){
+        _unwrite_moving_mesh( x, M );
+        auto itd = _usr._mDomUsr.find( x );
+        if( itd == _usr._mDomUsr.end() ) return fail( x.name() + " is not a domain of the model" );
+        if( _usr._mMoveUsr.count( x ) ) return fail( x.name() + " has a map of its own (set_coordinate_map): a moving mesh writes the map" );
+        if( !_usr._evolution_dom_setUsr ) return fail( "the element boundaries of " + x.name() + " move along the evolution direction: declare it (set_evolution_domain)" );
+        FFVar const t = _usr._evolution_dom_varUsr;
+        if( t.id() == x.id() ) return fail( "the evolution direction " + x.name() + " cannot be the moving one" );
+        if( !M.has_monitor && M.opt.STATES.empty() ) return fail( "no monitor is given for " + x.name() + ", and MovingMesh::STATES names no state for the arc-length monitor" );
+        for( FFVar const& u : M.opt.STATES ){
+          auto itu = _usr._mVarUsr.find( u );
+          if( itu == _usr._mVarUsr.end() || !itu->second.count( x ) ) return fail( "MovingMesh::STATES: " + u.name() + " is not a state distributed along " + x.name() ); }
+        FFDom const& D = itd->second;  size_t const N = D.n_elem;
+        for( size_t const k : M.opt.PINNED ) if( !k || k >= N )
+          return fail( "MovingMesh::PINNED: " + std::to_string( k ) + " is not an interior element boundary of " + x.name() + " (1 .. " + std::to_string( N? N - 1: 0 ) + ")" );
+        std::vector<double> b( N + 1 ), d( N );
+        for( size_t k = 0; k < N; ++k ) b[k] = D.elem_lo( k );
+        b[N] = D.elem_up( N - 1 );
+        for( size_t k = 0; k < N; ++k ) d[k] = b[k+1] - b[k];
+        double const len = b[N] - b[0];
+        // the variables: kept while the number of elements stays
+        if( M.n_elem != N || M.sv.size() != N + 1 || M.W.size() != N ){
+          M.n_elem = N;  M.sv.assign( N + 1, FFVar() );  M.W.assign( N, FFVar() );
+          for( size_t k = 1; k < N; ++k ) M.sv[k] = dag->add_var( "mesh_" + x.name() + "_s" + std::to_string( k ) );
+          for( size_t k = 0; k < N; ++k ) M.W[k] = dag->add_var( "mesh_" + x.name() + "_W" + std::to_string( k ) );
+        }
+        // the boundaries: a state where one moves, its declared position else
+        std::vector<FFVar> S( N + 1 );  std::vector<bool> moves( N + 1, false );
+        for( size_t k = 0; k <= N; ++k ){
+          moves[k] = k && k < N && !M.opt.PINNED.count( k );
+          if( !moves[k] ){ S[k] = FFVar( b[k] );  continue; }
+          S[k] = M.sv[k];  add_state( S[k], { t } );  update_ref( S[k], b[k] );  M.states.push_back( S[k] );
+        }
+        M.s = S;                                                    // what moving_mesh() gives
+        bool any = false;  for( bool const m : moves ) any = any || m;
+        if( !any ) continue;                                        // nothing moves: the model is the fixed-mesh one
+        // the map: affine in each declared element -- the boundaries times the hat functions of the declared ones.  A hat is
+        // written so that it is 1 at its boundary and 0 at every other one IN FLOATING POINT (the quotients below are
+        // x / x there): at a boundary that does not move the map reads no state, and that is how the change of coordinate
+        // knows the point for a fixed one (an evaluation there is taken).
+        FFVar X( 0. );
+        for( size_t k = 0; k <= N; ++k ){
+          FFVar const below = k? ( b[k] - x )/( b[k] - b[k-1] ): FFVar( 0. ), above = k < N? ( x - b[k] )/( b[k+1] - b[k] ): FFVar( 0. );
+          FFVar const hat = max( 0., 1. - ( !k? above: k == N? below: max( below, above ) ) );
+          X = k? X + S[k]*hat: S[k]*hat;
+        }
+        set_coordinate_map( x, X );  M.wrote_map = true;
+        // the monitor, in the physical coordinate
+        FFVar mon = M.monitor;
+        if( !M.has_monitor ){ FFVar sum( 1. );  for( FFVar const& u : M.opt.STATES ) sum = sum + sqr( OpP( u, x ) );  mon = sqrt( sum ); }
+        // its mean over each element, smoothed over the neighbours; the indicator of [ s_k, s_k+1 ] is the derivative of a ramp
+        EqnOptions const io( EqnRole::INTERIOR, 0 ), ii( EqnRole::INITIAL, 0 );
+        int const ALL = FFDom::ALL, LB = FFDom::LB;
+        auto row = [&]( FFVar const& r, int const mask, EqnOptions const& o ){ add_equation( r, { t }, { mask }, o );  M.rows.push_back( r ); };
+        FFVar const sig2 = M.opt.SIGMA*M.opt.SIGMA;
+        for( size_t k = 0; k < N; ++k ){
+          add_state( M.W[k], { t } );  update_ref( M.W[k], 1. );  M.states.push_back( M.W[k] );
+          FFVar const& lo = M.W[ k? k - 1: 0 ], & up = M.W[ k + 1 < N? k + 1: N - 1 ];
+          FFVar const chi = OpP( max( 0., x - S[k] ) - max( 0., x - S[k+1] ), x );
+          row( ( M.W[k] - sig2*( up - 2.*M.W[k] + lo ) )*( S[k+1] - S[k] ) - OpI( chi*mon, x ), ALL, io );
+        }
+        // the mesh equation at each moving boundary, and its start: at the declared boundary, or the same equation at rest
+        for( size_t k = 1; k < N; ++k ){
+          if( !moves[k] ) continue;
+          double const dm = d[k-1]/len, dp = d[k]/len;
+          row( M.opt.TAU*( 0.5*( dm + dp ) )*OpP( S[k], t ) - ( M.W[k]*( S[k+1] - S[k] )/dp - M.W[k-1]*( S[k] - S[k-1] )/dm ), ALL - LB, io );
+          if( M.opt.INITIAL == MovingMesh::EQUIDISTRIBUTED ) row( M.W[k]*( S[k+1] - S[k] )/dp - M.W[k-1]*( S[k] - S[k-1] )/dm, LB, ii );
+          else                                               row( S[k] - b[k], LB, ii );
+        }
+      }
+      return true;
+    }
+  //! @brief set_coordinate_map(): rewrite the rows and the outputs of the working model in the reference coordinate of
+  //! the moving direction, by the chain rule (the rules are stated with set_coordinate_map()).  After the order
   //! reduction.  False, the reason on the error stream, for what is refused.
   bool _move_coordinates
     ();
@@ -3563,6 +3841,13 @@ protected:
   //!       nonlinear wrapper (tanh/exp/product).  A unique affine candidate resolves E.
   //!   (c) still ambiguous (or FFDep unusable because E carries an external OpP/OpI/OpEval op) ->
   //!       first unclaimed candidate in refs order, reported at DISPLAY_LEVEL>=1.
+  //!   (d) E left with no unclaimed candidate by (a)-(c) -> an augmenting path: a candidate of E whose
+  //!       equation can take another of its own candidates, and so on to a candidate no equation closes
+  //!       yet (affine candidates first).  The attribution is then a matching wherever one exists: rows
+  //!       that each read several states, as the start of a moving mesh at rest (s_(k-1), s_k, s_(k+1);
+  //!       bilinear in the monitor, so no affine candidate), were attributed s_2 .. s_N-1 by (c) and the
+  //!       last row found none, leaving s_1 without an initial condition (25 Nov 2026).  An attribution
+  //!       (a)-(c) complete is unchanged.
   //! Equations are visited in insertion order, so a user INITIAL equation always takes precedence
   //! over a synthesized (consistent-IC/re-pivot) one.  A candidate absent from the returned map has
   //! NO INITIAL closure of its own -- its evolution-LB value is fixed by the algebraic closure
@@ -4084,6 +4369,19 @@ public:
     ( FFModel const& src )
     { _usr = src._usr;  _issetup = false; }
 
+  //! @brief After @p other, a model given a copy of this one's declarations (copy_declarations_from), has been set
+  //! up: take the variables its setup wrote for the moving meshes (set_moving_mesh()), so that moving_mesh() answers
+  //! here and the same variables serve the next setup.  The states and rows themselves stay in @p other.
+  void adopt_moving_meshes
+    ( FFModel const& other )
+    {
+      for( auto& [x, M] : _usr._mMeshUsr ){
+        auto it = other._usr._mMeshUsr.find( x );
+        if( it == other._usr._mMeshUsr.end() ) continue;
+        M.n_elem = it->second.n_elem;  M.sv = it->second.sv;  M.W = it->second.W;  M.s = it->second.s;
+      }
+    }
+
   //! @brief True when a state is declared over a direction other than the evolution one (or, with no evolution
   //! direction set, when the states span more than one direction): a model distributed in space, which DAESLV
   //! semi-discretises by the method of lines and ODESLV refuses.
@@ -4327,7 +4625,7 @@ const
   FFGraph* const dag = _usr._dagUsr;
   if( !dag ){ err = "fdiff: this model has no user DAG (call set() first)"; return false; }
   if( sens._usr._dagUsr && sens._usr._dagUsr != dag ){ err = "fdiff: the target model is on a different DAG"; return false; }
-  if( !_usr._mMoveUsr.empty() ){ err = "fdiff: a model with a moving direction (set_moving_coordinate) is not differentiated: its map is not carried to the derivative model"; return false; }
+  if( !_usr._mMoveUsr.empty() ){ err = "fdiff: a model with a moving direction (set_coordinate_map) is not differentiated: its map is not carried to the derivative model"; return false; }
   if( !sens._usr._dagUsr ) sens.set( dag );
   if( vU.empty() && vCdir.empty() ){ err = "fdiff: no direction given"; return false; }
   size_t ndof_total = 0;
@@ -7917,6 +8215,23 @@ FFModel::_reduce_order
   _auxDef.clear();
   _auxVarID.clear();
   _deferredValue.clear();
+  // THE DERIVATIVES THAT HAVE A NAME (_derivative_states): read where a derivative of a state sits inside the operand of
+  // an integral or an evaluation, and looked for only if the model holds such an operand (the recognition writes
+  // into the DAG: a model without one is reduced exactly as before)
+  t_DerivStates declared_derivative;
+  { auto holds_operand_partial = [&]( FFVar const& e ){
+      if( !e.dag() ) return false;
+      FFSubgraph const sg = _dag->subgraph( 1, &e );
+      for( auto const* op : sg.l_op ){
+        if( !op || ( !mc::type_cast<FFIntegral const>( op ) && !mc::type_cast<FFEval const>( op ) ) ) continue;
+        for( FFVar const* in : op->varin ){
+          if( !in || !in->dag() ) continue;
+          FFSubgraph const isg = _dag->subgraph( 1, in );
+          for( auto const* iop : isg.l_op ) if( iop && mc::type_cast<FFPartial const>( iop ) ) return true; } }
+      return false; };
+    bool any = false;
+    for( auto const& eq : _mEqn ) if( !any ) any = holds_operand_partial( eq.var );
+    if( any ) declared_derivative = _derivative_states(); }
 
   auto add_local_state = [&]( FFVar const& var, std::vector<FFVar> const& dom )
     { _add_working_state( var, dom ); };
@@ -8242,10 +8557,11 @@ FFModel::_reduce_order
     // OpP(a,z)-Dp goes in new_link_eqns (seen by the proxy pass, so the OpP proxy resolves).
     // include_self=false skips the operand's own bare-OpP output (leaves bare high-order OpP to the
     // peel path).  Returns true if any qualifying inner state-partial was found.
+    size_t n_minted_folds = 0;                                      // of the last call: the folds that are not declared derivatives
     auto materialize_operand_partials =
       [&]( FFVar const* operand, int const block_id, bool const include_self,
-           std::vector<FFVar>& fold_targ, std::vector<FFVar>& fold_repl ) -> bool {
-        bool found = false;
+           std::vector<FFVar>& fold_targ, std::vector<FFVar>& fold_repl, bool const use_declared = false ) -> bool {
+        bool found = false;  n_minted_folds = 0;
         auto osg = _dag->subgraph( 1, operand );
         for( auto const* sop : osg.l_op ){
           if( !sop || !sop->sameid( typeid(FFPartial) ) ) continue;
@@ -8258,6 +8574,17 @@ FFModel::_reduce_order
           if( _mVar.find( *pin ) == _mVar.end() ) continue;           // OpP operand not a bare state
           found = true;
           FFVar Dp;
+          // A DERIVATIVE THAT HAS A NAME IS NOT NAMED AGAIN (25 Nov 2026): where a row of the model says what this
+          // derivative is -- a first-order form written by hand, q - d/dx u = 0, a flux, a derivative carried with a
+          // metric (_derivative_states) -- the operand reads that.  Folded into the operand only (the caller's fold):
+          // the row that says it keeps its derivative.  Minted anew, the derivative was substituted into that row
+          // too -- q became an algebraic copy of the new state, and the model lost its auxiliary (CLOSURE_GALERKIN:
+          // "the plan is CLOSURE_COLLOCATION's", silently other values) or its index (the method of lines:
+          // "structural index 2").  Not in a row written in the reference frame of a moving direction: the names
+          // are those of the derivatives in the physical coordinate.
+          auto itdecl = use_declared? declared_derivative.find( { *pin, spop->Indep().expr.begin()->first } ): declared_derivative.end();
+          if( itdecl != declared_derivative.end() ){ fold_targ.push_back( *pout );  fold_repl.push_back( itdecl->second.value );  continue; }
+          ++n_minted_folds;
           auto it = extra_subst_map.find( pout->id().second );
           if( it != extra_subst_map.end() ){
             Dp = it->second.second;                                    // reuse RED_FULL's / prior mint
@@ -8359,7 +8686,7 @@ FFModel::_reduce_order
             FFVar red_out     = *dag_out;
             {
               std::vector<FFVar> ftarg, frepl;
-              if( materialize_operand_partials( operand, wEqn[ieqn].opt->block_id, true, ftarg, frepl ) ){
+              if( materialize_operand_partials( operand, wEqn[ieqn].opt->block_id, true, ftarg, frepl, !wEqn[ieqn].opt->reference_frame ) ){
                 red_operand = _dag->substitute( std::vector<FFVar>{ *operand }, ftarg, frepl )[0];
                 if( is_eval ){
                   auto const* eop = mc::type_cast<FFEval const>( op );
@@ -8368,6 +8695,15 @@ FFModel::_reduce_order
                 else{
                   auto const* iop = mc::type_cast<FFIntegral const>( op );
                   red_out = OpILoc( red_operand, iop->Indep() );
+                }
+                // every derivative folded was a declared state: the reduction now reads that state, as if it had been
+                // written so -- it is put back in the row as it stands, and seen again at the next pass (extracted if
+                // its operand is clean by then, left where it is if not: what a row written with the state gets)
+                if( !n_minted_folds ){
+                  subst_map[ dag_out->id().second ] = { *dag_out, red_out };
+                  tainted.insert( dag_out );
+                  pass_changed = overall_changed = true;
+                  continue;
                 }
               }
               else if( tainted.count( operand ) ) continue;   // still tainted, no foldable partials -> defer
@@ -10641,7 +10977,25 @@ const
     for( auto const& s : c.affine ) if( !closure.count( s ) ){ pick = s; break; }
     if( !pick.dag() )
       for( auto const& s : c.refs ) if( !closure.count( s ) ){ pick = s; break; }
-    if( !pick.dag() ) continue;       // every candidate this equation names is already closed
+    if( !pick.dag() ){                // every candidate this equation names is already closed: re-route along an
+      // augmenting path -- a candidate of this row whose row can take another of its own candidates, and so on to a
+      // candidate no row closes yet -- so that the attribution is a matching wherever one exists (rows reading several
+      // differential states each, as the start of a moving mesh at rest: s_(k-1), s_k, s_(k+1)).  Only rows the
+      // greedy passes above left out are routed so: an attribution they complete is unchanged.
+      std::map<size_t,size_t> pos;  for( size_t i = 0; i < rec.size(); ++i ) pos[ rec[i].ndx ] = i;
+      std::set<FFVar,lt_FFVar> seen;
+      std::function<bool(t_Rec const&)> augment = [&]( t_Rec const& r ){
+        std::vector<FFVar> order( r.affine );
+        for( auto const& s : r.refs ) if( std::find_if( order.begin(), order.end(), [&]( FFVar const& v ){ return v.id() == s.id(); } ) == order.end() ) order.push_back( s );
+        for( auto const& s : order ){
+          if( !seen.insert( s ).second ) continue;
+          auto const it = closure.find( s );
+          if( it == closure.end() || augment( rec[ pos.at( it->second ) ] ) ){ closure[ s ] = r.ndx;  return true; }
+        }
+        return false; };
+      if( augment( c ) ) eqn_used.insert( c.ndx );
+      continue;
+    }
     closure[ pick ] = c.ndx;
     eqn_used.insert( c.ndx );
     if( options.DISPLAY_LEVEL >= 1 ){
@@ -10859,7 +11213,7 @@ FFModel::_move_coordinates
 {
   if( _mMove.empty() ) return true;
   auto fail = [&]( std::string const& what ){
-    std::cerr << "FFModel::setup ** MOVING COORDINATE: " << what << std::endl;
+    std::cerr << "FFModel::setup ** COORDINATE MAP: " << what << std::endl;
     _setupStatus = SetupStatus::INCONSISTENT_MODEL;  _issetup = false;  return false; };
   if( _mMove.size() > 1 ) return fail( "more than one direction is declared moving; one is what is built" );
   FFVar const x = _mMove.begin()->first;  t_Move const mv = _mMove.begin()->second;
@@ -10904,36 +11258,42 @@ FFModel::_move_coordinates
   // THE STATES THAT ARE DERIVATIVES along x: a defined by a row  c ( a - d/dx f ) = 0  with nothing else in it
   std::map<FFVar,FFVar,lt_FFVar> deriv_of;                          // f -> a
   std::map<size_t,FFVar> defines;                                   // the row that defines a: the derivative stays a derivative in it
-  for( size_t k = 0; k < _mEqn.size(); ++k ){
-    auto const& eq = _mEqn[k];
-    if( !eq.opt || eq.opt->reference_frame || eq.opt->role == EqnRole::INITIAL || eq.opt->role == EqnRole::BOUNDARY ) continue;
-    FFSubgraph const sg = _dag->subgraph( 1, &eq.var );
-    FFOp const* the = nullptr;  bool plain = true;
-    for( auto const* op : sg.l_op ){ if( !external( op ) ) continue;  if( the ) plain = false;  the = op; }
-    auto const* pop = the? mc::type_cast<FFPartial const>( the ): nullptr;
-    if( !plain || !pop || the->varout.size() != 1 || !the->varout[0] || the->varin.size() != 1 || !the->varin[0] ) continue;
-    if( pop->Indep().tord != 1 || pop->Indep().expr.begin()->first.id() != x.id() ) continue;
-    FFVar const f = *the->varin[0];
-    if( !is_state( f ) || deriv_of.count( f ) ) continue;
-    FFVar const p = _dag->add_var( "mv_d" );
-    FFVar const e = _dag->substitute( std::vector<FFVar>{ eq.var }, std::vector<FFVar>{ *the->varout[0] }, std::vector<FFVar>{ p } )[0];
-    std::vector<FFVar> const lv = leaves( e );
-    if( lv.size() != 2 ) continue;
-    FFVar const a = lv[0].id() == p.id()? lv[1]: lv[0];
-    if( ( lv[0].id() != p.id() && lv[1].id() != p.id() ) || !is_state( a ) || a.id() == f.id() ) continue;
-    FFVar const da = _dag->FAD( std::vector<FFVar>{ e }, std::vector<FFVar>{ a } )[0], dp = _dag->FAD( std::vector<FFVar>{ e }, std::vector<FFVar>{ p } )[0];
-    if( !da.cst() || !dp.cst() || da.num().val() == 0. || da.num().val() != -dp.num().val() ) continue;
-    FFVar const e0 = _dag->substitute( std::vector<FFVar>{ e }, std::vector<FFVar>{ a, p }, std::vector<FFVar>{ FFVar( 0. ), FFVar( 0. ) } )[0];
-    if( !e0.cst() || e0.num().val() != 0. ) continue;
-    deriv_of[f] = a;  defines[k] = f;
-  }
+  for( auto const& [key, nm] : _derivative_states() ){
+    if( key.second.id() != x.id() || !nm.is_state ) continue;
+    deriv_of[ key.first ] = nm.value;  defines[ nm.row ] = key.first; }
+  // whether an expression depends on the moving coordinate: it reads it, or a state or an input distributed along it
+  auto along_x = [&]( FFVar const& e ){
+    for( FFVar const& l : leaves( e ) ){
+      if( l.id() == x.id() ) return true;
+      auto itv = _mVar.find( l );  if( itv != _mVar.end() && itv->second.count( x ) ) return true;
+      auto iti = _mInp.find( l );  if( iti != _mInp.end() && iti->second.count( x ) ) return true; }
+    return false; };
+  // whether the map leaves the point x = c where it is, at all times: an end of the direction, or a point at which the map
+  // reads no state and not the evolution coordinate (a pinned element boundary), and whose image is the point itself
+  double const xlo = itd->second.lo_dom, xup = itd->second.up_dom;
+  auto fixed_point = [&]( double const c ){
+    double const tol = 1e-12*( 1. + std::fabs( xup - xlo ) );
+    if( std::fabs( c - xlo ) <= tol || std::fabs( c - xup ) <= tol ) return true;
+    FFVar const Xc = _dag->substitute( std::vector<FFVar>{ X }, std::vector<FFVar>{ x }, std::vector<FFVar>{ FFVar( c ) } )[0];
+    if( !Xc.dag() ) return Xc.cst() && std::fabs( Xc.num().val() - c ) <= tol;
+    std::vector<FFVar> lv = leaves( Xc );
+    for( FFVar const& l : lv ){
+      FFVar const d = _dag->FAD( std::vector<FFVar>{ Xc }, std::vector<FFVar>{ l } )[0];
+      if( !d.cst() || d.num().val() != 0. ) return false; }
+    std::vector<double> zero( lv.size(), 0. ), wk;  double val = 0.;
+    try{ FFSubgraph sg = _dag->subgraph( 1, &Xc );  _dag->eval( sg, wk, (size_t)1, &Xc, &val, lv.size(), lv.data(), zero.data() ); }
+    catch( ... ){ return false; }
+    return std::fabs( val - c ) <= tol; };
+  // ... said with the refusal where the map is a moving mesh's (set_moving_mesh): the point can be made a fixed one
+  std::string pin_hint;
+  for( auto const& [xm, M] : _usr._mMeshUsr ) if( M.wrote_map )
+    pin_hint = ", which the mesh moves (taken at an element boundary listed in MovingMesh::PINNED)";
 
   // THE REWRITE of one expression.  1 / J is a placeholder at the level of the row, so that a row in which it appears
   // can be written times J without a J / J in it; inside the operand of a derivative, an integral or an evaluation
   // it is the quotient itself.
   FFVar const iJ = _dag->add_var( "mv_iJ" );
   FFVar const Jinv = 1. / J;
-  double const xlo = itd->second.lo_dom, xup = itd->second.up_dom;
   std::string bad;
   auto rewrite = [&]( FFVar const& e, bool const scale, bool& scaled, FFVar const* keep ) -> FFVar {
     scaled = false;
@@ -10959,6 +11319,7 @@ FFModel::_move_coordinates
           for( auto const& [v, ord] : pop->Indep().expr ){ if( v.id() == x.id() ) ox += ord;  else if( evo && v.id() == t.id() ) ot += ord;  else oo += ord; }
           if( !ox && !ot ){ if( same ) continue;  out = in = OpP( inner, pop->Indep() ); }
           else if( ox == 1 && !ot && !oo ) ddx( out, in );
+          else if( ot == 1 && !ox && !oo && !along_x( operand ) ){ if( same ) continue;  out = in = OpP( inner, t ); }   // nothing along x: no ALE term (a lumped state's rate)
           else if( ot == 1 && !ox && !oo ){ FFVar o, i;  ddx( o, i );  FFVar const dt = OpP( inner, t );  out = dt - Xt * o;  in = dt - Xt * i; }
           else{ if( bad.empty() ) bad = "a derivative of order above one, or a mixed one, along the moving direction " + x.name() + " (after the order reduction)";  return e; }
         }
@@ -10968,8 +11329,8 @@ FFModel::_move_coordinates
           FFIntegral OpI;  out = in = OpI( along? inner * J: inner, iop->Indep() );
         }
         else{
-          for( auto const& [v, c] : eop->Coord() ) if( v.id() == x.id() && std::fabs( c - xlo ) > 1e-12*( 1. + std::fabs( xup - xlo ) ) && std::fabs( c - xup ) > 1e-12*( 1. + std::fabs( xup - xlo ) ) ){
-            if( bad.empty() ) bad = "an evaluation at " + x.name() + " = " + std::to_string( c ) + ", a fixed point inside the moving direction";  return e; }
+          for( auto const& [v, c] : eop->Coord() ) if( v.id() == x.id() && !fixed_point( c ) ){
+            if( bad.empty() ) bad = "an evaluation at " + x.name() + " = " + std::to_string( c ) + ", a fixed point inside the moving direction" + pin_hint;  return e; }
           if( same ) continue;
           FFEval OpE;  out = in = OpE( inner, eop->Indep(), eop->Coord(), eop->Side() );
         }
@@ -11005,8 +11366,8 @@ FFModel::_move_coordinates
   // THE OUTPUTS
   size_t nfct = 0;
   for( auto& fct : _mFct ){
-    for( auto const& [v, c] : fct.point ) if( v.id() == x.id() && std::fabs( c - xlo ) > 1e-12*( 1. + std::fabs( xup - xlo ) ) && std::fabs( c - xup ) > 1e-12*( 1. + std::fabs( xup - xlo ) ) )
-      return fail( "the output " + _expr_text( _dag, fct.var ) + " is asked at " + x.name() + " = " + std::to_string( c ) + ", a fixed point inside the moving direction" );
+    for( auto const& [v, c] : fct.point ) if( v.id() == x.id() && !fixed_point( c ) )
+      return fail( "the output " + _expr_text( _dag, fct.var ) + " is asked at " + x.name() + " = " + std::to_string( c ) + ", a fixed point inside the moving direction" + pin_hint );
     bool scaled = false;
     FFVar const r = rewrite( fct.var, false, scaled, nullptr );
     if( !bad.empty() ) return fail( "the output " + _expr_text( _dag, fct.var ) + " holds " + bad );
@@ -11020,7 +11381,7 @@ FFModel::_move_coordinates
     if( !bad.empty() ) return fail( "an output holds " + bad + " (" + _expr_text( _dag, dv.source ) + ")" );
     if( r.dag() != dv.source.dag() || ( r.dag() && r.id() != dv.source.id() ) ){ dv.source = r;  ++nfct; }
   }
-  _disp( 1 ) << "FFModel::setup ** MOVING COORDINATE: " << x.name() << " moves with the map " << _expr_text( _dag, X ) << " -- " << nrow << " row(s) and " << nfct
+  _disp( 1 ) << "FFModel::setup ** COORDINATE MAP: " << x.name() << " moves with the map " << _expr_text( _dag, X ) << " -- " << nrow << " row(s) and " << nfct
              << " output(s) rewritten in the reference coordinate, " << nscaled << " written times its derivative, " << nref << " row(s) declared in the reference coordinate left as written";
   if( !deriv_of.empty() ){ _disp( 1 ) << "; the derivative along " << x.name() << " read from a state:";
     for( auto const& [f, a] : deriv_of ) _disp( 1 ) << " " << a.name() << " (of " << f.name() << ")"; }
@@ -11112,7 +11473,7 @@ FFModel::_copy_usr_to_local
     _mTrn.push_back( ltr );
   }
   
-  _mMove.clear();                                           // moving directions (set_moving_coordinate) on the working DAG
+  _mMove.clear();                                           // moving directions (set_coordinate_map) on the working DAG
   for( auto const& [x, mv] : _usr._mMoveUsr ){
     t_Move l;  l.X = _local( mv.X, vAllVarsLoc, ndxAllVars );  l.has_J = mv.has_J;
     if( mv.has_J ) l.J = _local( mv.J, vAllVarsLoc, ndxAllVars );
@@ -12286,6 +12647,7 @@ FFModel::setup
   _apply_options();
   _phase( "B1 apply_options" );
   Options::_force_display_from_env( options.DISPLAY_LEVEL );   // a defaultfrom CRONOS_DISPLAY_LEVEL; see the helper
+  if( !_write_moving_meshes() ) return false;                                                    // set_moving_mesh(): the boundaries, the map, the mesh equations
   if( !_on_declaration() ){ _setupStatus = SetupStatus::INCONSISTENT_MODEL;  return false; }   // a solver rewriting its declaration
   _phase( "B1b on_declaration" );
   _phase( "B2 pre-check_transitions" );
@@ -12354,7 +12716,7 @@ FFModel::setup
     }
   }
   _phase( "copy + reduce_order" );
-  // A moving direction (set_moving_coordinate): the rows and outputs go to the reference coordinate, now that the
+  // A moving direction (set_coordinate_map): the rows and outputs go to the reference coordinate, now that the
   // order is reduced -- the ALE term reads the auxiliaries -- and before anything is laid out.
   if( !_move_coordinates() ) return false;
   // Transitions (see _transitions_lifted) are lowered AFTER order reduction: their rows read x(tau^-) / x(tau^+)

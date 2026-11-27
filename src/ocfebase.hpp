@@ -589,6 +589,9 @@ protected:
   //! @brief CLOSURE_GALERKIN: the claims of LINK-rule auxiliaries that the corner rule would have suppressed and that
   //! were emitted with their receiver edges, for the jump of the flux (_prepare_interface_plan_tables, _galerkin_closure)
   mutable std::set<t_InterfaceClaimKey>    _galerkinCornerKept;
+  //! @brief CLOSURE_GALERKIN: the directions (domain ids) along which the terms of a face are lifted into every row of
+  //! the element -- elements without a node at each end (_galerkin_closure, _face_lift)
+  mutable std::set<size_t>                 _galerkinLifted;
   //! @brief claim keys suppressed as "pinned pointwise by an ALL-mask IC/BC"
   //! (never realised by a claim); packed as PlanInput::unrealised_claims.
   mutable std::set<t_InterfaceClaimKey>    _pinSuppressedClaims;
@@ -803,14 +806,42 @@ public:
     //! corner alone; a condition declared where its balance row is collocated too.  Under the method of lines, OCFEMOL's
     //! IMPOSITION.NEUMANN_NODE -- a choice between two collocated treatments of a flux node -- is not read for a
     //! condition imposed the natural way.
-    //! WHAT IT COVERS.  Directions whose elements have a node at each end: Gauss-Lobatto (FFDom::LGL) and Chebyshev-Gauss-
-    //! Lobatto (FFDom::CGL).  The weights are those of the family's quadrature at the two end nodes -- on CGL the
-    //! Clenshaw-Curtis weights.  On LGL the quadrature makes the integration by parts exact, so the collocated rows
-    //! inside an element ARE the Galerkin rows: the spectral-element method.  On CGL it does not (it is exact to the
-    //! degree of the element only): the rows inside an element stay collocated, the rows at the faces are the weighted
-    //! balances above -- consistent, with a smaller gain (below).  In any other direction -- Gauss or Radau elements: no node at
-    //! an end, the time direction of OCFESLV -- the plan is CLOSURE_COLLOCATION's, and an auxiliary along such a direction
-    //! is refused.  An auxiliary no row differentiates across the face (a derivative used as a plain operand only) is
+    //! WHAT IT COVERS.  Every node family of FFDom.  With a node at each end of an element -- Gauss-Lobatto (FFDom::LGL)
+    //! and Chebyshev-Gauss-Lobatto (FFDom::CGL) -- the weights are those of the family's quadrature at the two end nodes
+    //! (on CGL the Clenshaw-Curtis weights).  On LGL the quadrature makes the integration by parts exact, so the
+    //! collocated rows inside an element ARE the Galerkin rows: the spectral-element method.  On CGL it does not (it is
+    //! exact to the degree of the element only): the rows inside an element stay collocated, the rows at the faces are
+    //! the weighted balances above -- consistent, with a smaller gain (below).
+    //! ELEMENTS WITHOUT A NODE AT A FACE -- Gauss (FFDom::LG: neither end) and Radau (FFDom::LGR: the upper end).  The
+    //! rows of the Galerkin method are the residual tested by the basis functions, and a face's term by their VALUES
+    //! at the face: row i of an element is
+    //!     R_i  +  sum over the element's faces of  ( l_i( face ) / w_i ) x ( the face's term ) ,
+    //! l_i the node's Lagrange basis function, w_i its quadrature weight.  With a node at the face l_i is 1 there and 0
+    //! at the other nodes -- the rows above, in the end node's row alone; without one, the face's term -- the field's
+    //! multiplier, the jump of the flux (the auxiliary's two traces, extrapolated), a flux condition -- enters EVERY
+    //! row of the element, the far ones at a hundredth of the near one's weight.  Nothing else changes: the same
+    //! claims, the same unknowns (no multiplier is kept under IC_STRONG).  Boundary conditions there:
+    //!   - a FLUX condition is lifted the same way: every row of the boundary element receives
+    //!     +- ( l_i( face ) / w_i ) ( c / beta ) B, B extrapolated to the face; the balance row is written at the element's
+    //!     end-most node too (the masks ALL - LB, ALL - UB drop that NODE, which is not on the face) and the condition
+    //!     has no row of its own.  The balance of the domain closes to round-off.  Left in the end-most row's place, as
+    //!     a collocated model has it, the condition costs 3x to 50x in accuracy and, at a Peclet number of 1e4 on Gauss
+    //!     elements, leaves a growing mode (an emulator of the two).
+    //!   - an ESSENTIAL condition stays a row of its own, on the trace, in the place of the end-most node's row -- as
+    //!     the masks declare it.  (Its multiplier lifted into every row as well would be the consistent form: on Gauss
+    //!     elements 5x more accurate on the test below, on Radau elements the same.  Not built: it adds an unknown, or
+    //!     a row of the balance in every other row of the element.)
+    //! In several directions: an end-most node that is not on its face is no corner -- no claim is redundant there by
+    //! the plan's corner rule, and a flux condition of another face is not cut at it; where a face of a Gauss direction
+    //! crosses a face of a direction with nodes at its faces, the one claim that IS implied by the others is not made.
+    //! Refused by name: Gauss elements along one direction together with a second direction without a node at each end
+    //! (which claims are redundant where their faces cross is not settled: measured, a flux condition there diverges
+    //! under refinement).  The METHOD OF LINES does not take Gauss or Radau space elements with a second-order operator
+    //! under either closure (structural index > 1: a continuity claim on a trace is an algebraic row among differential
+    //! unknowns): the reach of this is OCFESLV.  The evolution direction carries no claim, whatever its nodes; and
+    //! along a direction of such elements in which no balance row differentiates an auxiliary (first-order operators
+    //! on Radau elements) the plan is CLOSURE_COLLOCATION's, as before.
+    //! An auxiliary no row differentiates across the face (a derivative used as a plain operand only) is
     //! left as CLOSURE_COLLOCATION leaves it, and so is the claim of any state that no row can receive across a face
     //! (a field with elements along a direction nothing differentiates it in: it consumes a row copy).  Where there is
     //! no copy to consume either -- a node whose rows, on both sides, are conditions of their own: an essential
@@ -835,6 +866,14 @@ public:
     //! eps = 1e-2 (2.0e-4 against 1.3e-3 over six end times); the Robin / Neumann problem on 12 x 6, 1.3e-8 against
     //! 4.2e-8; in two directions on 4 x 4 x (5 x 5), 4.3e-4 against 9.1e-4, with flux conditions 7.5e-4 against 3.3e-3.
     //! Until then a CGL direction was refused.
+    //! On Gauss and Radau elements, measured 25 Nov 2026 (DAESLV_molburger (H), DAESLV_molnatural (I); OCFESLV).  Steady
+    //! convection-diffusion, 6 nodes, 2 / 4 / 8 / 16 elements, to the digits of an emulator of the scheme written first:
+    //! u given at both ends, LGR 2.0e-3 2.2e-5 2.3e-7 4.9e-9, LG 9.0e-3 1.3e-4 1.4e-6 1.6e-8; a Robin inlet and a
+    //! Neumann outlet, LGR 1.1e-3 1.5e-5 2.0e-7 3.1e-9, LG 5.9e-4 1.2e-5 2.0e-7 2.9e-9 where CLOSURE_COLLOCATION has
+    //! 1.2e-2 .. 3.3e-7 and 2.7e-2 .. 2.4e-8.  Burgers on 12 x 6: LGR 1.9e-7 against 3.1e-3, LG 1.2e-7 against 6.7e-5.  In
+    //! two directions on 4 x 4 x (5 x 5), a family per direction: 3.1e-4 .. 7.9e-4 against 1.4e-3 .. 6.3e-3.  A
+    //! coefficient that is not a constant is read at the face (extrapolated): on the test, no digit from reading it at
+    //! the row's node.  Until then an auxiliary along such a direction was refused.
     enum Closure {
       CLOSURE_COLLOCATION = 0,   //!< every differentiated state continuous at a face, auxiliaries included (the default; all there was until 14 Nov 2026)
       CLOSURE_GALERKIN           //!< fields continuous, auxiliaries (the LINK rule) one-sided, the flux jump in the balance rows
@@ -1212,6 +1251,14 @@ protected:
   //! _galerkin_closure with the plan; evaluated by _eval_eqn at the receiver's node, on the element the row is on.
   mutable std::vector<FFVar>         _fluxCoef;
   mutable std::vector<std::shared_ptr<FFSubgraph>> _sgFluxCoef;
+  //! @brief CLOSURE_GALERKIN, a face without a node (Gauss and Radau elements): THE LIFTED FLUX CONDITIONS.  Row @a row
+  //! receives, in the boundary element of direction @a dom_id (the last one if @a upper), at node i of that direction,
+  //!   l_i( face ) / w_i  x  ( @a expr extrapolated to the face ),
+  //! @a expr = s ( c / beta ) B over the flux conditions of the face (_natural_flux_conditions): the condition tested
+  //! by the basis functions' values at the face, as every term of a face is (_face_lift).  Evaluated by _eval_eqn on
+  //! the element the row is on.
+  struct t_GalLift { size_t row = 0;  size_t dom_id = 0;  bool upper = false;  FFVar expr;  std::shared_ptr<FFSubgraph> sg; };
+  std::vector<t_GalLift>             _galLift;
 
   //! @brief Count of collocated equation residuals during setup
   size_t                             _nCollEqn = 0;
@@ -1483,7 +1530,7 @@ public:
     ( FFDom const& dom, size_t const iel_lo, size_t const receiver_iel )
     const
     {
-      if( _galerkin() && _closure_nodes( dom ) ) return 1.;        // the strength carries the quadrature weights (_sat_strength)
+      if( _galerkin() && ( _closure_nodes( dom ) || _closure_lifted( dom ) ) ) return 1.;   // the strength carries the quadrature weights (_sat_strength)
       if( _eff_row_weight() != Options::ROW_WEIGHT_WIDTH || iel_lo + 1 >= dom.n_elem || receiver_iel >= dom.n_elem ) return 1.;
       double const wr = dom.elem_width( receiver_iel );
       return wr > 0.? 0.5*( dom.elem_width( iel_lo ) + dom.elem_width( iel_lo + 1 ) )/wr: 1.;
@@ -1767,11 +1814,37 @@ protected:
   void _clear_frozen_interface_consumers() const
     { _plan.reset(); _interfacePlanBuildAllowed = false; }
 
-  //! @brief Whether CLOSURE_GALERKIN is defined along a direction: its elements have a node at each end, whose
-  //! quadrature weights weigh the rows at a face -- Gauss-Lobatto (FFDom::LGL) and Chebyshev-Gauss-Lobatto (FFDom::CGL,
-  //! the Clenshaw-Curtis weights).  Gauss and Radau elements have no node at one end or at either.
+  //! @brief Whether the elements of @p dom have a node at each end, whose quadrature weights weigh the rows at a face
+  //! under CLOSURE_GALERKIN -- Gauss-Lobatto (FFDom::LGL) and Chebyshev-Gauss-Lobatto (FFDom::CGL, the Clenshaw-Curtis
+  //! weights).  Gauss and Radau elements have no node at one end or at either: the terms of a face are lifted into
+  //! every row of the element (_face_lift, _closure_lifted).
   static bool _closure_nodes( FFDom const& dom )
     { return dom.type == FFDom::LGL || dom.type == FFDom::CGL; }
+  //! @brief Whether the elements of @p dom have a node at their lower end (their upper end if @p upper): both ends on
+  //! Gauss-Lobatto and Chebyshev-Gauss-Lobatto nodes, the lower end on Gauss-Radau nodes (FFDom::LGR), neither on Gauss nodes.
+  static bool _face_node( FFDom const& dom, bool const upper )
+    { return dom.type == FFDom::LGL || dom.type == FFDom::CGL || ( dom.type == FFDom::LGR && !upper ); }
+  //! @brief THE LIFTING of a face term into the row at node @p inode of element @p iel of @p dom, for the element's lower
+  //! face (its upper face if @p upper):  l_i( face ) / w_i,  l_i the node's Lagrange basis function and w_i its quadrature
+  //! weight in the physical coordinate.  It is what CLOSURE_GALERKIN gives the term of a face in every row of the element:
+  //! the rows  w_i R_i + l_i( face ) ( the face's term )  are the residual tested by the basis functions, the face's term
+  //! by their values there.  On a family with a node at the face l_i is 1 at that node and 0 at the others: the reciprocal
+  //! of the end weight, in the row of the end node alone.
+  static double _face_lift( FFDom const& dom, size_t const iel, bool const upper, size_t const inode )
+    {
+      auto const& w = dom.lgweights();
+      double sw = 0.;  for( double v : w ) sw += v;
+      std::vector<double> l;
+      if( w.empty() || !( sw > 0. ) || inode >= w.size() || iel >= dom.n_elem
+       || !dom.w_eval_lagrange( l, upper? 1.: -1., 0 ) || l.size() != w.size() ) return 0.;
+      double const wi = w[inode] * dom.elem_width( iel ) / sw;
+      return wi > 0. && std::fabs( l[inode] ) > 64. * DBL_EPSILON? l[inode] / wi: 0.;
+    }
+  //! @brief Whether CLOSURE_GALERKIN lifts the terms of the faces of @p dom into every row of an element: a direction
+  //! along which a balance row differentiates an auxiliary, on elements without a node at each end (_galerkin_closure)
+  bool _closure_lifted( FFDom const& dom ) const
+    { for( auto const& [dv, D] : _mDom ) if( &D == &dom ) return _galerkinLifted.count( static_cast<size_t>( dv.id().second ) ) > 0;
+      return false; }
   //! @brief The quadrature weight of an end node of element @p iel of @p dom (its upper end if @p upper), in the
   //! physical coordinate.  On Gauss-Lobatto nodes the closed form width / ( n (n-1) ); on any other family with a node
   //! at each end, the family's own weight (FFDom::lgweights) scaled to the element.
@@ -3030,9 +3103,16 @@ protected:
   //!     dR/d(d_z c) of its PDE row, received at the INFLOW copy only: |upwind| / w_end of the receiving element.
   double _sat_strength
     ( FFDom const& dom, size_t const iel_lo, size_t const kind, size_t const receiver_iel, bool const claim_on_aux,
-      bool const penalty = false, double const upwind = 0. )
+      bool const penalty = false, double const upwind = 0., size_t const receiver_inode = std::numeric_limits<size_t>::max() )
     const
     {
+      if( _galerkin() && !_closure_nodes( dom ) && _closure_lifted( dom ) ){
+        // elements without a node at each end: the same two terms, lifted into the row at node receiver_inode (_face_lift)
+        if( receiver_iel >= dom.n_elem ) return 0.;
+        bool const upper = receiver_iel == iel_lo;                 // the face is the receiving element's upper one
+        double const lift = _face_lift( dom, receiver_iel, upper, receiver_inode < dom.n_node? receiver_inode: ( upper? dom.n_node - 1: 0 ) );
+        return claim_on_aux? ( upper? -0.5: 0.5 ) * lift: lift;
+      }
       if( _galerkin() && _closure_nodes( dom ) ){
         // the end-node quadrature weight of the RECEIVING element.  A multiplier (claim_on_aux false: here "the edge is
         // a flux jump", see _edge_strength) enters with its reciprocal, so that its elimination weighs the two rows at
@@ -3517,7 +3597,9 @@ protected:
   //! prescribe an auxiliary's value on a face become the balance rows there, with the conditions of every flux face
   //! through a node at the edges and corners -- a rewrite of the working model, before it is laid out for the plan
   //! (and, under the method of lines, before the evolution direction is taken out); a row whose nodes do not all take
-  //! one expression is replaced by one row per set of nodes.  @p n: how many conditions.  False, the reason on the
+  //! one expression is replaced by one row per set of nodes.  At a face without a node (Gauss and Radau elements) the
+  //! condition is lifted into every row of the boundary element instead (_galLift): the balance row is written at the
+  //! end-most node too, and the condition's row is taken out.  @p n: how many conditions.  False, the reason on the
   //! error stream, for a condition the rules do not cover.
   bool _natural_flux_conditions
     ( size_t& n );
@@ -3526,7 +3608,9 @@ protected:
   //!     differentiates the auxiliary there; its natural edges into those rows become flux-jump edges (weak only),
   //!     its other edges are removed;
   //!   - the claim of each of the auxiliary's parents loses its edges into the auxiliary's definition rows and gains
-  //!     one, with a unit coupling, into every row copy that receives the flux jump.
+  //!     one, with a unit coupling, into every row copy that receives the flux jump;
+  //!   - along elements without a node at each end, those two edges are copied to every node of the element where
+  //!     the row's basis function has a value at the face (_face_lift).
   //! Everything else is left as the receiver graph built it.  Returns false, the reason on the error stream, for what
   //! the closure does not cover (see Options::Closure).
   bool _galerkin_closure
@@ -3536,7 +3620,7 @@ protected:
   double _edge_strength
     ( FFDom const& dom, OCPlan::InterfaceReceiverEdge const& e ) const
     { return _sat_strength( dom, e.claim_key.iel_lo, e.claim_key.kind, e.receiver_iel,
-                            _galerkin()? e.flux_jump: _is_aux_state_id( e.claim_key.state_id ) ); }
+                            _galerkin()? e.flux_jump: _is_aux_state_id( e.claim_key.state_id ), false, 0., e.receiver_inode ); }
 
   //! @brief Whether an equation-node trace is retained after exact interface replacement.
   bool _keep_eqn_node
@@ -12121,11 +12205,27 @@ OCFEBASE::_build_frozen_strong_tau_elimination
                      std::chrono::steady_clock::time_point b )
                  { return std::chrono::duration<double,std::milli>( b - a ).count(); };
   auto _t_bs = _bs_now();
-  for( auto const& kv : Brow ){
+  // The candidate rows in their own order -- or, where a multiplier is lifted into every row of an element
+  // (CLOSURE_GALERKIN on elements without a node at each end, _face_lift), by the size of their largest coefficient,
+  // the largest first: the rows next to the face carry it at order 1 / w_end and the far ones at a hundredth of that,
+  // and a pivot on a small coefficient multiplies the round-off of its row into every row it is folded into.
+  std::vector<std::pair<FrozenPhysicalResidualRowKey const*,std::vector<double> const*>> cand_rows;
+  cand_rows.reserve( Brow.size() );
+  for( auto const& kv : Brow ) cand_rows.push_back( { &kv.first, &kv.second } );
+  if( _galerkin() && !_galerkinLifted.empty() ){
+    auto largest = []( std::vector<double> const& r ){ double m = 0.;  for( double v : r ) m = std::max( m, std::fabs( v ) );  return m; };
+    std::vector<double> big( cand_rows.size() );
+    for( size_t i = 0; i < cand_rows.size(); ++i ) big[i] = largest( *cand_rows[i].second );
+    std::vector<size_t> ord( cand_rows.size() );  for( size_t i = 0; i < ord.size(); ++i ) ord[i] = i;
+    std::stable_sort( ord.begin(), ord.end(), [&]( size_t a, size_t b ){ return big[a] > big[b]; } );
+    auto sorted = cand_rows;  for( size_t i = 0; i < ord.size(); ++i ) sorted[i] = cand_rows[ ord[i] ];
+    cand_rows.swap( sorted );
+  }
+  for( auto const& kv : cand_rows ){
     if( Bsel.size() == ntrace ) break;
-    if( geom_cand_rows.find( kv.first ) != geom_cand_rows.end() ) continue;
-    if( nongeom_exact.find( kv.first ) != nongeom_exact.end() ) continue;
-    try_accept_pivot( kv.first, kv.second );
+    if( geom_cand_rows.find( *kv.first ) != geom_cand_rows.end() ) continue;
+    if( nongeom_exact.find( *kv.first ) != nongeom_exact.end() ) continue;
+    try_accept_pivot( *kv.first, *kv.second );
   }
 
   // Augment toward full rank with the rank-extending geometric rows.  A FREE
@@ -12735,7 +12835,7 @@ inline bool
 OCFEBASE::_natural_flux_conditions
 ( size_t& n )
 {
-  n = 0;
+  n = 0;  _galLift.clear();
   if( !_galerkin() || !_dag ) return true;
   auto fail = [&]( std::string const& what ){ std::cerr << "OCFESLV::setup ** CLOSURE_GALERKIN: " << what << std::endl;  return false; };
   auto partials_along = [&]( FFVar const& expr, FFVar const& dv ){  // the operands the expression differentiates along dv
@@ -12790,7 +12890,7 @@ OCFEBASE::_natural_flux_conditions
 
   // THE CONDITIONS, face by face.  A BOUNDARY row declared on ONE face is, for a balance row,
   //   a FLUX condition       when it reads there an auxiliary of the face's direction -- as the state, or as the derivative
-  //                          it stands for -- which the balance row differentiates along it (Lobatto nodes);
+  //                          it stands for -- which the balance row differentiates along it;
   //   an ESSENTIAL condition when it reads none, and reads the field of an auxiliary the balance row differentiates.
   struct t_Cond { size_t row;  bool flux;  size_t a;  std::vector<size_t> bal;  size_t of = std::numeric_limits<size_t>::max();  FFVar beta; };
   typedef std::pair<size_t,int> t_Face;                             // (direction index, 1 lower | 4 upper)
@@ -12804,14 +12904,13 @@ OCFEBASE::_natural_flux_conditions
     // the auxiliaries the row reads along each of its point directions, that a balance row differentiates there
     std::vector<std::pair<size_t,size_t>> on;                       // (direction index, auxiliary)
     for( size_t const j : pts ){
-      if( !_closure_nodes( *dirs[j].D ) ) continue;
       for( auto const& [a, A] : aux ){
         auto itp = A.parents.find( dirs[j].id );  FFVar const* av = state_of( a );
         if( itp == A.parents.end() || !av ) continue;
         bool r = reads( be.var, *av ), written = false;
         for( FFVar const& operand : partials_along( be.var, dirs[j].v ) )   // ... or its parent's derivative, written out
           for( size_t const p : itp->second ){ FFVar const* pv = state_of( p );  if( pv && operand.dag() && operand.id() == pv->id() ) written = true; }
-        // a moving direction (set_moving_coordinate): the derivative left written out is along the reference coordinate,
+        // a moving direction (set_coordinate_map): the derivative left written out is along the reference coordinate,
         // not the auxiliary -- the rewrite reads the auxiliary wherever the auxiliary IS that derivative
         if( written && !r && _mMove.count( dirs[j].v ) )
           return fail( "the boundary row " + _expr_text( _dag, be.var ) + " differentiates along the moving direction " + dirs[j].v.name()
@@ -12920,6 +13019,10 @@ OCFEBASE::_natural_flux_conditions
     }
   };
   std::vector<t_Eqn> added;
+  struct t_Carrier { bool in_added;  size_t idx;  double w; };     // a row that is the balance row at a face with nodes, by the end weight w
+  std::map<size_t,std::vector<t_Carrier>> carriers;                // balance row -> its carriers
+  struct t_Lift { size_t b, k, i;  int side;  size_t a; };         // a flux condition at a face without a node (row b, of balance row k, on auxiliary a)
+  std::vector<t_Lift> lifts;
   for( auto& [face, conds] : faces ){
     size_t const i = face.first;  int const side = face.second;
     for( auto const& c : conds ){
@@ -12934,14 +13037,29 @@ OCFEBASE::_natural_flux_conditions
       if( !same )
         return fail( what + " and its balance row " + _expr_text( _dag, re.var ) + " are not declared along the same directions, or not over the same nodes of "
                      + ( _evolution_dom_set? _evolution_dom_var.name(): std::string( "the evolution direction" ) ) + " -- use CLOSURE_COLLOCATION for this model" );
+      if( !_closure_nodes( *dirs[i].D ) ){ lifts.push_back( { b, k, i, side, c.a } );  continue; }   // elements without a node at each end: below
       // the sets of nodes the condition is declared on: one position (lower end, interior, upper end) per spatial direction
+      // (along a direction without a node at each end, an end-most node is not on the face: it is a set of its own only
+      //  where an essential condition of that face holds the balance row's place; the others stay with the interior)
       std::vector<std::vector<int>> strata( 1 );
       for( size_t j = 0; j < dirs.size(); ++j ){
         int const cv = covers( be, j );  if( cv < 0 ) continue;
+        std::vector<int> sets;
+        if( j == i || _closure_nodes( *dirs[j].D ) ){ for( int const bit : { 1, 2, 4 } ) if( cv & bit ) sets.push_back( bit ); }
+        else{
+          int body = cv;
+          for( int const bit : { 1, 4 } ){
+            if( !( cv & bit ) ) continue;
+            auto itc = cond_of.find( { t_Face( j, bit ), k } );
+            if( itc != cond_of.end() && !faces.at( t_Face( j, bit ) )[ itc->second ].flux ){ sets.push_back( bit );  body &= ~bit; } }
+          if( body ) sets.push_back( body );
+        }
         std::vector<std::vector<int>> next;
-        for( auto const& s0 : strata ) for( int const bit : { 1, 2, 4 } ) if( cv & bit ){ next.push_back( s0 );  next.back().push_back( bit ); }
+        for( auto const& s0 : strata ) for( int const st1 : sets ){ next.push_back( s0 );  next.back().push_back( st1 ); }
         strata.swap( next );
       }
+      auto mask_of = []( int st1 ){ return st1 == 1? (int)FFDom::LB: st1 == 4? (int)FFDom::UB: st1 == 2? (int)( FFDom::ALL - FFDom::LB - FFDom::UB ):
+                                           st1 == 3? (int)( FFDom::ALL - FFDom::UB ): st1 == 6? (int)( FFDom::ALL - FFDom::LB ): (int)FFDom::ALL; };
       std::vector<size_t> jd;  for( size_t j = 0; j < dirs.size(); ++j ) if( covers( be, j ) >= 0 ) jd.push_back( j );
       double const wi = end_weight( i, side );
       std::vector<std::pair<std::vector<int>,FFVar>> rows;          // (the node set, its row)
@@ -12956,10 +13074,11 @@ OCFEBASE::_natural_flux_conditions
         // the other faces through these nodes, and the condition each has for this balance row
         std::string kind = "n";  size_t ess = std::numeric_limits<size_t>::max();
         for( size_t q = 0; q < jd.size(); ++q ){
-          if( jd[q] == i || st[q] == 2 ) continue;
+          if( jd[q] == i || ( st[q] != 1 && st[q] != 4 ) ) continue;
           auto itc = cond_of.find( { t_Face( jd[q], st[q] ), k } );
           if( itc != cond_of.end() && !faces.at( t_Face( jd[q], st[q] ) )[ itc->second ].flux && ess == std::numeric_limits<size_t>::max() )
             ess = faces.at( t_Face( jd[q], st[q] ) )[ itc->second ].row;
+          if( !_closure_nodes( *dirs[ jd[q] ].D ) ) continue;      // no node there: that face's flux conditions come by the lifting
           kind += ":" + std::to_string( jd[q] ) + ( st[q] == 1? "L": "U" );
         }
         if( ess != std::numeric_limits<size_t>::max() ) kind = "e" + std::to_string( ess );
@@ -12971,7 +13090,7 @@ OCFEBASE::_natural_flux_conditions
           e = wi * re.var;
           terms_of_face( k, face, 1., e );
           for( size_t q = 0; q < jd.size(); ++q ){
-            if( jd[q] == i || st[q] == 2 ) continue;
+            if( jd[q] == i || ( st[q] != 1 && st[q] != 4 ) ) continue;
             if( !_closure_nodes( *dirs[ jd[q] ].D ) ) continue;
             terms_of_face( k, t_Face( jd[q], st[q] ), wi / end_weight( jd[q], st[q] ), e );
           }
@@ -12986,17 +13105,108 @@ OCFEBASE::_natural_flux_conditions
       if( n_ess )   _disp( 1 ) << "; " << n_ess << " edge(s) or corner(s) of the face are held by the essential condition of another face through them";
       _disp( 1 ) << std::endl;
       ++n;
-      if( by_kind.size() == 1 ){ _mEqn[b].var = by_kind.begin()->second;  continue; }
+      if( by_kind.size() == 1 ){
+        _mEqn[b].var = by_kind.begin()->second;
+        if( by_kind.begin()->first[0] != 'e' ) carriers[k].push_back( { false, b, wi } );
+        continue; }
       // one row per set of nodes
       bool first = true;
       for( size_t r = 0; r < strata.size(); ++r ){
         t_Eqn row{ by_kind.at( kind_of[r] ), be.dom, first? be.opt: be.opt->clone() };
-        for( size_t q = 0; q < jd.size(); ++q ) row.dom[ dirs[ jd[q] ].v ] = strata[r][q] == 1? FFDom::LB: strata[r][q] == 4? FFDom::UB: FFDom::ALL - FFDom::LB - FFDom::UB;
+        for( size_t q = 0; q < jd.size(); ++q ) row.dom[ dirs[ jd[q] ].v ] = mask_of( strata[r][q] );
+        if( first ){ _mEqn[b] = row;  first = false; } else added.push_back( row );
+        if( kind_of[r][0] != 'e' ) carriers[k].push_back( { row.opt != be.opt, row.opt != be.opt? added.size() - 1: b, wi } );
+      }
+    }
+  }
+
+  // A FACE WITHOUT A NODE (Gauss elements; Radau elements, whose rows away from the face have a value there too).  The
+  // rows of the boundary element are the balance row tested by its basis functions, the condition by their values at the
+  // face: row i receives  l_i( face ) / w_i  x  s ( c / beta ) B,  B extrapolated to the face (_face_lift, _galLift) -- at
+  // EVERY node of the element, the end-most one included, where the balance row is written too; and the condition has no
+  // row of its own.  With a node at the face this is the row above ( l_i is 1 there and 0 elsewhere ).
+  // THE NODE RULE over the nodes the condition is declared on, along the other directions:
+  //   - where the balance row is written, nothing is: the lifting is the condition;
+  //   - where an essential condition of another face holds the balance row's place, the row is that condition's;
+  //   - where a flux condition of another face does, nothing is: its row carries the balance row, and is lifted with it.
+  struct t_Pending { bool in_added;  size_t idx;  size_t dom_id;  bool upper;  FFVar expr; };
+  std::vector<t_Pending> pending;  std::set<size_t> gone;           // the lifted terms; the conditions that have no row left
+  if( !lifts.empty() ){
+    auto with_end = []( int m, int side ){                          // the mask, with the end-most node of that side
+      if( side == 1 ) return m == FFDom::ALL - FFDom::LB? (int)FFDom::ALL: m == FFDom::ALL - FFDom::LB - FFDom::UB? (int)( FFDom::ALL - FFDom::UB ): m;
+      return m == FFDom::ALL - FFDom::UB? (int)FFDom::ALL: m == FFDom::ALL - FFDom::LB - FFDom::UB? (int)( FFDom::ALL - FFDom::LB ): m; };
+    auto row_of = [&]( t_Carrier const& cr ) -> t_Eqn& { return cr.in_added? added[cr.idx]: _mEqn[cr.idx]; };
+    for( auto const& L : lifts ){                                   // the masks first: the node rule reads them
+      auto itm = _mEqn[L.k].dom.find( dirs[L.i].v );
+      if( itm != _mEqn[L.k].dom.end() ) itm->second = with_end( itm->second, L.side );
+      auto itc = carriers.find( L.k );
+      if( itc != carriers.end() ) for( auto const& cr : itc->second ){
+        auto itr = row_of( cr ).dom.find( dirs[L.i].v );
+        if( itr != row_of( cr ).dom.end() && itr->second != FFDom::LB && itr->second != FFDom::UB ) itr->second = with_end( itr->second, L.side ); }
+    }
+    for( auto const& L : lifts ){
+      size_t const b = L.b, k = L.k, i = L.i;  int const side = L.side;
+      t_Eqn const be = _mEqn[b];
+      std::string const what = "the flux condition " + _expr_text( _dag, B0[b] ) + " at the " + face_name( i, side );
+      std::vector<std::vector<int>> strata( 1 );
+      for( size_t j = 0; j < dirs.size(); ++j ){
+        int const cv = covers( be, j );  if( cv < 0 ) continue;
+        std::vector<std::vector<int>> next;
+        for( auto const& s0 : strata ) for( int const bit : { 1, 2, 4 } ) if( cv & bit ){ next.push_back( s0 );  next.back().push_back( bit ); }
+        strata.swap( next );
+      }
+      std::vector<size_t> jd;  for( size_t j = 0; j < dirs.size(); ++j ) if( covers( be, j ) >= 0 ) jd.push_back( j );
+      std::vector<std::pair<std::vector<int>,FFVar>> rows;          // the node sets held by an essential condition, and its row
+      size_t n_carried = 0;
+      for( auto const& st : strata ){
+        bool written = true;
+        for( size_t q = 0; q < jd.size(); ++q ) if( jd[q] != i && !( covers( _mEqn[k], jd[q] ) & st[q] ) ) written = false;
+        if( written ) continue;
+        size_t ess = std::numeric_limits<size_t>::max();  bool carried = false;
+        for( size_t q = 0; q < jd.size(); ++q ){
+          if( jd[q] == i || st[q] == 2 ) continue;
+          auto itc = cond_of.find( { t_Face( jd[q], st[q] ), k } );  if( itc == cond_of.end() ) continue;
+          if( !faces.at( t_Face( jd[q], st[q] ) )[ itc->second ].flux ){ if( ess == std::numeric_limits<size_t>::max() ) ess = faces.at( t_Face( jd[q], st[q] ) )[ itc->second ].row; }
+          else carried = true;
+        }
+        if( ess != std::numeric_limits<size_t>::max() ) rows.push_back( { st, B0[ess] } );
+        else if( carried ) ++n_carried;
+        else return fail( what + " is declared over nodes of another face where its balance row " + _expr_text( _dag, _mEqn[k].var ) + " is not written, and where no"
+                          " condition of that face holds its place -- use CLOSURE_COLLOCATION for this model" );
+      }
+      FFVar T( 0. );  terms_of_face( k, t_Face( i, side ), 1., T );
+      size_t const kidx = k;
+      pending.push_back( { false, kidx, dirs[i].id, side != 1, T } );
+      auto itc = carriers.find( k );
+      if( itc != carriers.end() ) for( auto const& cr : itc->second ){
+        auto itr = row_of( cr ).dom.find( dirs[i].v );
+        if( itr != row_of( cr ).dom.end() && itr->second != FFDom::LB && itr->second != FFDom::UB ) pending.push_back( { cr.in_added, cr.idx, dirs[i].id, side != 1, cr.w * T } ); }
+      _disp( 1 ) << "OCFESLV::setup ** PLAN: CLOSURE_GALERKIN -- " << what << " (on " << state_name_of_id( L.a ) << ") is imposed the natural way, at a face without a node: lifted into every"
+                    " row of the balance row " << _expr_text( _dag, _mEqn[k].var ) << " in the boundary element, which is written at its end-most node too";
+      if( !rows.empty() ) _disp( 1 ) << "; " << rows.size() << " edge(s) or corner(s) of the face are held by the essential condition of another face through them";
+      if( n_carried )     _disp( 1 ) << "; at " << n_carried << " edge(s) or corner(s), into the row of the flux condition of the other face";
+      _disp( 1 ) << std::endl;
+      ++n;
+      if( rows.empty() ){ gone.insert( b );  continue; }
+      bool first = true;
+      for( auto const& [st, e] : rows ){
+        t_Eqn row{ e, be.dom, first? be.opt: be.opt->clone() };
+        for( size_t q = 0; q < jd.size(); ++q ) row.dom[ dirs[ jd[q] ].v ] = st[q] == 1? FFDom::LB: st[q] == 4? FFDom::UB: FFDom::ALL - FFDom::LB - FFDom::UB;
         if( first ){ _mEqn[b] = row;  first = false; } else added.push_back( row );
       }
     }
   }
+  size_t const n_before = _mEqn.size();
   for( auto& e : added ) _mEqn.push_back( std::move( e ) );
+  // the conditions without a row are taken out, and the lifted terms follow their rows
+  std::vector<size_t> at( _mEqn.size() );
+  { size_t r2 = 0;  for( size_t r = 0; r < _mEqn.size(); ++r ) at[r] = gone.count( r )? std::numeric_limits<size_t>::max(): r2++; }
+  for( auto it = gone.rbegin(); it != gone.rend(); ++it ) _mEqn.erase( _mEqn.begin() + *it );
+  for( auto const& P : pending ){
+    size_t const r = at[ P.in_added? n_before + P.idx: P.idx ];
+    if( r == std::numeric_limits<size_t>::max() ) continue;
+    _galLift.push_back( { r, P.dom_id, P.upper, P.expr, nullptr } ); }
+  for( auto& L : _galLift ) L.sg = std::make_shared<FFSubgraph>( _dag->subgraph( 1, &L.expr ) );
   return true;
 }
 
@@ -13034,13 +13244,24 @@ OCFEBASE::_galerkin_closure
     }
     if( !gal.insert( { a, d } ).second ) continue;
     auto const dd = dom_of( d );
-    if( !dd.second || !_closure_nodes( *dd.second ) ){
-      std::cerr << "OCFESLV::setup ** CLOSURE_GALERKIN: " << state_name_of_id( a ) << " is an auxiliary along " << dom_name( d )
-                << ", whose elements do not have a node at each end (FFDom::LGL or FFDom::CGL): the closure weighs the rows at a"
-                   " face by the quadrature weights of its two end nodes" << std::endl;
+    if( !dd.second ){
+      std::cerr << "OCFESLV::setup ** CLOSURE_GALERKIN: " << state_name_of_id( a ) << " is an auxiliary along a direction that is not declared" << std::endl;
       return false;
     }
+    if( !_closure_nodes( *dd.second ) ) _galerkinLifted.insert( d );  // no node at each end: the face's terms go into every row of the element
   }
+  // Gauss elements along one direction, and elements without a node at each end along another: not built
+  if( _galerkinLifted.size() > 1 )
+    for( size_t const d : _galerkinLifted ){
+      auto const dd = dom_of( d );
+      if( !dd.second || dd.second->type != FFDom::LG ) continue;
+      std::string others;
+      for( size_t const d2 : _galerkinLifted ) if( d2 != d ) others += ( others.empty()? "": ", " ) + dom_name( d2 );
+      std::cerr << "OCFESLV::setup ** CLOSURE_GALERKIN: Gauss elements (FFDom::LG, no node at either end) along " << dom_name( d ) << ", and elements without a node at each"
+                   " end along " << others << " too: where the faces of two such directions cross, which claims are redundant is not settled, and the closure is"
+                   " not built -- use FFDom::LGR along " << dom_name( d ) << ", or FFDom::LGL / FFDom::CGL along the other direction(s), or CLOSURE_COLLOCATION" << std::endl;
+      return false;
+    }
   // an auxiliary by the LINK rule that no balance row receives: said, since it is then CLOSURE_COLLOCATION's -- continuous
   { std::string left;
     for( auto const& [a, A] : aux ) for( auto const& [d, par] : A.parents ) if( !gal.count( { a, d } ) ) left += " " + state_name_of_id( a ) + " (along " + dom_name( d ) + ")";
@@ -13124,6 +13345,45 @@ OCFEBASE::_galerkin_closure
     if( def_of_parent.count( std::make_tuple( e.row_id, d, s ) ) ){ ++n_dropped_def;  continue; }   // the lifting into the definition
     kept.push_back( e );
   }
+  // 2b. ELEMENTS WITHOUT A NODE AT EACH END (Gauss, Radau).  The term of a face -- the parent's multiplier and the flux
+  //     jump -- enters EVERY row of the element, by the value at the face of the row's basis function over the row's
+  //     quadrature weight (_face_lift): the edge at the element's end-most node, which the receiver graph built, is
+  //     copied to the other nodes of the element along the direction where that value is not 0 and the row is written.
+  //     On a family with a node at the face the value is 0 at every other node: no edge is added.
+  size_t n_lifted = 0;
+  if( !_galerkinLifted.empty() ){
+    std::set<EdgeId> lifted;                                        // the parents' multiplier edges in the rows that receive a flux jump
+    for( auto const& e : kept ){
+      if( !e.flux_jump || !_galerkinLifted.count( e.claim_key.dom_id ) ) continue;
+      for( size_t const p : aux.at( e.claim_key.state_id ).parents.at( e.claim_key.dom_id ) )
+        if( t_InterfaceClaimKey const* pk = claim_of( p, e.claim_key ) ) lifted.insert( edge_id( *pk, e ) );
+    }
+    std::vector<Edge> more;
+    for( auto const& e : kept ){
+      size_t const d = e.claim_key.dom_id;
+      if( !_galerkinLifted.count( d ) || !( e.flux_jump || lifted.count( edge_id( e.claim_key, e ) ) ) ) continue;
+      auto const dd = dom_of( d );  FFDom const& D = *dd.second;
+      if( e.row_id >= _mEqn.size() || e.receiver_inode >= D.n_node || e.receiver_iel >= D.n_elem ) continue;
+      // the direction among the row's: its mask, and its stride in the row's nodes before and after the boundary collapse
+      int lim = FFDom::ALL;  size_t stride_full = 1, stride_emit = 1;  bool found = false;
+      for( auto const& [pvar, m] : _mEqn[ e.row_id ].dom ){
+        auto itdom = _mDom.find( pvar );  if( itdom == _mDom.end() ) continue;
+        if( static_cast<size_t>( pvar.id().second ) == d ){ lim = m;  found = true;  break; }
+        stride_full *= itdom->second.n_node;  stride_emit *= ( m == FFDom::LB || m == FFDom::UB )? 1: itdom->second.n_node;
+      }
+      if( !found || lim == FFDom::LB || lim == FFDom::UB ) continue;
+      bool const upper = e.receiver_iel == e.claim_key.iel_lo;      // the face is the receiving element's upper one
+      for( size_t i = 0; i < D.n_node; ++i ){
+        if( i == e.receiver_inode || _face_lift( D, e.receiver_iel, upper, i ) == 0. ) continue;
+        if( !_keep_eqn_node( _mEqn[ e.row_id ].var, *_mEqn[ e.row_id ].opt, *dd.first, D, e.receiver_iel, i, lim, true, e.row_id ) ) continue;
+        Edge f = e;  f.receiver_inode = i;
+        f.receiver_flat      = e.receiver_flat      + i * stride_full - e.receiver_inode * stride_full;
+        f.receiver_emit_flat = e.receiver_emit_flat + i * stride_emit - e.receiver_inode * stride_emit;
+        more.push_back( f );  ++n_lifted;
+      }
+    }
+    kept.insert( kept.end(), more.begin(), more.end() );
+  }
   draft.receiver_edges.swap( kept );
 
   // 3. THE CLAIMS of the Galerkin auxiliaries across those faces are withdrawn
@@ -13140,6 +13400,7 @@ OCFEBASE::_galerkin_closure
   _disp( 2 ) << " " << n_withdrawn << " claim(s) withdrawn, " << n_flux << " flux-jump term(s) (" << n_varcoef << " with a coefficient evaluated at the node), " << n_mult
              << " multiplier edge(s) into the rows that receive them, " << n_dropped_def << " edge(s) into definition rows and "
              << n_dropped_aux << " rescued edge(s) removed" << ( n_noclaim? ", " + std::to_string( n_noclaim ) + " flux-jump term(s) where the parent makes no claim": std::string() )
+             << ( n_lifted? "; " + std::to_string( n_lifted ) + " edge(s) added at the other nodes of elements without a node at the face": std::string() )
              << std::endl;
   return true;
 }
@@ -13213,12 +13474,15 @@ OCFEBASE::_prepare_interface_plan_tables
   // there at EVERY node of a face: the corner rule below, which drops the claims that are redundant where the faces of
   // several directions meet, must not drop it (it left one of the four jumps out where four elements meet).
   std::set<std::pair<size_t,size_t>> galerkin_aux;
-  _galerkinCornerKept.clear();
+  _galerkinCornerKept.clear();  _galerkinLifted.clear();
   if( _galerkin() ){
     std::map<size_t,t_LinkAux> aux;  std::string why;
     if( _link_auxiliaries( aux, why ) )
       for( auto const& [a, A] : aux ) for( auto const& [d, par] : A.parents ) galerkin_aux.insert( { a, d } );
   }
+  std::set<size_t> galerkin_lift_dirs;                              // ... those along elements without a node at each end
+  for( auto const& ad : galerkin_aux )
+    for( auto const& [dv, D] : _mDom ) if( static_cast<size_t>( dv.id().second ) == ad.second && !_closure_nodes( D ) ) galerkin_lift_dirs.insert( ad.second );
   size_t const invalid_claim_id = std::numeric_limits<size_t>::max();
 
   std::map<t_InterfaceClaimKey,size_t> interface_claims_master;
@@ -14905,6 +15169,7 @@ OCFEBASE::_prepare_interface_plan_tables
                 // independent interface basis.
                 std::vector<t_InterfaceTensorCornerDim> corner_dims;
                 corner_dims.reserve( d );
+                bool implied = false;                              // (CLOSURE_GALERKIN) the claim is implied by the others: not made
                 for( size_t q = 0; q < d; ++q ){
                   auto const& cp = cdims[q];
                   // 2026-10-02 (row-level causal design): the evolution direction carries no interface -- an
@@ -14912,9 +15177,23 @@ OCFEBASE::_prepare_interface_plan_tables
                   if( _causal_rows_active() && cp.pvar->id() == _evolution_dom_var.id() ) continue;
                   size_t const kq = ( cp.lim == FFDom::UB )
                                   ? cp.pdom->n_node - 1 : midx[q];
+                  // CLOSURE_GALERKIN, elements without a node at each end along that direction (an auxiliary's, whose
+                  // faces' terms are lifted): an end-most node that is not ON its face is no corner.  The rule gives a
+                  // claim it holds redundant to the plan as an identification, which consumes a row -- here a row of
+                  // the balance, in the place of its multiplier.  One claim IS redundant where a face of that direction
+                  // crosses a face of this one: where this direction has nodes at its faces, the claim at the first
+                  // node of the element after the face is implied by the others (the trace at the face and the other
+                  // nodes give the polynomial), and is not made.  (Measured, OCFESLV, 5 nodes, pairs of LGL / LGR / LG
+                  // along x and y, u given on the four sides: with the rule left as it is LG x LGL leaves an element
+                  // afloat on 2 x 2; with the claim kept, 198 dependent multipliers on 4 x 4; not made, none.)
+                  if( galerkin_lift_dirs.count( static_cast<size_t>( cp.pvar->id().second ) )
+                   && !( ( kq == 0 && _face_node( *cp.pdom, false ) ) || ( kq + 1 == cp.pdom->n_node && _face_node( *cp.pdom, true ) ) ) ){
+                    if( kq == 0 && cp.iel > 0 && _closure_nodes( *cd.pdom ) ) implied = true;
+                    continue; }
                   corner_dims.push_back
                     ({ 0, cp.pdom, cp.pvar, cp.pdom->n_node, cp.pdom->n_elem, cp.iel, kq });
                 }
+                if( implied && !galerkin_aux.count( { state_id, static_cast<size_t>( cd.pvar->id().second ) } ) ) continue;
                 bool const corner_hit = reduced_flux_state_continuity
                  && _suppress_tensor_interface_corner
                     ( dir_type, false, eqnopt.block_id, *cd.pvar, corner_dims,
@@ -16566,6 +16845,47 @@ const
         // CLOSURE_GALERKIN: the flux-jump terms, added to the rows that receive them BEFORE the multipliers are eliminated,
         // so that a row taken as a pivot carries its own into the row it is folded into.
         std::map<size_t,OCVar<U>> gal_coef;                         // this element's coefficient expressions, by index
+        // the flux conditions of a face without a node, lifted into every row of the boundary element (_galLift)
+        for( auto const& L : _galLift ){
+          if( L.row != ndx || !L.sg ) continue;
+          FFDom const* D = nullptr;  size_t stride = 1, iel = 0;   // the direction among the row's, and the element along it
+          for( auto const& [pvar, pdom] : OCres.dom() ){
+            if( static_cast<size_t>( pvar->id().second ) == L.dom_id ){ D = pdom;  iel = ndx_el.count( *pvar )? ndx_el.at( *pvar ): 0;  break; }
+            stride *= pdom->n_node; }
+          if( !D || iel != ( L.upper? D->n_elem - 1: 0 ) ) continue;
+          OCVar<U> T;
+          _dag->eval( *L.sg, OCwrk,
+                      1, &L.expr, &T,
+                      _vVar.size(), _vVar.data(), OCvar.data(),
+                      _vInp.size(), _vInp.data(), OCinp.data(),
+                      _vCst.size(), _vCst.data(), OCcst.data(),
+                      _vDom.size(), _vDom.data(), OCdom.data() );
+          T.lift_to( OCres.dom() );
+          std::vector<double> l;
+          size_t const nn = D->n_node;
+          if( !D->w_eval_lagrange( l, L.upper? 1.: -1., 0 ) || l.size() != nn || buf.size() % ( stride * nn ) ){
+            std::cerr << "OCFESLV::_eval_eqn ** CLOSURE_GALERKIN lifted flux condition of row " << ndx << ": the nodes of its direction do not match the row's" << std::endl;
+            throw Exceptions( Exceptions::INTERNAL ); }
+          std::vector<double> lift( nn );  for( size_t i = 0; i < nn; ++i ) lift[i] = _face_lift( *D, iel, L.upper, i );
+          // the condition's value on the row's nodes: its own directions are a subset of the row's
+          auto value_at = [&]( size_t flat ) -> U const& {
+            if( T.coef().size() == 1 ) return T.coef()[0];
+            size_t rem = flat, mult = 1, ft = 0;
+            for( auto const& [pvar, pdom] : OCres.dom() ){ size_t const m = rem % pdom->n_node;  rem /= pdom->n_node;
+              auto const itd = T.dom().find( pvar );  if( itd == T.dom().end() ) continue;
+              if( !itd->second || itd->second->n_node != pdom->n_node ) ft = T.coef().size();
+              else if( ft < T.coef().size() ){ ft += m*mult;  mult *= pdom->n_node; } }
+            if( ft >= T.coef().size() ){
+              std::cerr << "OCFESLV::_eval_eqn ** CLOSURE_GALERKIN lifted flux condition of row " << ndx << " is not on the row's nodes" << std::endl;
+              throw Exceptions( Exceptions::INTERNAL ); }
+            return T.coef()[ft]; };
+          for( size_t flat = 0; flat < buf.size(); ++flat ){
+            if( ( flat / stride ) % nn ) continue;                  // one line of nodes along the direction at a time
+            U face( 0. );
+            for( size_t kk = 0; kk < nn; ++kk ) if( l[kk] != 0. ) face += l[kk] * value_at( flat + kk*stride );
+            for( size_t i = 0; i < nn; ++i ) if( lift[i] != 0. ) buf[ flat + i*stride ] += lift[i] * face;
+          }
+        }
         auto const it_outer = _plan.weak_sat_index().find( ndx );
         if( it_outer != _plan.weak_sat_index().end() ){
           OCPlan::BlockKey const bk = project_block_key( ndx_el );
@@ -16604,11 +16924,14 @@ const
               OCVar<U> const& c = itc->second;
               size_t fc = 0;                                        // the node in the coefficient's own directions (a subset of the row's)
               bool on_row_nodes = true;
+              size_t face_stride = 0, face_node = 0;  FFDom const* face_dom = nullptr;   // the face's direction in the coefficient, where the terms are lifted
               if( c.coef().size() > 1 ){ size_t rem = term.receiver_flat, mult = 1;
                 for( auto const& [pvar, pdom] : OCres.dom() ){ size_t const m = rem % pdom->n_node;  rem /= pdom->n_node;
                   auto const itd = c.dom().find( pvar );
                   if( itd == c.dom().end() ) continue;
                   if( !itd->second || itd->second->n_node != pdom->n_node ) on_row_nodes = false;
+                  if( static_cast<size_t>( pvar->id().second ) == term.receiver_dom_id && _galerkinLifted.count( term.receiver_dom_id ) ){
+                    face_stride = mult;  face_node = m;  face_dom = pdom; }
                   fc += m*mult;  mult *= pdom->n_node; } }
               if( !on_row_nodes || fc >= c.coef().size() ){
                 std::cerr << "OCFESLV::_eval_eqn ** CLOSURE_GALERKIN flux-jump coefficient of row " << term.row_id << ": node " << term.receiver_flat
@@ -16616,6 +16939,19 @@ const
                 throw Exceptions( Exceptions::INTERNAL ); }
               U jump( 0. );
               for( auto const& [col, cc] : term.sat_coeffs ) jump += U( cc ) * var[ col ];
+              if( face_dom ){
+                // elements without a node at the face: the coefficient AT THE FACE, extrapolated along the face's direction
+                // (the row is at another node of the element)
+                std::vector<double> l;
+                if( !face_dom->w_eval_lagrange( l, term.receiver_iel == term.claim_key.iel_lo? 1.: -1., 0 ) || l.size() != face_dom->n_node
+                 || fc - face_node*face_stride + ( face_dom->n_node - 1 )*face_stride >= c.coef().size() ){
+                  std::cerr << "OCFESLV::_eval_eqn ** CLOSURE_GALERKIN flux-jump coefficient of row " << term.row_id << " cannot be read at the face" << std::endl;
+                  throw Exceptions( Exceptions::INTERNAL ); }
+                U cf( 0. );
+                for( size_t kk = 0; kk < l.size(); ++kk ) if( l[kk] != 0. ) cf += l[kk] * c.coef()[ fc - face_node*face_stride + kk*face_stride ];
+                buf[ term.receiver_flat ] += cf * jump;
+                continue;
+              }
               buf[ term.receiver_flat ] += c.coef()[fc] * jump;
             }
           }
@@ -17970,6 +18306,21 @@ OCFEBASE::_setup_eval_plans
         if( upd.typ == DOMAIN && upd.pos == itdep->second.second ){ present = true; break; }
       if( !present )
         _depPlanEqn[ne].push_back( t_DepUpdate{ DOMAIN, itdep->second.second } );
+    }
+  }
+
+  // CLOSURE_GALERKIN: a flux condition lifted into a row (_galLift) is evaluated with that row, on the row's element:
+  // the row's plan updates the condition's variables too (the row itself may read none of them)
+  for( auto const& L : _galLift ){
+    if( L.row >= _depPlanEqn.size() || !L.sg ) continue;
+    for( auto const& op : L.sg->l_op ){
+      if( !op || op->type != FFOp::VAR || op->varout.empty() || !op->varout[0] ) continue;
+      auto itdep = _mDep.find( op->varout[0]->id().second );
+      if( itdep == _mDep.end() ) continue;
+      bool present = false;
+      for( auto const& upd : _depPlanEqn[L.row] )
+        if( upd.typ == itdep->second.first && upd.pos == itdep->second.second ){ present = true; break; }
+      if( !present ) _depPlanEqn[L.row].push_back( t_DepUpdate{ itdep->second.first, itdep->second.second } );
     }
   }
 

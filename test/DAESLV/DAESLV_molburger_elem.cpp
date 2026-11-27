@@ -47,11 +47,27 @@
 //       written times the width as before: the weights of the closure are those of the reference elements, the metric
 //       is in the rows, and the widths of the moment weigh the two sides with no option of the plan involved.
 //   (F) the same model DECLARED IN THE PHYSICAL COORDINATE, as on a fixed mesh, with the map given to the library
-//       (FFModel::set_moving_coordinate( xi, sum_j s_j hat_j, N h ); --phys 1, --phys 2 with u_xx): the library writes the
+//       (FFModel::set_coordinate_map( xi, sum_j s_j hat_j, N h ); --phys 1, --phys 2 with u_xx): the library writes the
 //       rows above -- the same values to round-off, with the mesh frozen, prescribed, and moved by the mesh equations.
 //   (G) NO INPUT (--nochi): the indicator of an element is the derivative of a ramp of the coordinate, and J the
 //       derivative of the map -- taken by the collocation, element by element, and in a mass coefficient through the
 //       nodes of the row's element.  The same values; the N integrals over the elements are no longer unknowns.
+//   (H) THE MESH WRITTEN BY THE LIBRARY (25 Nov 2026): the model declared as on a fixed mesh -- the rows of fixed() --
+//       and ONE call, FFModel::set_moving_mesh( x, options ) or ( x, monitor, options ).  setup() writes the element
+//       boundaries, the map, the smoothed monitor and the mesh equations.  Gated, each stated before it was built: the
+//       values of the same rows declared by hand and the errors of (E); the monitor written with the derivative in a
+//       model that declares that derivative as a state (the order reduction named it a second time: refused, index 2;
+//       with the rows by hand in xi, N h q - u_xi = 0, the closure was lost silently and the error was 8.6e-3); the
+//       built-in monitor against the expression; TAU and SIGMA inputs of the model; a declared mesh that is not uniform,
+//       frozen, against the fixed mesh; a pinned boundary, and an output there; setup() twice, reset, refusals.
+//       One case from the command line: --lib m [--first] [--pin j] [--out j] [--inputs] (with --galerkin --eps --tol ...).
+//       Under OCFESLV: DAESLV_molmove (E).
+//   (I) THE MESH AT REST AT THE START (MovingMesh::INITIAL = EQUIDISTRIBUTED, 25 Nov 2026): each moving boundary starts
+//       where its mesh equation has the rate zero for the initial state.  Measured before it was built, the predictions
+//       stated: the start-up transient goes (largest speed of the boundaries at t = 1e-3: 6.4 -> 0.04), fewer steps
+//       (328 -> 315 to t = 0.5 at tolerance 1e-8), the errors within 1.3x; under OCFESLV, DAESLV_molmove (E), 100x.
+//       The initial rows read three boundaries each: their attribution to the boundaries is a matching (it was greedy,
+//       and left s_1 without one).
 // What --repro shows and does not gate:
 //   (R1) eps = 1e-2, what the error depends on: tau = 1 (it grows 5x from t = 0.25 to 0.5), sig = 1.5 (10 elements
 //        are then too few at the front), the mode damped, and the rows NOT weighted by the width -- the error then
@@ -164,7 +180,8 @@ static bool galerkin = false;   // the closure at element boundaries: the defaul
 struct Par { double eps = 5e-2, tf = 0.5, tau = 2., a = 0., tol = 1e-8; size_t nel = 10, nnd = 8; int mesh = 0; /* 0 frozen, 1 prescribed, 2 the mesh equations, 3 given in time (the exact solution's equidistribution, or a replay) */ double sig = 1.;
              std::vector<double> b0, fitT; std::vector< std::vector<double> > fitB; size_t nst = 1; double t1 = 0., damp = 0.; int form = 0; /* u u_x as: 0 u q, 1 (u^2/2)_x, 2 the split (u^2)_x/3 + u q/3 */ bool hw = true, log = false, dump = false;
              int nochi = 0; /* 1: the element indicators as the derivative of a ramp, in the integrals; 2: in the width too (no input at all) */
-             int phys = 0; /* 0 the rows written by hand in xi; the model declared in x, the map given (set_moving_coordinate): 1 in first-order form, 2 with u_xx (the solver reduces it) */ };
+             int phys = 0; /* 0 the rows written by hand in xi; the model declared in x, the map given (set_coordinate_map): 1 in first-order form, 2 with u_xx (the solver reduces it) */
+             int mon = 0; /* the rows of the smoothed monitor: written in xi with the indicators, reading 0: q, 1: u_xi / ( N h ); declared in x (phys), the integral over [ s_k, s_k+1 ] with the indicator of that interval the derivative of a ramp of x, the monitor reading 3: d/dx u, 4: the state q */ };
 struct Res { bool setup = false, ok = false; std::string why; double err = 1., hmin = 1., hmax = 0., sec = 0.; size_t n = 0, steps = 0; double fit = 0., out = 0.; std::vector<double> s, u, histT; std::vector< std::vector<double> > histS; };
 static Res run( Par const& P )
 {
@@ -230,7 +247,7 @@ static Res run( Par const& P )
   FFModel::EqnOptions ir = io;  ir.reference_frame = P.phys != 0;   // the rows of the mesh: written in xi, left as they are
   if( P.phys ){
     FFVar X( 0. );  for( size_t j = 1; j <= N; ++j ) X = X + s[j]*max( 0., 1. - fabs( (double)N*xi - (double)j ) );
-    if( P.nochi == 2 ) S.set_moving_coordinate( xi, X );  else S.set_moving_coordinate( xi, X, (double)N*h );
+    if( P.nochi == 2 ) S.set_coordinate_map( xi, X );  else S.set_coordinate_map( xi, X, (double)N*h );
     S.add_state( u, { t, xi } );
     if( P.phys == 1 ){
       S.add_state( q, { t, xi } );  S.update_ref( q, 0. );
@@ -268,15 +285,24 @@ static Res run( Par const& P )
   S.add_equation( row, { t, xi }, { TI, XI }, io );
   }
   // the smoothed element monitor (mesh 2, sig > 0):  Wt_k - sig^2 ( Wt_{k+1} - 2 Wt_k + Wt_{k-1} ) = mean of sqrt(1 + q^2) on element k
+  // (mon 1: of sqrt( 1 + ( u_xi / ( N h ) )^2 ) -- the derivative written out, where the row N h q - u_xi = 0 says what it is)
+  FFVar const mq = P.mon == 1? OpP( u, xi )/( (double)N*h ): q;
   std::vector<FFVar> Wt( N );
-  if( P.mesh == 2 && P.sig > 0. ){
+  if( P.mesh == 2 && P.sig > 0. && P.mon >= 3 ){
+    // DECLARED IN x (the rows FFModel::set_moving_mesh writes, by hand): Wt_k h_k (smoothed) = the integral of the monitor
+    // over [ s_k, s_k+1 ], the indicator of that interval the derivative in x of a ramp of x; rows in the moving frame
     for( size_t k = 0; k < N; ++k ){ Wt[k] = G.add_var( "Wt" + std::to_string( k ) );  S.add_state( Wt[k], { t } );  S.update_ref( Wt[k], 1. ); }
     for( size_t k = 0; k < N; ++k ){ FFVar const& lo = Wt[ k? k - 1: 0 ], & up = Wt[ k + 1 < N? k + 1: N - 1 ];
-      S.add_equation( Wt[k] - P.sig*P.sig*( up - 2.*Wt[k] + lo ) - (double)N*OpI( chi[k]*sqrt( 1. + q*q ), xi ), { t }, { ALL }, ir ); } }
+      FFVar const chip = OpP( max( 0., xi - s[k] ) - max( 0., xi - s[k+1] ), xi ), m = P.mon == 4? q: OpP( u, xi );
+      S.add_equation( ( Wt[k] - P.sig*P.sig*( up - 2.*Wt[k] + lo ) )*( s[k+1] - s[k] ) - OpI( chip*sqrt( 1. + m*m ), xi ), { t }, { ALL }, io ); } }
+  else if( P.mesh == 2 && P.sig > 0. ){
+    for( size_t k = 0; k < N; ++k ){ Wt[k] = G.add_var( "Wt" + std::to_string( k ) );  S.add_state( Wt[k], { t } );  S.update_ref( Wt[k], 1. ); }
+    for( size_t k = 0; k < N; ++k ){ FFVar const& lo = Wt[ k? k - 1: 0 ], & up = Wt[ k + 1 < N? k + 1: N - 1 ];
+      S.add_equation( Wt[k] - P.sig*P.sig*( up - 2.*Wt[k] + lo ) - (double)N*OpI( chi[k]*sqrt( 1. + mq*mq ), xi ), { t }, { ALL }, ir ); } }
   for( size_t j = 1; j < N && P.mesh && P.mesh != 3; ++j ){
     if( P.mesh == 1 )      S.add_equation( OpP( s[j], t ) - P.a*b0[j]*( 1. - b0[j] ), { t }, { TI }, ir );
     else if( P.sig > 0. )  S.add_equation( P.tau*OpP( s[j], t ) - (double)( N*N )*( Wt[j]*( s[j+1] - s[j] ) - Wt[j-1]*( s[j] - s[j-1] ) ), { t }, { TI }, ir );
-    else                   S.add_equation( P.tau*OpP( s[j], t ) - (double)( N*N )*OpI( ( chi[j] - chi[j-1] )*(double)N*h*sqrt( 1. + q*q ), xi ), { t }, { TI }, ir );
+    else                   S.add_equation( P.tau*OpP( s[j], t ) - (double)( N*N )*OpI( ( chi[j] - chi[j-1] )*(double)N*h*sqrt( 1. + mq*mq ), xi ), { t }, { TI }, ir );
     S.add_equation( s[j] - b0[j], { t }, { LB }, ii ); }
   // u(0) = u0( x ): x read from the initial breakpoints (numbers)
   FFVar x0( 0. );  for( size_t j = 1; j <= N; ++j ) x0 = x0 + b0[j]*max( 0., 1. - fabs( (double)N*xi - (double)j ) );
@@ -363,6 +389,78 @@ static Res fixed( double eps, double tf, std::vector<double> const& b, size_t nn
   R.sec = std::chrono::duration<double>( std::chrono::steady_clock::now() - t0 ).count();
   return R;
 }
+// (H) the model of fixed(), declared in the physical coordinate on the breakpoints b, and FFModel::set_moving_mesh.
+//     first: 1 the first-order form (q declared, its definition row LINK under the closure), 2 with u_xx.
+//     mon: 1 the monitor given, reading q (first-order form only); 2 given, written sqrt( 1 + sqr( OpP( u, x ) ) ); 3 the built-in one.
+//     pin: boundaries that do not move; out: an output of u asked at x = b[out] (0: none); twice: set up twice; reset: reset_moving_mesh()
+//     before the setup; inputs: TAU and SIGMA inputs of the model, their values given to the solve; what: 1 no monitor and no state
+//     named, 2 a pinned boundary that is not one, 3 a map of its own as well.
+struct Lib { double eps = 1e-2, tf = 0.5, tol = 1e-10, tau = 2., sig = 1.;  std::vector<double> b;  size_t nnd = 8;  int first = 2, mon = 3;
+             std::set<size_t> pin;  size_t out = 0;  bool twice = false, reset = false, inputs = false, equi = false;  int what = 0; };
+struct LibRes : public Res { double outv = 0.;  bool same_vars = true;  size_t nmoving = 0;  std::vector<double> s0; };
+static LibRes libmesh( Lib const& L )
+{
+  LibRes R;  auto const t0 = std::chrono::steady_clock::now();
+  std::vector<double> const& b = L.b;  size_t const N = b.size() - 1;
+  FFGraph G;  Probe S( &G );  FFPartial OpP;  FFIntegral OpI;
+  FFVar t = G.add_var( "t" ), x = G.add_var( "x" ), u = G.add_var( "u" ), q = G.add_var( "q" );
+  S.add_domain( t, FFDom( 0., L.tf, 1, FFDom::LGR, 2 ) );  S.add_domain( x, FFDom( b, FFDom::LGL, L.nnd ) );  S.set_evolution_domain( t );
+  int const ALL = FFDom::ALL, LB = FFDom::LB, UB = FFDom::UB, TI = ALL - LB, XI = ALL - LB - UB;
+  FFModel::EqnOptions io( FFModel::EqnRole::INTERIOR, 0 ), ib( FFModel::EqnRole::BOUNDARY, 0 ), ii( FFModel::EqnRole::INITIAL, 0 );
+  S.add_state( u, { t, x } );
+  if( L.first == 1 ){
+    S.add_state( q, { t, x } );  S.update_ref( q, 0. );
+    FFModel::EqnOptions il( galerkin? FFModel::EqnRole::LINK: FFModel::EqnRole::INTERIOR, 0 );  if( galerkin ) il.defines = q;
+    S.add_equation( OpP( u, t ) - L.eps*OpP( q, x ) + u*q, { t, x }, { TI, XI }, io );
+    S.add_equation( q - OpP( u, x ), { t, x }, { ALL, ALL }, il ); }
+  else S.add_equation( OpP( u, t ) + u*OpP( u, x ) - L.eps*OpP( u, { { x, 2 } } ), { t, x }, { TI, XI }, io );
+  S.add_equation( u - ( sin( 2.*kPI*x ) + 0.5*sin( kPI*x ) ), { t, x }, { LB, ALL }, ii );
+  S.add_equation( u, { t, x }, { TI, LB }, ib );  S.add_equation( u, { t, x }, { TI, UB }, ib );
+  S.update_ref( u, [x]( FFModel::t_Coord const& c ){ return u0( c.at( x ) ); } );
+  S.add_output( OpI( u, x ), { t }, { L.tf } );
+  if( L.out ) S.add_output( u, { t, x }, { L.tf, b[L.out] } );
+  // THE ONE CALL
+  FFModel::MovingMesh mm;  mm.TAU = L.tau;  mm.SIGMA = L.sig;  mm.PINNED = L.pin;
+  if( L.equi ) mm.INITIAL = FFModel::MovingMesh::EQUIDISTRIBUTED;
+  std::vector<FFModel::InputVal> in;
+  if( L.inputs ){ FFVar const tv = G.add_var( "tau" ), sv = G.add_var( "sigma" );  S.add_input( tv, {} );  S.add_input( sv, {} );
+    S.update_ref( tv, L.tau );  S.update_ref( sv, L.sig );  mm.TAU = tv;  mm.SIGMA = sv;  in = { { tv, { L.tau } }, { sv, { L.sig } } }; }
+  if( L.what == 2 ) mm.PINNED = { N };
+  if( L.what == 1 ) S.set_moving_mesh( x, mm );
+  else if( L.mon == 3 ){ mm.STATES = { u };  S.set_moving_mesh( x, mm ); }
+  else S.set_moving_mesh( x, sqrt( 1. + sqr( L.mon == 1? q: OpP( u, x ) ) ), mm );
+  if( L.what == 3 ) S.set_coordinate_map( x, x*( 1. + 0.1*t*( 1. - x ) ) );
+  if( L.reset ) S.reset_moving_mesh();
+  S.options.INTERFACE.IMPOSITION = OCFEMOL::Options::IC_STRONG;  if( galerkin ) S.options.INTERFACE.CLOSURE = OCFEMOL::Options::CLOSURE_GALERKIN;
+  S.options.DISPLAY_LEVEL = 0;  S.options.SOLVE.VERBOSE = 0;  S.options.SOLVE.RTOL = S.options.SOLVE.ATOL = L.tol;  S.options.SOLVE.NMAX = 20000;
+  std::ostringstream os;  auto* old = std::cerr.rdbuf( os.rdbuf() );  auto* oldo = std::cout.rdbuf( os.rdbuf() );
+  try{ R.setup = S.setup();
+    if( R.setup && L.twice ){ auto const h1 = S.moving_mesh( x );  R.setup = S.setup();  auto const h2 = S.moving_mesh( x );
+      R.same_vars = h1.size() == h2.size();  for( size_t k = 0; k < h1.size() && R.same_vars; ++k ) R.same_vars = h1[k].cst() == h2[k].cst() && ( h1[k].cst() || h1[k].id() == h2[k].id() ); } }
+  catch( std::exception const& e ){ R.why = std::string( "setup threw: " ) + e.what(); }
+  if( R.setup ){ R.n = S.nx();
+    try{ if( S.solve( in ) == DAESLV_IDAS::NORMAL ){
+           auto const& X = S.val_state().back();  auto const* M = S.semidiscrete_model();
+           auto const hs = S.moving_mesh( x );  R.s = b;
+           for( size_t j = 0; j < hs.size() && j <= N; ++j ){ if( hs[j].cst() ) R.s[j] = hs[j].num().val();  else{ R.s[j] = X[ M->field_columns( hs[j] ).at( 0 ) ];  ++R.nmoving; } }
+           R.s0 = R.s;  for( size_t j = 0; j < hs.size() && j <= N; ++j ) if( !hs[j].cst() ) R.s0[j] = S.val_state().front()[ M->field_columns( hs[j] ).at( 0 ) ];
+           auto const& cu = M->field_columns( u );  auto const& nod = M->field_nodes( u );
+           R.err = 0.;
+           for( size_t k = 0; k < cu.size(); ++k ){ double z = 0.;  for( auto const& [dv, zz] : nod[k] ) if( dv.id() == x.id() ) z = zz;
+             size_t e = 0;  while( e + 1 < N && z > b[e+1] + 1e-12 ) ++e;
+             double const xp = R.s[e] + ( R.s[e+1] - R.s[e] )*( z - b[e] )/( b[e+1] - b[e] );
+             R.err = std::max( R.err, std::fabs( X[cu[k]] - exact( L.eps, L.tf, xp ) ) );  R.u.push_back( X[cu[k]] ); }
+           for( size_t e = 0; e < N; ++e ){ R.hmin = std::min( R.hmin, R.s[e+1] - R.s[e] );  R.hmax = std::max( R.hmax, R.s[e+1] - R.s[e] ); }
+           R.out = S.val_function().empty()? 0.: S.val_function().front();  R.outv = S.val_function().size() > 1? S.val_function().back(): 0.;
+           R.steps = S.stats_solve.numSteps;  R.ok = true; }
+         else R.why = "solve: " + S.extract_error(); }
+    catch( std::exception const& e ){ R.why = std::string( "solve threw: " ) + e.what(); } }
+  else if( R.why.empty() ){ std::string const m = os.str();  size_t const p = std::min( m.find( "MOVING MESH:" ), m.find( "COORDINATE MAP:" ) );
+    R.why = p == std::string::npos? "setup: " + S.extract_error(): "refused -- " + m.substr( p, m.find( '\n', p ) - p ); }
+  std::cerr.rdbuf( old );  std::cout.rdbuf( oldo );
+  R.sec = std::chrono::duration<double>( std::chrono::steady_clock::now() - t0 ).count();
+  return R;
+}
 static void line( std::string const& what, Res const& R )
 {
   if( R.ok ) std::printf( "    %-50s %4zu unknowns, %4zu steps, %s;  max |u - exact| %.2e;  widths %.1e .. %.1e\n", what.c_str(), R.n, R.steps, clk( R.sec ).c_str(), R.err, R.hmin, R.hmax );
@@ -383,12 +481,14 @@ static std::vector<double> skewed( size_t N, double g ){ std::vector<double> b; 
 int main( int argc, char** argv )
 {
   Par Q;  bool one = false, repro = false, replay = false, lad = false, growth = false;  double restart = 0.;  size_t nfix = 0;
+  int lib = 0, lfirst = 2;  std::set<size_t> lpin;  size_t lout = 0;  bool linp = false;   // --lib m: the mesh by FFModel::set_moving_mesh, the monitor as in Lib::mon; --first, --pin j, --out j, --inputs
   for( int i = 1; i < argc; ++i ){ std::string const a = argv[i];  auto num = [&]{ return i + 1 < argc? std::atof( argv[++i] ): 0.; };
     if( a == "--repro" ){ repro = true; continue; }
     one = true;
     if( a == "--eps" ) Q.eps = num(); else if( a == "--tf" ) Q.tf = num(); else if( a == "--tau" ) Q.tau = num(); else if( a == "--tol" ) Q.tol = num();
     else if( a == "--nel" ) Q.nel = (size_t)num(); else if( a == "--nnd" ) Q.nnd = (size_t)num(); else if( a == "--a" ){ Q.a = num(); Q.mesh = 1; }
-    else if( a == "--mmpde" ) Q.mesh = 2; else if( a == "--ideal" ) Q.mesh = 3; else if( a == "--sig" ) Q.sig = num(); else if( a == "--phys" ) Q.phys = (int)num(); else if( a == "--nochi" ) Q.nochi = (int)num(); else if( a == "--equal" ) Q.hw = false; else if( a == "--form" ) Q.form = (int)num(); else if( a == "--damp" ) Q.damp = num(); else if( a == "--cut" ){ double const d = num();  Q.nel = 11;  Q.b0.clear();  for( int k = 0; k <= 10; ++k ){ Q.b0.push_back( k/10. );  if( k == 4 ) Q.b0.push_back( 0.4 + d ); } }
+    else if( a == "--mmpde" ) Q.mesh = 2; else if( a == "--ideal" ) Q.mesh = 3; else if( a == "--sig" ) Q.sig = num(); else if( a == "--phys" ) Q.phys = (int)num(); else if( a == "--nochi" ) Q.nochi = (int)num(); else if( a == "--mon" ) Q.mon = (int)num(); else if( a == "--equal" ) Q.hw = false; else if( a == "--form" ) Q.form = (int)num(); else if( a == "--damp" ) Q.damp = num(); else if( a == "--cut" ){ double const d = num();  Q.nel = 11;  Q.b0.clear();  for( int k = 0; k <= 10; ++k ){ Q.b0.push_back( k/10. );  if( k == 4 ) Q.b0.push_back( 0.4 + d ); } }
+    else if( a == "--lib" ) lib = (int)num(); else if( a == "--first" ) lfirst = 1; else if( a == "--pin" ) lpin.insert( (size_t)num() ); else if( a == "--out" ) lout = (size_t)num(); else if( a == "--inputs" ) linp = true;
     else if( a == "--galerkin" ) galerkin = true; else if( a == "--ladder" ) lad = true; else if( a == "--growth" ) growth = true; else if( a == "--fixed" ) nfix = (size_t)num();
     else if( a == "--restart" ) restart = num(); else if( a == "--replay" ) replay = true; else if( a == "--skew" ) Q.b0 = skewed( Q.nel, num() ); else if( a == "--log" ) Q.log = true; else if( a == "--dump" ) Q.dump = true;
     else { std::printf( "unknown argument %s\n", a.c_str() ); return 2; } }
@@ -401,6 +501,12 @@ int main( int argc, char** argv )
         std::printf( "    (history of %zu samples, fitted within %.1e)\n", RA.histT.size(), RC.fit );  line( "  its breakpoint history REPLAYED:", RC ); }
       return 0; }
     if( galerkin ) std::printf( "  (CLOSURE_GALERKIN, the definition rows of q declared LINK)\n" );
+    if( lib ){ Lib L;  L.eps = Q.eps;  L.tf = Q.tf;  L.tol = Q.tol;  L.tau = Q.tau;  L.sig = Q.sig;  L.nnd = Q.nnd;  L.first = lfirst;  L.mon = lib;  L.pin = lpin;  L.out = lout;  L.inputs = linp;
+      L.b = Q.b0;  if( L.b.empty() ) for( size_t k = 0; k <= Q.nel; ++k ) L.b.push_back( (double)k/Q.nel );
+      LibRes const r = libmesh( L );  line( "set_moving_mesh:", r );
+      if( r.ok ){ std::printf( "    %zu moving boundaries:", r.nmoving );  for( double v : r.s ) std::printf( " %.6f", v );  std::printf( "\n" );
+        if( lout ) std::printf( "    u( tf, %g ) = %.12f (exact at that point %.12f)\n", L.b[lout], r.outv, exact( L.eps, L.tf, L.b[lout] ) ); }
+      return r.ok? 0: 1; }
     if( lad ){ Par L = Q;  if( nfix ) L.nel = nfix;  ladder( b, L, nfix > 0 );  return 0; }
     if( Q.phys ){ Par H = Q;  H.phys = 0;  Res const A = run( H ), B = run( Q );  line( "the rows by hand:", A );  line( "declared in x, the map given:", B );
       if( A.ok && B.ok && A.u.size() == B.u.size() ){ double du = 0., ds = 0.;  for( size_t k = 0; k < A.u.size(); ++k ) du = std::max( du, std::fabs( A.u[k] - B.u[k] ) );
@@ -489,7 +595,7 @@ int main( int argc, char** argv )
     check( m1 < 5e-6, "eps = 1e-2 on 10 moving elements: within 5e-6 (CLOSURE_COLLOCATION in (C): 8.9e-5)", m1 );
     galerkin = false; }
 
-  std::printf( "\n(F) the model declared in the physical coordinate, the map given (FFModel::set_moving_coordinate): the library writes the rows\n" );
+  std::printf( "\n(F) the model declared in the physical coordinate, the map given (FFModel::set_coordinate_map): the library writes the rows\n" );
   { auto cmp = [&]( char const* what, Par H, int phys, int hform = -1 ){ Par Q = H;  Q.phys = phys;  if( hform >= 0 ) H.form = hform;
       Res const A = run( H ), B = run( Q );  double d = 9.;
       if( A.ok && B.ok && A.u.size() == B.u.size() ){ d = std::fabs( A.out - B.out );  for( size_t k = 0; k < A.u.size(); ++k ) d = std::max( d, std::fabs( A.u[k] - B.u[k] ) );
@@ -528,6 +634,100 @@ int main( int argc, char** argv )
     check( g1 < 1e-9 && g5 < 1e-9, "the width N h, and J of the model declared in x, as the collocation's derivative of the map: the same values to 1e-9", std::max( g1, g5 ) );
     check( g2 < 1e-7 && g3 < 1e-7 && g4 < 1e-7, "the mesh equations with no input: the same values to 1e-7 (the integration tolerance: the integrals are no longer unknowns)", std::max( g2, std::max( g3, g4 ) ) );
     check( b1 + P2.nel == b0 && c1 + P2.nel == c0, "... and one unknown fewer per element: the N integrals over the elements are not named as states" ); }
+
+  std::printf( "\n(H) the mesh written by the library: the model declared as on a fixed mesh, and FFModel::set_moving_mesh (CLOSURE_GALERKIN, tau = 2, sig = 1, tolerance 1e-10)\n" );
+  { galerkin = true;
+    auto uni = []( size_t n ){ std::vector<double> b( n + 1 );  for( size_t k = 0; k <= n; ++k ) b[k] = (double)k/n;  return b; };
+    auto diff = []( Res const& A, Res const& B ){ double d = 9.;
+      if( A.ok && B.ok && A.u.size() == B.u.size() && A.s.size() == B.s.size() ){ d = 0.;  for( size_t k = 0; k < A.u.size(); ++k ) d = std::max( d, std::fabs( A.u[k] - B.u[k] ) );
+        for( size_t k = 0; k < A.s.size(); ++k ) d = std::max( d, std::fabs( A.s[k] - B.s[k] ) ); }
+      return d; };
+    // the same rows declared by hand: the model in x, the map given with no J, the monitor's integrals over [ s_k, s_k+1 ]
+    Par H;  H.mesh = 2;  H.eps = 1e-2;  H.tol = 1e-10;  H.phys = 2;  H.nochi = 2;  H.mon = 3;  Res const hand = run( H );
+    Lib L;  L.b = uni( 10 );  LibRes const lib = libmesh( L );
+    double const d1 = diff( hand, lib );
+    std::printf( "    eps = 1e-2, 10 x 8, t = 0.5:  hand-declared rows %.2e (%zu unknowns, %zu steps);  set_moving_mesh %.2e (%zu unknowns, %zu steps);  max difference, u at the nodes and the boundaries: %.1e%s\n",
+                 hand.err, hand.n, hand.steps, lib.err, lib.n, lib.steps, d1, lib.ok? "": ( "  " + lib.why.substr( 0, 120 ) ).c_str() );
+    check( d1 < 1e-8 && lib.n == hand.n, "the model declared as on a fixed mesh and one call: the values of the hand-declared mesh to 1e-8, the same unknowns", d1 );
+    double w = 0.;  std::printf( "    the six end times 0.25 .. 0.5:" );
+    for( double tf : { 0.25, 0.3, 0.35, 0.4, 0.45, 0.5 } ){ Lib Q = L;  Q.tf = tf;  LibRes const r = libmesh( Q );  w = std::max( w, r.ok? r.err: 1. );  std::printf( " %.1e", r.ok? r.err: 1. ); }
+    Lib F = L;  F.eps = 5e-3;  F.b = uni( 16 );  F.tf = 0.25;  LibRes const f16 = libmesh( F );
+    std::printf( ";   eps = 5e-3 on 16 x 8, t = 0.25: %.1e\n", f16.ok? f16.err: 1. );
+    check( w < 2.5e-6 && f16.ok && f16.err < 1.3e-6, "the errors of (E): within 2.5e-6 over the six end times at eps = 1e-2 on 10 x 8, 1.3e-6 at eps = 5e-3 on 16 x 8", w );
+    // the monitor, three ways; the first-order form
+    Lib M1 = L;  M1.first = 1;  M1.mon = 1;  Lib M2 = M1;  M2.mon = 2;  Lib M3 = M1;  M3.mon = 3;  Lib M4 = L;  M4.mon = 2;
+    LibRes const m1 = libmesh( M1 ), m2 = libmesh( M2 ), m3 = libmesh( M3 ), m4 = libmesh( M4 );
+    std::printf( "    first-order form (q declared): the monitor reading q %.2e;  written with d/dx u %.2e (difference %.1e);  the built-in one (difference %.1e);  u_xx declared, the monitor given: difference to the built-in %.1e%s\n",
+                 m1.err, m2.ok? m2.err: 1., diff( m1, m2 ), diff( m1, m3 ), diff( lib, m4 ), m2.ok? "": ( "  " + m2.why.substr( 0, 110 ) ).c_str() );
+    check( diff( m1, m2 ) < 1e-9, "the monitor written with the derivative of u, in a model that declares that derivative as a state: the state is read (it was named a second time: index 2, refused)", diff( m1, m2 ) );
+    check( diff( m1, m3 ) < 1e-9 && diff( lib, m4 ) < 1e-9, "the built-in arc-length monitor of the states named = the same monitor given as an expression", std::max( diff( m1, m3 ), diff( lib, m4 ) ) );
+    // the rows written by hand in the reference coordinate, the derivative carried with the metric ( N h q - u_xi = 0 ): the monitor written
+    // with u_xi / ( N h ) against the monitor reading q
+    { Par Hq;  Hq.mesh = 2;  Hq.eps = 1e-2;  Hq.tol = 1e-10;  Par Hd = Hq;  Hd.mon = 1;  Res const hq = run( Hq ), hd = run( Hd );
+      std::printf( "    the rows by hand in xi ( N h q - u_xi = 0 ): the monitor reading q %.2e;  written with u_xi / ( N h ) %.2e, %zu unknowns for %zu (difference %.1e)\n", hq.err, hd.ok? hd.err: 1., hd.n, hq.n, diff( hq, hd ) );
+      check( diff( hq, hd ) < 1e-8 && hd.n == hq.n, "... and where the row carries the derivative with a metric: the same values to 1e-8, no state added (it was 8.6e-3: the row lost its derivative to the new state, and the plan its auxiliary -- CLOSURE_COLLOCATION's, silently)", diff( hq, hd ) ); }
+    // TAU and SIGMA inputs of the model
+    { Lib LI = L;  LI.inputs = true;  LibRes const li = libmesh( LI );
+      std::printf( "    TAU and SIGMA inputs of the model, their values given to the solve: difference to the numbers %.1e%s\n", diff( lib, li ), li.ok? "": ( "  " + li.why.substr( 0, 150 ) ).c_str() );
+      check( diff( lib, li ) < 1e-12, "MovingMesh::TAU and SIGMA as inputs of the model: the values of the numbers", diff( lib, li ) ); }
+    // a declared mesh that is not uniform, frozen by a large tau: the fixed mesh on those elements
+    std::vector<double> bs( 11 );  for( size_t k = 0; k <= 10; ++k ) bs[k] = k/10. + 0.03*std::sin( 2.*kPI*k/10. );
+    Lib Z;  Z.eps = 5e-2;  Z.b = bs;  Z.tau = 1e9;  Z.tol = 1e-10;  LibRes const z = libmesh( Z );   Res const zf = fixed( 5e-2, 0.5, bs, 8, 1e-10 );
+    double dz = 9.;  if( z.ok && zf.ok && z.u.size() == zf.u.size() ){ dz = 0.;  for( size_t k = 0; k < z.u.size(); ++k ) dz = std::max( dz, std::fabs( z.u[k] - zf.u[k] ) ); }
+    double ds = 0.;  for( size_t k = 0; k < bs.size() && k < z.s.size(); ++k ) ds = std::max( ds, std::fabs( z.s[k] - bs[k] ) );
+    Lib Zm = Z;  Zm.tau = 2.;  Zm.eps = 1e-2;  LibRes const zm = libmesh( Zm );   Res const zmf = fixed( 1e-2, 0.5, bs, 8, 1e-10 );
+    std::printf( "    declared elements that are not uniform (s_k = xi_k + 0.03 sin 2 pi xi_k), eps = 5e-2, tau = 1e9: max difference to the fixed mesh on them %.1e, the boundaries moved by %.1e;   moving (tau = 2, eps = 1e-2): %.2e, fixed %.2e\n",
+                 dz, ds, zm.ok? zm.err: 1., zmf.ok? zmf.err: 1. );
+    check( dz < 1e-7 && ds < 1e-7, "a declared mesh that is not uniform is the mesh at the start and the reference: frozen, the fixed-mesh values to 1e-7", dz );
+    check( zm.ok && zmf.ok && zm.err < 0.01*zmf.err, "... and moving from it at eps = 1e-2: more than 100x below the fixed mesh on the same elements", zm.ok && zmf.ok? zmf.err/zm.err: 0. );
+    // a pinned boundary, and an output there
+    Lib P5 = L;  P5.pin = { 5 };  P5.out = 5;  LibRes const p5 = libmesh( P5 );   Lib P0 = L;  P0.out = 5;  LibRes const p0 = libmesh( P0 );
+    double nodal = 0.;  if( p5.ok ) nodal = exact( P5.eps, P5.tf, 0.5 );
+    std::printf( "    the boundary at x = 0.5 pinned: %.2e, %zu moving boundaries of 9, it stays at %.15g;  u( tf, 0.5 ) asked as an output: %.9f (exact %.9f)\n      not pinned, the same output: %s\n",
+                 p5.ok? p5.err: 1., p5.nmoving, p5.s.size() > 5? p5.s[5]: -1., p5.outv, nodal, p0.ok? "NOT refused": p0.why.substr( 0, 190 ).c_str() );
+    check( p5.ok && p5.nmoving == 8 && p5.s[5] == 0.5 && p5.n + 1 == lib.n, "MovingMesh::PINNED: no state and no row for that boundary, the others move" );
+    check( p5.ok && std::fabs( p5.outv - nodal ) < 2.*p5.err + 1e-12, "an output evaluated at a pinned boundary is taken: the value there, within the nodal error", std::fabs( p5.outv - nodal ) );
+    check( !p0.ok && p0.why.find( "refused" ) == 0 && p0.why.find( "PINNED" ) != std::string::npos, "... and refused by name at a boundary that moves" );
+    // setting up twice; reset; refusals
+    Lib T2 = L;  T2.twice = true;  LibRes const t2 = libmesh( T2 );   Lib R0 = L;  R0.reset = true;  LibRes const r0 = libmesh( R0 );   Res const rf = fixed( 1e-2, 0.5, L.b, 8, 1e-10, false, 0, 0 );
+    double d0 = 9.;  if( r0.ok && rf.ok && r0.u.size() == rf.u.size() ){ d0 = 0.;  for( size_t k = 0; k < r0.u.size(); ++k ) d0 = std::max( d0, std::fabs( r0.u[k] - rf.u[k] ) ); }
+    std::printf( "    set up twice: difference to once %.1e, %zu unknowns (once %zu), the boundaries are the same variables: %s;   reset_moving_mesh: difference to the fixed mesh %.1e\n",
+                 diff( lib, t2 ), t2.n, lib.n, t2.same_vars? "yes": "no", d0 );
+    check( diff( lib, t2 ) == 0. && t2.n == lib.n && t2.same_vars, "a second setup() takes out what the first wrote and writes it again: the same system, the same variables for the boundaries" );
+    check( d0 < 1e-7, "reset_moving_mesh(): the fixed mesh", d0 );
+    std::printf( "    refused by setup(), the reason on the error stream:\n" );
+    struct Case { int what;  char const* word;  char const* txt; };
+    for( Case const& c : { Case{ 1, "names no state", "no monitor given and no state named for the built-in one" }, Case{ 2, "not an interior element boundary", "a pinned boundary that is not an interior one" },
+                           Case{ 3, "a map of its own", "a direction that has a map of its own (set_coordinate_map) as well" } } ){
+      Lib X = L;  X.what = c.what;  LibRes const r = libmesh( X );
+      std::printf( "      %s\n", r.ok? "NOT refused": r.why.substr( 0, 170 ).c_str() );
+      check( !r.ok && r.why.find( "refused" ) == 0 && r.why.find( c.word ) != std::string::npos, std::string( "refused by name: " ) + c.txt ); }
+    galerkin = false; }
+
+  std::printf( "\n(I) the mesh at rest at the start (MovingMesh::INITIAL = EQUIDISTRIBUTED): each moving boundary starts where its mesh equation has\n"
+               "    the rate zero for the initial state, instead of at the declared boundary (eps = 1e-2, 10 x 8, CLOSURE_GALERKIN, tau = 2, sig = 1)\n" );
+  { galerkin = true;
+    std::vector<double> b( 11 );  for( size_t k = 0; k <= 10; ++k ) b[k] = k/10.;
+    // the speed of the boundaries over the first 1e-3: at rest, the front's own; from the declared mesh, the relaxation's (about N^2 W / TAU)
+    auto speed = []( LibRes const& r ){ double v = 9.;  if( r.ok && r.s.size() == r.s0.size() ){ v = 0.;  for( size_t k = 0; k < r.s.size(); ++k ) v = std::max( v, std::fabs( r.s[k] - r.s0[k] ) ); }  return v/1e-3; };
+    Lib D;  D.b = b;  D.tf = 1e-3;  Lib E = D;  E.equi = true;
+    LibRes const d1 = libmesh( D ), e1 = libmesh( E );
+    double sh = 0.;  if( e1.ok ) for( size_t k = 0; k <= 10; ++k ) sh = std::max( sh, std::fabs( e1.s0[k] - b[k] ) );
+    std::printf( "    the boundaries at t = 0:" );  for( double v : e1.s0 ) std::printf( " %.4f", v );
+    std::printf( "%s\n    their largest speed over [0, 1e-3]: from the declared mesh %.2e, from the mesh at rest %.2e;  moved from the declared mesh by up to %.3f\n",
+                 e1.ok? "": ( "  " + e1.why.substr( 0, 150 ) ).c_str(), speed( d1 ), speed( e1 ), sh );
+    check( e1.ok && e1.s0.size() == 11 && sh > 0.05, "set up and solved (an initial row of each moving boundary reads three of them: the attribution of the initial rows is a matching)" );
+    check( e1.ok && speed( e1 ) < 0.1 && speed( d1 ) > 1., "at rest at the start: the boundaries move at the front's speed (below 0.1), not at the relaxation's (above 1)", speed( e1 ) );
+    Lib D5 = D;  D5.tf = 0.5;  Lib E5 = E;  E5.tf = 0.5;  LibRes const d5 = libmesh( D5 ), e5 = libmesh( E5 );
+    double w = 0.;  std::printf( "    to t = 0.5: %zu integration steps from the mesh at rest, %zu from the declared one;  the six end times 0.25 .. 0.5:", e5.steps, d5.steps );
+    for( double tf : { 0.25, 0.3, 0.35, 0.4, 0.45, 0.5 } ){ Lib Q = E;  Q.tf = tf;  LibRes const r = libmesh( Q );  w = std::max( w, r.ok? r.err: 1. );  std::printf( " %.1e", r.ok? r.err: 1. ); }
+    std::printf( "\n" );
+    check( e5.ok && d5.ok && e5.steps < d5.steps, "fewer integration steps: no start-up transient" );
+    check( w < 2.5e-6, "the errors of (H) over the six end times, within 2.5e-6", w );
+    Lib P = E;  P.pin = { 5 };  LibRes const p1 = libmesh( P );
+    std::printf( "    the boundary at x = 0.5 pinned: it starts at %.15g, the others at rest in their zone (largest speed %.2e)\n", p1.s0.size() > 5? p1.s0[5]: -1., speed( p1 ) );
+    check( p1.ok && p1.s0[5] == 0.5 && speed( p1 ) < 0.1, "with a pinned boundary: it starts where it is declared, the others at rest in their zone" );
+    galerkin = false; }
 
   if( repro ){
     std::printf( "\n(R1) eps = 1e-2 on 10 x 8: what the error depends on (not gated)\n" );

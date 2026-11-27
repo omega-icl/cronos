@@ -26,6 +26,12 @@
 //       copies of u have that condition as their row; the claim of u there has no row to receive it and no copy to
 //       consume, and is not made (OCPlan).  Until 24 Nov it was a multiplier with an empty column: IC_STRONG stalled.
 //   (H) the closure on Chebyshev-Gauss-Lobatto elements (24 Nov 2026): (A) and (B) on 4 x 4.
+//   (I) Gauss and Radau elements along a direction (25 Nov 2026), OCFESLV: (A) and (B) on 4 x 4 with a family per direction.
+//       Where a face of a direction without nodes at its faces crosses a face of the other: an end-most node that is not on
+//       its face is no corner (the plan's corner rule would consume a balance row there), and a flux condition of the other
+//       face is not cut at it.  Refused by name: Gauss elements along one direction with a second direction without a
+//       node at each end.  [The method of lines does not take such elements with a second-order operator: (H) of
+//       DAESLV_molburger.]
 ////////////////////////////////////////////////////////////////////////
 #include <cstdio>
 #include <cstring>
@@ -41,6 +47,7 @@ static double const DC = 0.02, UX = 1.3, UY = 0.7, UZ = 0.4, TEND = 0.5, P2 = 2.
 static double exact( double t, double x, double y, double z, bool d3 ){ return std::exp( -t )*( 1. + std::sin( P2*x + 0.7 )*std::cos( P2*y + 0.4 )*( d3? std::cos( P2*z + 0.2 ): 1. ) ); }
 
 static FFDom::TYPE NODES = FFDom::LGL;                     // the family of the space elements (F)
+static int NODESY = -1;                                    // ... along y, where it is another one (I)
 struct Run { bool ok = false;  double err = -1., e00 = 0., e10 = 0.;  size_t nx = 0;  std::string why;  std::vector<double> u; };
 enum { STRONG = 0, GALERKIN, GTRACE };
 
@@ -59,7 +66,7 @@ template <typename SLV> static void declare( SLV& S, FFGraph& G, FFVar& t, FFVar
   if( d3 ){ FE = FE + UZ*UEz;  PDE = PDE + UZ*OpP(U,z) - DC*OpP(U,{z,2}); }
   PDE = PDE - FE;
   if( bc == 3 ) PDE = OpP(U,t) - DC*OpP(U,{x,2}) - ( -UE + DC*P2*P2*et*sx*cy );
-  S.add_domain( t, FFDom( 0., TEND, net, FFDom::LGR, nnt ) );  S.add_domain( x, FFDom( 0., 1., nex, NODES, nn ) );  S.add_domain( y, FFDom( 0., 1., ney, NODES, nn ) );
+  S.add_domain( t, FFDom( 0., TEND, net, FFDom::LGR, nnt ) );  S.add_domain( x, FFDom( 0., 1., nex, NODES, nn ) );  S.add_domain( y, FFDom( 0., 1., ney, NODESY < 0? NODES: (FFDom::TYPE)NODESY, nn ) );
   if( d3 ) S.add_domain( z, FFDom( 0., 1., nex, NODES, nn ) );
   S.set_evolution_domain( t );
   std::vector<FFVar> dv = { t, x, y };  if( d3 ) dv.push_back( z );
@@ -197,6 +204,30 @@ int main( int argc, char** argv )
     check( a.ok && ac.ok && a.err < ac.err/1.5, "where four elements meet, on CGL: more than 1.5x below CLOSURE_COLLOCATION (Gauss-Lobatto: 4.5x)" );
     check( b.ok && bc.ok && b.err < bc.err/3. && b.e10 < 1e-9, "the natural conditions with the node rule, on CGL: more than 3x below CLOSURE_COLLOCATION (Gauss-Lobatto: 4.9x); the Dirichlet corner exact" );
     check( b3.ok && t3.ok && dt >= 0. && dt < 1e-8, "IC_TRACE = IC_STRONG on CGL, to 1e-8 at the nodes" ); }
+
+  std::printf( "(I) Gauss and Radau elements along a direction (the terms of its faces lifted into every row of an element): (A) and (B) on 4 x 4 x (5 x 5), OCFESLV, 2 x 4 Radau nodes in t\n" );
+  { struct Pair { FFDom::TYPE fx, fy;  char const* name;  double a, b; };          // the bounds: 1.15 x the errors measured, Dirichlet sides | Robin / Neumann / Dirichlet
+    bool first = true;
+    for( Pair const& P : { Pair{ FFDom::LGL, FFDom::LGR, "LGL x LGR", 3.6e-4, 6.6e-4 }, Pair{ FFDom::LGL, FFDom::LG, "LGL x LG ", 7.2e-4, 5.9e-4 }, Pair{ FFDom::LGR, FFDom::LGL, "LGR x LGL", 4.4e-4, 9.1e-4 },
+                           Pair{ FFDom::LGR, FFDom::LGR, "LGR x LGR", 4.9e-4, 5.1e-4 }, Pair{ FFDom::LG, FFDom::LGL, "LG  x LGL", 3.9e-4, 8.6e-4 } } ){
+      NODES = P.fx;  NODESY = P.fy;
+      Run const a = ocfe( 4, 5, 0, 2, GALERKIN ), ac = ocfe( 4, 5, 0, 2, STRONG ), b = ocfe( 4, 5, 1, 2, GALERKIN ), bc = ocfe( 4, 5, 1, 2, STRONG );
+      std::printf( "    %s (x, y):  Dirichlet sides  CLOSURE_GALERKIN %s, CLOSURE_COLLOCATION %s;   Robin / Neumann / Dirichlet  %s, %s;  %zu unknowns (CLOSURE_COLLOCATION %zu)\n",
+                   P.name, show( a ).c_str(), show( ac ).c_str(), show( b ).c_str(), show( bc ).c_str(), b.nx, bc.nx );
+      check( a.ok && ac.ok && a.err < P.a && ac.err > 3.*a.err, std::string( P.name ) + ", u given on the four sides: within the bound, more than 3x below CLOSURE_COLLOCATION" + ( a.ok? std::string(): " -- " + a.why.substr( 0, 120 ) ) );
+      check( b.ok && bc.ok && b.err < P.b && bc.err > 3.*b.err, std::string( P.name ) + ", flux conditions on two faces: within the bound, more than 3x below CLOSURE_COLLOCATION" + ( b.ok? std::string(): " -- " + b.why.substr( 0, 120 ) ) );
+      check( a.ok && b.ok && a.nx == 4800 && b.nx == 4800, "no multiplier is kept: 4800 unknowns, the nodal values of u and its two auxiliaries" );
+      if( first ){ first = false;
+        Run const t = ocfe( 4, 5, 1, 2, GTRACE );
+        double dt = -1.;  if( b.ok && t.ok && b.u.size() == t.u.size() ){ dt = 0.;  for( size_t k = 0; k < b.u.size(); ++k ) dt = std::max( dt, std::fabs( b.u[k] - t.u[k] ) ); }
+        check( t.ok && dt >= 0. && dt < 1e-8, "IC_TRACE = IC_STRONG, to 1e-8 at the points of evaluation" + ( t.ok? std::string(): " -- " + t.why.substr( 0, 120 ) ) ); } }
+    std::printf( "    refused by setup(), the reason on the error stream:\n" );
+    for( Pair const& P : { Pair{ FFDom::LG, FFDom::LGR, "LG  x LGR", 0., 0. }, Pair{ FFDom::LGR, FFDom::LG, "LGR x LG ", 0., 0. }, Pair{ FFDom::LG, FFDom::LG, "LG  x LG ", 0., 0. } } ){
+      NODES = P.fx;  NODESY = P.fy;
+      Run const r = ocfe( 2, 5, 0, 2, GALERKIN );
+      std::printf( "      %s: %s\n", P.name, r.ok? "NOT refused": r.why.substr( 0, 170 ).c_str() );
+      check( !r.ok && r.why.find( "Gauss elements" ) != std::string::npos, std::string( P.name ) + ": refused by name -- Gauss elements with a second direction without a node at each end" ); }
+    NODES = FFDom::LGL;  NODESY = -1; }
 
   std::printf( "\n  DAESLV_molnatural: %d passed, %d failed -- %s\n", npass, nfail, nfail? "FAILURES": "ALL PASS" );
   return nfail? 1: 0;

@@ -1,5 +1,5 @@
 ////////////////////////////////////////////////////////////////////////
-// DAESLV_molmove -- FFModel::set_moving_coordinate(): a model declared in the PHYSICAL coordinate x, as on a fixed mesh,
+// DAESLV_molmove -- FFModel::set_coordinate_map(): a model declared in the PHYSICAL coordinate x, as on a fixed mesh,
 // on a mesh that moves with a given map x = X( t, xi ) (14 Nov 2026).  setup() writes the rows in the reference
 // coordinate by the chain rule, after the order reduction:
 //   d/dx f -> ( d/dxi f ) / J,   d/dt f -> d/dt f - X_t d/dx f,   int f dx -> int f J dxi,   x -> X,     J = dX/dxi,
@@ -15,6 +15,13 @@
 //   (C) refused by name: an output at a fixed x inside the moving direction; a map that holds a derivative.
 //   (D) the method of lines: J not given (a derivative in a mass coefficient: through the nodes of the row's element);
 //       a lumped row whose integrand reads the coordinate, c(t) = int x u dx.
+//   (E) the map carried by unknowns the LIBRARY writes (FFModel::set_moving_mesh, 25 Nov 2026; gated under the method of
+//       lines in DAESLV_molburger_elem (H)): the fixed-mesh model and the one call, under OCFESLV against the method of
+//       lines -- the element boundaries at t = 0.5.  TAU = 200: a mesh the 10 elements in t resolve (at TAU = 2 the
+//       boundaries relax at a rate of about N^2 W / TAU = 250, and 40 x 6 Radau nodes leave 6e-5 in u: 2.9e-4, 6.3e-5,
+//       4.1e-6 on 20, 40, 80 elements in t; 4.1e-9 on 40 at TAU = 20).  TAU = 2 from the mesh at rest at the start
+//       (MovingMesh::INITIAL = EQUIDISTRIBUTED): the relaxation was the start-up one -- 10 / 20 / 40 elements in t give
+//       3.7e-4 / 2.9e-4 / 6.3e-5 from the declared mesh, 2.7e-6 / 4.8e-6 / 5.9e-7 from the mesh at rest.
 ////////////////////////////////////////////////////////////////////////
 #include <cstdio>
 #include <cstring>
@@ -70,8 +77,8 @@ template <typename SLV> static void declare( SLV& S, FFGraph& G, FFVar& t, FFVar
     S.add_output( OpI( u*J, xi ), { t }, { TF } );
   }
   else{
-    if( map == 0 || map == 1 ) S.set_moving_coordinate( xi, extra == 2? X + 1e-300*OpP( u, xi ): X, J );
-    else if( map == 2 )        S.set_moving_coordinate( xi, X );
+    if( map == 0 || map == 1 ) S.set_coordinate_map( xi, extra == 2? X + 1e-300*OpP( u, xi ): X, J );
+    else if( map == 2 )        S.set_coordinate_map( xi, X );
     if( form == 1 ){
       S.add_state( q, { t, xi } );  S.update_ref( q, 0. );
       S.add_equation( q - OpP( u, xi ), { t, xi }, { ALL, ALL }, il );
@@ -89,7 +96,7 @@ template <typename SLV> static void declare( SLV& S, FFGraph& G, FFVar& t, FFVar
   S.update_ref( u, [xi]( typename SLV::t_Coord const& c ){ return u0( c.at( xi ) ); } );
 }
 static std::string refusal( std::string const& m, std::string const& fallback ){
-  for( char const* key : { "MOVING COORDINATE:", "mass coefficient", "**" } ){ size_t const p = m.find( key );  if( p != std::string::npos ) return m.substr( p, 330 ); }
+  for( char const* key : { "COORDINATE MAP:", "mass coefficient", "**" } ){ size_t const p = m.find( key );  if( p != std::string::npos ) return m.substr( p, 330 ); }
   return fallback; }
 
 static Res mol( int form, int map, double tol = 1e-10, int extra = 0 )
@@ -136,6 +143,58 @@ static Res ocfe( int form, int map )
 static double diff( Res const& a, Res const& b ){ if( !a.ok || !b.ok || a.u.size() != b.u.size() ) return 9.;  double d = 0.;  for( size_t k = 0; k < a.u.size(); ++k ) d = std::max( d, std::fabs( a.u[k] - b.u[k] ) );  return d; }
 static std::string show( Res const& R ){ char b[200];  if( R.ok ) std::snprintf( b, sizeof b, "%.2e", R.err ); else std::snprintf( b, sizeof b, "failed (%.150s)", R.why.c_str() );  return b; }
 
+// (E) the fixed-mesh model (map -1, u_xx declared) and FFModel::set_moving_mesh: the built-in arc-length monitor of u
+struct MeshRes { bool ok = false;  std::string why;  double err = 1.;  size_t n = 0;  std::vector<double> s; };
+template <typename SLV> static void declare_mesh( SLV& S, FFGraph& G, FFVar& t, FFVar& xi, FFVar& u, size_t net, size_t nnt, double tau, bool equi )
+{
+  declare( S, G, t, xi, u, 2, -1, net, nnt );
+  FFModel::MovingMesh mm;  mm.TAU = tau;  mm.SIGMA = 1.;  mm.STATES = { u };
+  if( equi ) mm.INITIAL = FFModel::MovingMesh::EQUIDISTRIBUTED;
+  S.set_moving_mesh( xi, mm );
+}
+static MeshRes mesh_mol( double tau, bool equi = false )
+{
+  MeshRes R;  std::ostringstream os;  auto* old = std::cerr.rdbuf( os.rdbuf() );  auto* oldo = std::cout.rdbuf( os.rdbuf() );
+  try{
+    FFGraph G;  DAESLV_IDAS S( &G );  FFVar t, xi, u;  declare_mesh( S, G, t, xi, u, 1, 2, tau, equi );
+    S.options.INTERFACE.IMPOSITION = OCFEMOL::Options::IC_STRONG;  if( galerkin ) S.options.INTERFACE.CLOSURE = OCFEMOL::Options::CLOSURE_GALERKIN;
+    S.options.DISPLAY_LEVEL = 0;  S.options.SOLVE.VERBOSE = 0;  S.options.SOLVE.RTOL = S.options.SOLVE.ATOL = 1e-11;  S.options.SOLVE.NMAX = 20000;
+    if( !S.setup() ) R.why = refusal( os.str(), "setup failed" );
+    else if( S.solve( std::vector<FFModel::InputVal>{} ) != DAESLV_IDAS::NORMAL ) R.why = "solve failed";
+    else{ auto const& X = S.val_state().back();  auto const* M = S.semidiscrete_model();  R.n = S.nx();
+      for( FFVar const& s : S.moving_mesh( xi ) ) R.s.push_back( s.cst()? s.num().val(): X[ M->field_columns( s ).at( 0 ) ] );
+      auto const& cu = M->field_columns( u );  auto const& nod = M->field_nodes( u );  R.err = 0.;
+      for( size_t k = 0; k < cu.size() && R.s.size() == 11; ++k ){ double z = 0.;  for( auto const& [dv, zz] : nod[k] ) if( dv.id() == xi.id() ) z = zz;
+        size_t const e = std::min<size_t>( 9, (size_t)std::max( 0., std::floor( 10*z - 1e-9 ) ) );
+        R.err = std::max( R.err, std::fabs( X[cu[k]] - exact( EPS, TF, R.s[e] + ( R.s[e+1] - R.s[e] )*( 10*z - e ) ) ) ); }
+      R.ok = R.s.size() == 11; }
+  }
+  catch( std::exception const& e ){ R.why = std::string( "threw: " ) + e.what(); }
+  catch( ... ){ R.why = "threw"; }
+  std::cerr.rdbuf( old );  std::cout.rdbuf( oldo );  return R;
+}
+static MeshRes mesh_ocfe( double tau, size_t net, bool equi = false )
+{
+  MeshRes R;  std::ostringstream os;  auto* old = std::cerr.rdbuf( os.rdbuf() );  auto* oldo = std::cout.rdbuf( os.rdbuf() );
+  try{
+    FFGraph G;  OCFESLV S( &G );  FFVar t, xi, u;  declare_mesh( S, G, t, xi, u, net, 6, tau, equi );
+    S.options.INTERFACE.IMPOSITION = OCFESLV::Options::IC_STRONG;  if( galerkin ) S.options.INTERFACE.CLOSURE = OCFESLV::Options::CLOSURE_GALERKIN;
+    S.options.DISPLAY_LEVEL = 0;  S.options.SOLVE.MARCHING = true;  S.options.SOLVE.RES_TOL = 1e-11;  S.options.SOLVE.MAX_ITER = 60;
+    if( !S.setup() ) R.why = refusal( os.str(), "setup failed" );
+    else{ std::vector<double> var, inp;  S.init( var, inp );  R.n = var.size();
+      if( !S.solve( var.data(), nullptr, nullptr ).converged ) R.why = "not converged";
+      else{ static double const l8[8] = { -1., -0.8717401485096066, -0.5917001814331423, -0.2092992179024789, 0.2092992179024789, 0.5917001814331423, 0.8717401485096066, 1. };
+        for( FFVar const& s : S.moving_mesh( xi ) ){ typename OCFESLV::t_Coord pt;  pt[t] = TF;  R.s.push_back( s.cst()? s.num().val(): S.eval_colloc<double>( s, pt, var.data(), nullptr, nullptr ) ); }
+        R.err = 0.;
+        for( size_t e = 0; e < 10 && R.s.size() == 11; ++e ) for( size_t k = 0; k < 8; ++k ){ double const z = ( e + 0.5 + 0.5*l8[k] )/10.;  typename OCFESLV::t_Coord pt;  pt[t] = TF;  pt[xi] = z;
+          R.err = std::max( R.err, std::fabs( S.eval_colloc<double>( u, pt, var.data(), nullptr, nullptr ) - exact( EPS, TF, R.s[e] + ( R.s[e+1] - R.s[e] )*( 10*z - e ) ) ) ); }
+        R.ok = R.s.size() == 11; } }
+  }
+  catch( std::exception const& e ){ R.why = std::string( "threw: " ) + e.what(); }
+  catch( ... ){ R.why = "threw"; }
+  std::cerr.rdbuf( old );  std::cout.rdbuf( oldo );  return R;
+}
+
 int main()
 {
   std::printf( "(A) the method of lines, 10 x 8, eps = 5e-2, x = xi + 0.5 t xi (1 - xi), CLOSURE_GALERKIN; max |u - exact| at the nodes, t = 0.5\n" );
@@ -172,6 +231,20 @@ int main()
     std::printf( "    a lumped state c(t) = int x u dx (the integrand reads the coordinate): the fixed mesh %.12f, the output %.12f;  moving %.12f, %.12f\n", F.c, F.out2, M.c, M.out2 );
     check( F.ok && std::fabs( F.c - F.out2 ) < 1e-9, "a lumped row whose integrand reads its integration coordinate (it threw \"setminus: not a subset\"): the output's value, to 1e-9", std::fabs( F.c - F.out2 ) );
     check( M.ok && std::fabs( M.c - M.out2 ) < 1e-9 && std::fabs( M.c - F.c ) < 1e-7, "... declared in x on the moving mesh: int X u J dxi, the output's value to 1e-9 and the fixed mesh's to 1e-7", std::fabs( M.c - M.out2 ) ); }
+
+  std::printf( "(E) the mesh written by the library (FFModel::set_moving_mesh, TAU = 200, SIGMA = 1): OCFESLV, marching, 10 x 6 Radau nodes in t, against the method of lines\n" );
+  { MeshRes const M = mesh_mol( 200. ), O = mesh_ocfe( 200., 10 );
+    double ds = 9., mv = 0.;  if( M.ok && O.ok ){ ds = 0.;  for( size_t k = 0; k < 11; ++k ){ ds = std::max( ds, std::fabs( M.s[k] - O.s[k] ) );  mv = std::max( mv, std::fabs( M.s[k] - k/10. ) ); } }
+    std::printf( "    the method of lines %.2e (%zu unknowns);  OCFESLV %.2e (%zu unknowns);  the element boundaries at t = 0.5: moved by up to %.1e, max difference %.1e%s\n",
+                 M.err, M.n, O.err, O.n, mv, ds, M.ok && O.ok? "": ( "  " + ( M.ok? O.why: M.why ).substr( 0, 200 ) ).c_str() );
+    check( M.ok && O.ok && mv > 1e-4 && ds < 1e-7, "the element boundaries move, and OCFESLV's are the method of lines' to 1e-7", ds );
+    check( O.ok && O.err < 1e-6, "OCFESLV: max |u - exact| at the moved nodes below 1e-6 (10 elements in t)", O.err ); }
+  std::printf( "    TAU = 2, the mesh at rest at the start (MovingMesh::INITIAL = EQUIDISTRIBUTED): no start-up relaxation for the elements in t to resolve\n" );
+  { MeshRes const M = mesh_mol( 2., true ), O = mesh_ocfe( 2., 10, true );
+    double ds = 9.;  if( M.ok && O.ok ){ ds = 0.;  for( size_t k = 0; k < 11; ++k ) ds = std::max( ds, std::fabs( M.s[k] - O.s[k] ) ); }
+    std::printf( "    the method of lines %.2e;  OCFESLV, 10 x 6 Radau nodes in t, %.2e;  the element boundaries at t = 0.5, max difference %.1e   (from the declared mesh: 3.7e-4 and 4.9e-5)%s\n",
+                 M.err, O.err, ds, M.ok && O.ok? "": ( "  " + ( M.ok? O.why: M.why ).substr( 0, 200 ) ).c_str() );
+    check( M.ok && O.ok && O.err < 1e-5 && ds < 1e-5, "TAU = 2 from the mesh at rest: OCFESLV on 10 elements in t within 1e-5 of the exact solution and of the method of lines' boundaries", O.err ); }
 
   std::printf( "\n  DAESLV_molmove: %d passed, %d failed -- %s\n", npass, nfail, nfail? "FAILURES": "ALL PASS" );
   return nfail? 1: 0;

@@ -310,32 +310,35 @@ wheels = [
 
 [[package]]
 name = "cronos-mcpp"
-version = "5.1.0"
+version = "5.2.0"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.3", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
     { name = "pymcpp" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/9a/ee/267007d978eef08ff1d1d401000eff5acfce192ab9ba198820506233e866/cronos_mcpp-5.1.0.tar.gz", hash = "sha256:3f6f03ea095fbf2b7d82985cd65e2d65d9238189525c7a53177bf441ba44438e", size = 2414518, upload-time = "2026-10-27T23:18:04.251Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/22/8f/d7cc90cf21d3cfc00d43324f4b419f3630d4bd1178f10946f1a3a57b70db/cronos_mcpp-5.2.0.tar.gz", hash = "sha256:4df2d617d342f7190a1ca77f850d0cfbfbee7762f6945d22ea68c5084a222282", size = 2764177, upload-time = "2026-11-12T23:50:56.823Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/b2/32/d54249a81e4270aa7c5c77075fe09566a60d13e2e094432f83025ec26739/cronos_mcpp-5.1.0-cp311-cp311-macosx_14_0_arm64.whl", hash = "sha256:4026fb4d77447e0bd73879f2dce3ad03c4aa991ff9cc1e74301e1b6627d862db", size = 3056719, upload-time = "2026-10-27T23:17:30.517Z" },
-    { url = "https://files.pythonhosted.org/packages/b6/71/61f8839d42859745c6ba806f9bbfd7488393adbf87d9e7bc8891886325ce/cronos_mcpp-5.1.0-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:edb08f387cc81db9fd5a92585a4ba86823eb53cbe2fca38460f06da36dfd687a", size = 15439534, upload-time = "2026-10-27T23:17:32.714Z" },
-    { url = "https://files.pythonhosted.org/packages/6f/87/06b61ce9a95cfcc23c34648775abd42ac9a3019c8369c04e815976c531c3/cronos_mcpp-5.1.0-cp311-cp311-win_amd64.whl", hash = "sha256:b32ccbcafec055f7a34f87c4d4a49104fd4a7ff3ff3e6e65434e4fc0ce2dc1c1", size = 16424216, upload-time = "2026-10-27T23:17:35.657Z" },
-    { url = "https://files.pythonhosted.org/packages/b1/af/2aa851e4326daf8063356e0e10c71e333c7b91abf84026d0f79a05afbdfe/cronos_mcpp-5.1.0-cp312-cp312-macosx_14_0_arm64.whl", hash = "sha256:a52c0ba32399d8ec77707f208eac414ec402f15cafda6328b9576021f54cb8a2", size = 3058416, upload-time = "2026-10-27T23:17:38.326Z" },
-    { url = "https://files.pythonhosted.org/packages/02/65/bfd1ce2825db0ccf778a664ddc8e1c3a39152f9185cb39daa1f77a381401/cronos_mcpp-5.1.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:f2497efae87855d1520417896c1bdd6f502085e798d77d25ab10b5b170989389", size = 15421318, upload-time = "2026-10-27T23:17:41.263Z" },
-    { url = "https://files.pythonhosted.org/packages/65/3f/e52738be4b092f8e3ac116c9fa52fdfaa6fa293617fce61731925029a000/cronos_mcpp-5.1.0-cp312-cp312-win_amd64.whl", hash = "sha256:e99c23e3bd4e3c6d5183dda9fabd812193ad0e2f3df9c714d80c4c4d55105596", size = 16328682, upload-time = "2026-10-27T23:17:44.623Z" },
-    { url = "https://files.pythonhosted.org/packages/5f/74/8a2b83cfc7af883bd8d4d730fc7b7160332acfd6403b8f934fd9fa6e74ed/cronos_mcpp-5.1.0-cp313-cp313-macosx_14_0_arm64.whl", hash = "sha256:446be06b8f69fa34063c39cf78a056e6d850df840d963ac6e2933a6845950424", size = 3059779, upload-time = "2026-10-27T23:17:47.465Z" },
-    { url = "https://files.pythonhosted.org/packages/e5/4b/1fe5af2ae31a1fd5dd5dc8e815276d72c78f912236cc91e452894ca7a182/cronos_mcpp-5.1.0-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:899d6271b136bddbf436ece7f714e66229682b58da9b34c9069ee820cbf6e6d4", size = 15421345, upload-time = "2026-10-27T23:17:49.971Z" },
-    { url = "https://files.pythonhosted.org/packages/c2/51/cc09f4d71043349d34266a6d193a32c842847b5d600a6841ed9b6e164758/cronos_mcpp-5.1.0-cp313-cp313-win_amd64.whl", hash = "sha256:44bd4cf49d324e0140204c63a74c030aac64a62ff2f8cc4a4c334347f826cd05", size = 16330071, upload-time = "2026-10-27T23:17:53.213Z" },
-    { url = "https://files.pythonhosted.org/packages/de/c1/5e1b409e4775bbcd1cea37778a806aea35ddb6d2ca0a427129dc50a340e2/cronos_mcpp-5.1.0-cp314-cp314-macosx_14_0_arm64.whl", hash = "sha256:28255cda0e50d930bcbbd92fdc31d63d387480406df97290eac4ff2f67dd8756", size = 3060033, upload-time = "2026-10-27T23:17:55.917Z" },
-    { url = "https://files.pythonhosted.org/packages/69/c3/9f028c4fae3bbc94377ee8bef31e8aa5781c6afd2c44f7a935644412e80a/cronos_mcpp-5.1.0-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:ef7c136dfa946809818420e348d2cb04204070c156a4a59d9bddb0ddda8f2f1d", size = 15421514, upload-time = "2026-10-27T23:17:58.649Z" },
-    { url = "https://files.pythonhosted.org/packages/6e/2d/902d578600628e2f99179a3700a9851be9378db57a02e7d3aad05e384c88/cronos_mcpp-5.1.0-cp314-cp314-win_amd64.whl", hash = "sha256:87cc90af1e010d3c78449cda474b55f1421a9d597a25bc339d07497253c3d8d8", size = 16670577, upload-time = "2026-10-27T23:18:01.619Z" },
+    { url = "https://files.pythonhosted.org/packages/9a/56/51d71e68d3bf638b46ae91e1511b6de328dffd6fb4c245ad343263614e68/cronos_mcpp-5.2.0-cp311-cp311-macosx_15_0_arm64.whl", hash = "sha256:a674f249ad8f9af45484973f778baf97e8b318b2349864bdf3a06a12c484948f", size = 3200560, upload-time = "2026-11-12T23:50:07.434Z" },
+    { url = "https://files.pythonhosted.org/packages/29/5c/3e34c664eb82d562a9965bc1e3afe80fdb14e478438232b6767ccc86d03d/cronos_mcpp-5.2.0-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:7725eb81dd8868b0dba226122d92cc88c2530307a6eec62d23434d43d25452ba", size = 15719439, upload-time = "2026-11-12T23:50:11.156Z" },
+    { url = "https://files.pythonhosted.org/packages/9c/fb/dcbe5b1960943a94e816e149572379e85918330e93d70073dc60d4e2c52f/cronos_mcpp-5.2.0-cp311-cp311-win_amd64.whl", hash = "sha256:b2005939ed4a65c0d7c958af6b6581fa35c66e972fc85d5868e26b01a6ebed2e", size = 16750822, upload-time = "2026-11-12T23:50:15.347Z" },
+    { url = "https://files.pythonhosted.org/packages/6f/6c/35bfc04419b4a86476aaa4dc0c4cc6d9e3f2dcf1b7870d82b1d388f21e0c/cronos_mcpp-5.2.0-cp312-cp312-macosx_15_0_arm64.whl", hash = "sha256:fcf9ee40fdb7b9def67a48047b511cd0fe907d2afab3926cbff5e9cf35eca2d1", size = 3203501, upload-time = "2026-11-12T23:50:18.199Z" },
+    { url = "https://files.pythonhosted.org/packages/1e/49/2227991b5f834e02a8bd4d619c418178f5a1abe00b6aa00e189492d3cbf2/cronos_mcpp-5.2.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:1dba59503d0615cc1e91454a757f313620ede8d959b20b1f88b82ef08cc126a8", size = 15691803, upload-time = "2026-11-12T23:50:22.192Z" },
+    { url = "https://files.pythonhosted.org/packages/f8/d5/8be10fece97a7b7e9b5aa3b528c7fb085bf99c0ab4a132294721af5fe3fd/cronos_mcpp-5.2.0-cp312-cp312-win_amd64.whl", hash = "sha256:b8ed96e9b833c612724acac2c8bd1c9875f276442b478fdd91e6a8f72d8a3b80", size = 16646756, upload-time = "2026-11-12T23:50:26.372Z" },
+    { url = "https://files.pythonhosted.org/packages/9b/45/462d183fbb1f8cabd9ed0ee55b11c47766e59cc327af0a650047d69423e4/cronos_mcpp-5.2.0-cp313-cp313-macosx_15_0_arm64.whl", hash = "sha256:e1395fb10c529c8f48db5860c837019641569fb5c588eafc6773909979d5cd46", size = 3204167, upload-time = "2026-11-12T23:50:29.613Z" },
+    { url = "https://files.pythonhosted.org/packages/60/8f/f9848ded2d422f3ab183bf5d3254140ba666bae66bc3670c94f650aa7d5a/cronos_mcpp-5.2.0-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:0a2b4a6729713019fcfef76d8d77726ba85ddd9c60db7a6b60d6625688a3648f", size = 15693189, upload-time = "2026-11-12T23:50:32.639Z" },
+    { url = "https://files.pythonhosted.org/packages/80/4c/fabc0013c453e0f3ab0baa95f189aada13013c578df86bd78fd7732a3a0b/cronos_mcpp-5.2.0-cp313-cp313-win_amd64.whl", hash = "sha256:865db30a7cfb8a4fe5248493aff4ba37da3b3944ecc46f0df9b8812e94d4de50", size = 16648916, upload-time = "2026-11-12T23:50:36.41Z" },
+    { url = "https://files.pythonhosted.org/packages/e3/93/fe02f7fc8e87ae66289df6827332f94bf5a63f607856e3717fec0baefeb4/cronos_mcpp-5.2.0-cp314-cp314-macosx_15_0_arm64.whl", hash = "sha256:b6cac79644e3d819efaee18a613f10161fcbdf4aedc50d66ff5cf36e809b15dd", size = 3204087, upload-time = "2026-11-12T23:50:38.913Z" },
+    { url = "https://files.pythonhosted.org/packages/2e/f0/e80caa91e2e1c42ce84499dd1473803684fe2271a0cf9d35911a59d1896f/cronos_mcpp-5.2.0-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:a1c255a4d3dbdce6f07476ce605aefeaad95df7024255f66f11fca5bd8db25bc", size = 15693213, upload-time = "2026-11-12T23:50:41.835Z" },
+    { url = "https://files.pythonhosted.org/packages/a1/a9/839f6400d2fcd9c81766073a06160966ae344cdf7cdda033c6362b831a75/cronos_mcpp-5.2.0-cp314-cp314-win_amd64.whl", hash = "sha256:de2bdd9d707640a894122115f62efa25c2089efddfdca88f7a4fed20caa21be6", size = 16998964, upload-time = "2026-11-12T23:50:45.532Z" },
+    { url = "https://files.pythonhosted.org/packages/6f/ab/28c988f07e61e9852155340f2a43d81e529ef0cb1711cf5e9caf99add840/cronos_mcpp-5.2.0-cp315-cp315-macosx_15_0_arm64.whl", hash = "sha256:8fce5b881411970046cfdd71fe6ce12813c34e7f10cca3c524449c688f5d1522", size = 3204099, upload-time = "2026-11-12T23:50:48.113Z" },
+    { url = "https://files.pythonhosted.org/packages/b9/9d/a910212ef38ea1b499376cf0f3ab258de9600d2f0dcf292eb3c24b9239e4/cronos_mcpp-5.2.0-cp315-cp315-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:ba0000cba0cc6fcaf5d4233c6cfe9bb2a3ad5a6063f4e68f48cde92ca23d0ef4", size = 15693184, upload-time = "2026-11-12T23:50:50.555Z" },
+    { url = "https://files.pythonhosted.org/packages/ea/cd/41523a19fc44181f324cd900c70b043fed4eabf113c49d8f218be500c518/cronos_mcpp-5.2.0-cp315-cp315-win_amd64.whl", hash = "sha256:4932828aa6ec030497b854e402c415d0a7a97b798435d9857fdce200b30838ee", size = 16999024, upload-time = "2026-11-12T23:50:53.822Z" },
 ]
 
 [[package]]
 name = "cronos-tutorials"
-version = "5.1.0"
+version = "5.2.0"
 source = { virtual = "." }
 dependencies = [
     { name = "cronos-mcpp" },
@@ -352,7 +355,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "cronos-mcpp", specifier = ">=5.1.0" },
+    { name = "cronos-mcpp", specifier = ">=5.2.0" },
     { name = "graphviz", specifier = ">=0.21" },
     { name = "matplotlib", specifier = ">=3.11.0" },
     { name = "scipy", specifier = ">=1.17.1" },
@@ -1165,22 +1168,25 @@ wheels = [
 
 [[package]]
 name = "pymcpp"
-version = "5.1.0"
+version = "5.1.1"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/10/70/e23060b8ce1b4c4753444d6ba23f2feb2786545b48c5af0c6eee8552faae/pymcpp-5.1.0.tar.gz", hash = "sha256:70d6155ddc15f4f5efc986d0193287695bf649391a1a27788c683d8c6560b10a", size = 8042345, upload-time = "2026-10-27T09:07:57.687Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/8e/a1/0180c7d1a9f8fdf71c5c104af068031e325416b813172f8860a0ffa4412b/pymcpp-5.1.1.tar.gz", hash = "sha256:ac25421b5b201c797588a36000836b4bc52ab55f6a0a1807379548fdfd5fc3e6", size = 9416614, upload-time = "2026-11-12T20:34:42.719Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/e6/dc/9019e1e3f468306e56c5eee37eb5ed8f01cd520c5d09df80a04f41431c2b/pymcpp-5.1.0-cp311-cp311-macosx_14_0_arm64.whl", hash = "sha256:95d62c81fe9adc8ae298cab5e63c00778ae2d0f000522ae9487d90de4bb582f7", size = 3700295, upload-time = "2026-10-27T09:07:31.547Z" },
-    { url = "https://files.pythonhosted.org/packages/fe/cf/c0225180e977c93817310d14d4b717883983e33e7e97a01f37bd7436661d/pymcpp-5.1.0-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:7bcc7e16bf7d1a8246ed73510977685d3e981229f3ca514181f4dba17ad330cf", size = 16088059, upload-time = "2026-10-27T09:07:33.584Z" },
-    { url = "https://files.pythonhosted.org/packages/03/e0/f5e24fe38842a4afd7671727437eee6d00d68864bf8b9e58618152c5bbaf/pymcpp-5.1.0-cp311-cp311-win_amd64.whl", hash = "sha256:3eb187e0db4af79db8082010447189c0976869db3906760d25507a90cfc1c350", size = 17451836, upload-time = "2026-10-27T09:07:36.068Z" },
-    { url = "https://files.pythonhosted.org/packages/ba/cf/89107f5b22bf7f17d5fc7ca14a975e5a104b6f1fa727a586c98525508cbf/pymcpp-5.1.0-cp312-cp312-macosx_14_0_arm64.whl", hash = "sha256:f75892ec5178db1b17924fb30202aa767fe9783733399c03830286a4754236f5", size = 3701398, upload-time = "2026-10-27T09:07:38.644Z" },
-    { url = "https://files.pythonhosted.org/packages/40/e0/8a36451bc4008bb9f6c2755502a36950d4caf7d20b5932132fc7f8e06f8c/pymcpp-5.1.0-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:c5164508c4c51f92f908d3746f90bf96fc649ddf70e32fa2049068ff982da64c", size = 16024644, upload-time = "2026-10-27T09:07:40.383Z" },
-    { url = "https://files.pythonhosted.org/packages/32/b0/00deffa3b27863456d34d7248e87b6d941fd3e7e46e1a146d54c37d31d72/pymcpp-5.1.0-cp312-cp312-win_amd64.whl", hash = "sha256:242b2f01445f2edae03de3499d3c828b0252791b753407c4a3f220fe0c31135e", size = 17177144, upload-time = "2026-10-27T09:07:42.549Z" },
-    { url = "https://files.pythonhosted.org/packages/77/b6/41f44b5947f4fe8b1234c83fd0541641bf6643b4e7bcf7a8a4203a2a322c/pymcpp-5.1.0-cp313-cp313-macosx_14_0_arm64.whl", hash = "sha256:0e65a1975f06875caf812a0ded4ff4d6f5bcf0cd5326b290f38468cd29746a34", size = 3704135, upload-time = "2026-10-27T09:07:44.651Z" },
-    { url = "https://files.pythonhosted.org/packages/25/c3/e913712528f1e8cbd26aac2c736fb150f989cf8ae46ef8f97743651449f7/pymcpp-5.1.0-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:bec861319fce07581e18a0ba7d3b97623cc8734454ff24cf9a8a7b468d37ee76", size = 16024137, upload-time = "2026-10-27T09:07:46.346Z" },
-    { url = "https://files.pythonhosted.org/packages/17/a7/24648545f88d886111d357d47c30e3b6378c3047854bb4dd09b2022dd0b1/pymcpp-5.1.0-cp313-cp313-win_amd64.whl", hash = "sha256:79dec1b6727e92ebf77b8af19e987d30534d7ffd089de65f4a8950fb7ade242d", size = 17186705, upload-time = "2026-10-27T09:07:48.921Z" },
-    { url = "https://files.pythonhosted.org/packages/e2/3e/ed4970b2a470f7c6cfca70c9f80a9aeee7f762ecb434af71f1627197574a/pymcpp-5.1.0-cp314-cp314-macosx_14_0_arm64.whl", hash = "sha256:bf63d0e818399ea5825cbb2901f86cc4cb48f2466ecd27f7a7b07177d3524187", size = 3704017, upload-time = "2026-10-27T09:07:51.055Z" },
-    { url = "https://files.pythonhosted.org/packages/b5/a0/a774f7ecfc55b1ebad7a9f6c39d44da1a3d08dfe52ada3b725d89a20888b/pymcpp-5.1.0-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:64705afc980df55c1ccf1deb278b8d31574a268213fa8b016f49093f1aa7449f", size = 16024011, upload-time = "2026-10-27T09:07:52.676Z" },
-    { url = "https://files.pythonhosted.org/packages/62/bc/02e0d4d6737ec76ab0379fa8e2f65df7e203cdef33e54db1992f82e07457/pymcpp-5.1.0-cp314-cp314-win_amd64.whl", hash = "sha256:9c5baaede15aa4784d5c80608c7508d6fd300199950ade89c0fa8e3578b4df70", size = 17588748, upload-time = "2026-10-27T09:07:54.931Z" },
+    { url = "https://files.pythonhosted.org/packages/c1/9a/950cca39fc9a75ff2aa04d142946b1e33be911c7f3822ee8a537f30c32bd/pymcpp-5.1.1-cp311-cp311-macosx_15_0_arm64.whl", hash = "sha256:2e632e25a70cbfd0b2f2da23acc8672bf209148c5a5789a485a623fb06d26ee4", size = 3638690, upload-time = "2026-11-12T20:34:12.051Z" },
+    { url = "https://files.pythonhosted.org/packages/76/71/4d5021d4818c068c2ec5951c0439e1e71845b179934f780668f86b4081a4/pymcpp-5.1.1-cp311-cp311-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:38e058b51fcfee3563c9f32c7eefbef8078c7b7da96c842391b5f56825c327cb", size = 16099621, upload-time = "2026-11-12T20:34:13.656Z" },
+    { url = "https://files.pythonhosted.org/packages/35/f5/fe11374e51d76c84bdc98236abfded8002eddee1cc08d58afe797e323cec/pymcpp-5.1.1-cp311-cp311-win_amd64.whl", hash = "sha256:675b7d10e3c78fca20de530c0d3d06b6295adddf80c6f1b0060c729b3ab6e685", size = 17452414, upload-time = "2026-11-12T20:34:15.79Z" },
+    { url = "https://files.pythonhosted.org/packages/e9/e0/8605f289c16e02de6ebf3af5a38a1f7a4f2a13ffbb2d6b38b2264bcf98ec/pymcpp-5.1.1-cp312-cp312-macosx_15_0_arm64.whl", hash = "sha256:4e85308bcc98af9fb00e79829034da1b4916b03f872f760e0acea95e03dacc02", size = 3640257, upload-time = "2026-11-12T20:34:17.986Z" },
+    { url = "https://files.pythonhosted.org/packages/c2/2c/717fe2f19980596510a5d9cebcb17436e2fef1773010f069c104b053aa50/pymcpp-5.1.1-cp312-cp312-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:e86ac3673dbe867d075cbd83f065f45dc7dc1e5b7e58ca57df10076f7a7bde61", size = 16038827, upload-time = "2026-11-12T20:34:19.986Z" },
+    { url = "https://files.pythonhosted.org/packages/1b/0c/055a8552601a330022d9f1db8b942694f87e4d13508e56e93e2a6afa7763/pymcpp-5.1.1-cp312-cp312-win_amd64.whl", hash = "sha256:fe71e8198a3fade1330db74c616d8605810f8590b234f5fccab71df00225d380", size = 17177336, upload-time = "2026-11-12T20:34:22.61Z" },
+    { url = "https://files.pythonhosted.org/packages/05/b5/350fb1ad3ac5155a4b77c9b30e47cbf1dbfaff8eaf610b7d3170a3b12ec7/pymcpp-5.1.1-cp313-cp313-macosx_15_0_arm64.whl", hash = "sha256:ed193ec28472ccbe634c2498d9b41c51c8bea776b8952f0ea2dbf4f06ab77d90", size = 3643637, upload-time = "2026-11-12T20:34:24.665Z" },
+    { url = "https://files.pythonhosted.org/packages/13/a2/c51109ba878f4277ff2ef8082805d35696055ca89aa5be28b9724014e267/pymcpp-5.1.1-cp313-cp313-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:acc39c05392aec88bc4dd9146155be5230f5e9d1f28cb897322c6cc0b19ceeaa", size = 16038533, upload-time = "2026-11-12T20:34:26.156Z" },
+    { url = "https://files.pythonhosted.org/packages/1e/2d/d1e0b14da84f7a7308f8cf2e751cedd2497e85ec97ef04cccad2d36eaf6e/pymcpp-5.1.1-cp313-cp313-win_amd64.whl", hash = "sha256:f55414483554fc5b4989b9133bc53629881b393806b718f8efc62c2a9a91a786", size = 17185196, upload-time = "2026-11-12T20:34:28.3Z" },
+    { url = "https://files.pythonhosted.org/packages/18/e4/0a5d912569129b9fab7c5482bd47649ae6f86c4402a375db888bcaa96cd9/pymcpp-5.1.1-cp314-cp314-macosx_15_0_arm64.whl", hash = "sha256:e28bd619991e2e41b8778fcda48990b0ee388a61d584a3eca73d28ad65f1eb1a", size = 3643731, upload-time = "2026-11-12T20:34:30.346Z" },
+    { url = "https://files.pythonhosted.org/packages/5c/e3/43bad2c657e9012ad75c2f04f89cd58110153a35c13ddd8606c8be491229/pymcpp-5.1.1-cp314-cp314-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:6c9d142b508a91e5c6e0b6ae7f57765312fa11aa489efaf6f7c5f56b3b01bacb", size = 16038468, upload-time = "2026-11-12T20:34:32.017Z" },
+    { url = "https://files.pythonhosted.org/packages/f4/e6/5536ea7b79077c5bcbcdaafe42a9e530d35a999752d8de23602a9f67a791/pymcpp-5.1.1-cp314-cp314-win_amd64.whl", hash = "sha256:3a83723da5ddd2823fe0dd35fa7fe0db41f61fbbbdce1e17e5487f840507c996", size = 17589229, upload-time = "2026-11-12T20:34:34.291Z" },
+    { url = "https://files.pythonhosted.org/packages/ed/a1/cc51f34842e28bb25f5dcf6c7b4684ab7b60fbf6726f0bc492d3440e9ff2/pymcpp-5.1.1-cp315-cp315-macosx_15_0_arm64.whl", hash = "sha256:1461e4d4377e6788ce060189af02343837374fe6ed51d31162ee934e8418eb13", size = 3643739, upload-time = "2026-11-12T20:34:36.541Z" },
+    { url = "https://files.pythonhosted.org/packages/f3/94/6019ce4bb186315ba30bf97b7ad067796ac21bfaca6ea8842ebf6d163890/pymcpp-5.1.1-cp315-cp315-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:8f889bab6fb6af8f942bc3b262eccac6fc1f56b85df8f7e26e1cccc7ed9cbf3b", size = 16038391, upload-time = "2026-11-12T20:34:38.325Z" },
+    { url = "https://files.pythonhosted.org/packages/ea/7a/b4c8a8a97a8493b3dd82cc940ded55e5d148aa42ceacfb8806ce61efea0b/pymcpp-5.1.1-cp315-cp315-win_amd64.whl", hash = "sha256:05754ac0dce6850aa2280b546493b2402416cf6b0083247b14f4ca7849c0f3a5", size = 17589194, upload-time = "2026-11-12T20:34:40.334Z" },
 ]
 
 [[package]]

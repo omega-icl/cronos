@@ -40,6 +40,19 @@
 //       again an emulator's, stated first (convdiff_boundary_closure.py, 15 Nov 2026): 9.8e-5, 9.2e-7, 8.5e-9 on 3, 6, 12
 //       elements of 6 nodes, the level of Dirichlet ends, where the collocated condition leaves 7.6e-6 and 1.4e-7 on 6
 //       and 12.  The closure under IC_TRACE gives IC_STRONG's solution; under IC_WEAK it is refused by name.
+//   (G) the closure on Chebyshev-Gauss-Lobatto elements (24 Nov 2026).
+//   (H) the closure on GAUSS and RADAU elements (FFDom::LG, FFDom::LGR; 25 Nov 2026), OCFESLV.  Their elements have no
+//       node at a face (Radau: at the upper one), so the term of a face -- the field's multiplier, the jump of the flux, a
+//       flux condition -- enters EVERY row of the element, by the value at the face of the row's basis function over the
+//       row's quadrature weight; with a node at the face that is the one row of (E) and (F).  The numbers gated are an
+//       emulator's, stated first (galerkin_closure_boundary_without_node.py): steady  1.3 u_x - 0.02 u_xx = f, 6 nodes,
+//       2 / 4 / 8 / 16 elements, max nodal error.  u given at both ends (the condition, on the trace, holds the place of
+//       the end-most row, as the masks declare it): LGR 2.01e-3 2.23e-5 2.27e-7 4.92e-9, LG 9.04e-3 1.25e-4 1.37e-6
+//       1.59e-8.  A Robin inlet and a Neumann outlet (lifted; the balance row written at the end-most node too):
+//       LGR 1.05e-3 1.45e-5 1.99e-7 3.14e-9, LG 5.90e-4 1.24e-5 2.00e-7 2.90e-9, and the balance of the domain closed
+//       to round-off.  Then the problems of (E) and (F) in time.  The method of lines does not take such elements with
+//       a second-order operator, under either closure (structural index > 1: a continuity claim on a trace is an
+//       algebraic row among differential unknowns) -- as before.
 // Clocks are report-only and suppressed under CRONOS_SNAPSHOT.
 #include <algorithm>
 #include <chrono>
@@ -286,6 +299,49 @@ static Res gal( Gal const& P, double* err = nullptr )
   return R;
 }
 
+// (H) steady  UA u_x - eps u_xx = f  on [0,1], u = sin( 2 pi x + 0.7 ), on OCFESLV; the data of the conditions are constants (the
+//     emulator's).  robin: UA u - eps u_x at x = 0 and eps u_x at x = 1 given; else u given at both ends.  err: max nodal error;
+//     bal: | outflow - inflow - sum_i w_i f(x_i) |, the outflow UA u(1) - (the flux given there).
+struct Steady { bool ok = false;  double err = -1., bal = -1.;  size_t n = 0;  std::string why;  std::vector<double> u; };
+static Steady steady( FFDom::TYPE nodes, size_t nel, bool robin, int imp, size_t nnd = 6 )
+{
+  Steady R;  double const UA = 1.3, eps = 0.02, P2 = 2.*kPI, PH = 0.7;
+  std::ostringstream os;  auto* old = std::cerr.rdbuf( os.rdbuf() );  auto* oldo = std::cout.rdbuf( os.rdbuf() );
+  try{
+    FFGraph G;  FFPartial OpP;  FFVar x = G.add_var( "x" ), u = G.add_var( "u" );
+    FFVar const f = UA*P2*cos( P2*x + PH ) + eps*P2*P2*sin( P2*x + PH );
+    double const u0 = std::sin( PH ), u1 = std::sin( P2 + PH ), d0 = P2*std::cos( PH ), d1 = P2*std::cos( P2 + PH );
+    OCFESLV S( &G );
+    S.add_domain( x, FFDom( 0., 1., nel, nodes, nnd ) );
+    S.add_state( u, { x } );  S.update_ref( u, [x, P2, PH]( OCFESLV::t_Coord const& c ){ return std::sin( P2*c.at( x ) + PH ); } );
+    int const ALL = FFDom::ALL, LB = FFDom::LB, UB = FFDom::UB;
+    OCFESLV::EqnOptions io( OCFESLV::EqnRole::INTERIOR, 0 ), ib( OCFESLV::EqnRole::BOUNDARY, 0 );
+    S.add_equation( UA*OpP( u, x ) - eps*OpP( OpP( u, x ), x ) - f, { x }, { ALL - LB - UB }, io );
+    if( robin ){ S.add_equation( UA*u - eps*OpP( u, x ) - ( UA*u0 - eps*d0 ), { x }, { LB }, ib );  S.add_equation( eps*OpP( u, x ) - eps*d1, { x }, { UB }, ib ); }
+    else{ S.add_equation( u - u0, { x }, { LB }, ib );  S.add_equation( u - u1, { x }, { UB }, ib ); }
+    S.options.INTERFACE.IMPOSITION = imp == 4? OCFESLV::Options::IC_TRACE: OCFESLV::Options::IC_STRONG;
+    if( imp >= 3 ) S.options.INTERFACE.CLOSURE = OCFESLV::Options::CLOSURE_GALERKIN;
+    S.options.DISPLAY_LEVEL = 0;  S.options.SOLVE.RES_TOL = 1e-12;  S.options.SOLVE.MAX_ITER = 60;
+    if( !S.setup() ){ std::string const m = os.str();  size_t const p = m.find( "CLOSURE_GALERKIN:" );  R.why = p == std::string::npos? std::string( "setup failed" ): "refused -- " + m.substr( p, m.find( '\n', p ) - p ); }
+    else{ std::vector<double> var, inp;  S.init( var, inp );  R.n = var.size();
+      if( !S.solve( var.data(), nullptr, nullptr ).converged ) R.why = "not converged";
+      else{ FFDom D( 0., 1., nel, nodes, nnd );  D.set_nodes();  auto const xr = D.lgnodes();  auto const wr = D.lgweights();
+        double sw = 0., src = 0.;  for( double v : wr ) sw += v;  R.err = 0.;
+        for( size_t e = 0; e < nel; ++e ) for( size_t k = 0; k < xr.size(); ++k ){
+          double const z = ( e + 0.5 + 0.5*xr[k] )/nel;  OCFESLV::t_Coord pt;  pt[x] = z;
+          R.u.push_back( S.eval_colloc<double>( u, pt, var.data(), nullptr, nullptr ) );
+          R.err = std::max( R.err, std::fabs( R.u.back() - std::sin( P2*z + PH ) ) );
+          src += wr[k]/sw/nel*( UA*P2*std::cos( P2*z + PH ) + eps*P2*P2*std::sin( P2*z + PH ) ); }
+        OCFESLV::t_Coord p1;  p1[x] = 1.;
+        R.bal = std::fabs( UA*S.eval_colloc<double>( u, p1, var.data(), nullptr, nullptr ) - eps*d1 - ( UA*u0 - eps*d0 ) - src );
+        R.ok = true; } }
+  }
+  catch( std::exception const& e ){ R.why = std::string( "threw: " ) + e.what(); }
+  catch( ... ){ R.why = "threw"; }
+  std::cerr.rdbuf( old );  std::cout.rdbuf( oldo );
+  return R;
+}
+
 int main()
 {
   char const* in[3] = { "IC_STRONG", "IC_TRACE", "IC_WEAK" };
@@ -402,7 +458,6 @@ int main()
     std::printf( "    refused by setup(), the reason on the error stream:\n" );
     struct Case { char const* decl;  FFDom::TYPE nodes;  char const* word;  char const* what; };
     for( Case const& c : { Case{ "third", FFDom::LGL, "order three", "an operator of order three: an auxiliary differentiated by another definition row" },
-                           Case{ "link", FFDom::LGR, "a node at each end", "elements without a node at each end (Radau here)" },
                            Case{ "ambiguous", FFDom::LGL, "EqnOptions::defines", "a LINK row that does not say which state it defines (q is linear in two rows)" } } ){
       Gal X;  X.decl = c.decl;  X.nodes = c.nodes;
       Res const r = gal( X );
@@ -456,6 +511,42 @@ int main()
     check( go.ok && gos.ok && eo < 5e-8 && eos > 5.*eo, "OCFESLV on CGL: within 5e-8, more than 5x below its own CLOSURE_COLLOCATION" + ( go.ok? std::string(): " -- " + go.why ), eos/eo );
     Gal T = L;  T.imp = 4;  Res const mt = gal( T, &et );
     check( mt.ok && g.ok && maxdiff( mt.u, g.u ) < 1e-9, "IC_TRACE = IC_STRONG on CGL, to 1e-9" + ( mt.ok? std::string(): " -- " + mt.why ), mt.ok && g.ok? maxdiff( mt.u, g.u ): -1. ); }
+
+  std::printf( "\n(H) CLOSURE_GALERKIN on Gauss and Radau elements (FFDom::LG, FFDom::LGR): the terms of a face lifted into every row of the element; OCFESLV\n" );
+  { struct Fam { FFDom::TYPE t;  char const* name;  double dd[4], rn[4]; };              // the emulator's numbers: u at both ends | Robin and Neumann
+    for( Fam const& F : { Fam{ FFDom::LGR, "LGR", { 2.01e-3, 2.23e-5, 2.27e-7, 4.92e-9 }, { 1.05e-3, 1.45e-5, 1.99e-7, 3.14e-9 } },
+                          Fam{ FFDom::LG,  "LG ", { 9.04e-3, 1.25e-4, 1.37e-6, 1.59e-8 }, { 5.90e-4, 1.24e-5, 2.00e-7, 2.90e-9 } } } ){
+      double ed[4], er[4], ec[4], bal = 0., balc = 0.;  bool ok = true, okc = true, same = true;  std::string why;
+      for( int k = 0; k < 4; ++k ){
+        Steady const d = steady( F.t, 2 << k, false, 3 ), r = steady( F.t, 2 << k, true, 3 ), c = steady( F.t, 2 << k, true, 0 );
+        ed[k] = d.err;  er[k] = r.err;  ec[k] = c.err;  bal = std::max( bal, r.bal );  balc = std::max( balc, c.bal );
+        ok = ok && d.ok && r.ok;  okc = okc && c.ok;  if( why.empty() ) why = !d.ok? d.why: r.why;
+        same = same && std::fabs( ed[k] - F.dd[k] ) < 1e-2*F.dd[k] && std::fabs( er[k] - F.rn[k] ) < 1e-2*F.rn[k]; }
+      std::printf( "    %s, steady, 2 / 4 / 8 / 16 x 6:  u at both ends %.2e %.2e %.2e %.2e;  Robin and Neumann %.2e %.2e %.2e %.2e, the balance to %.1e\n"
+                   "         CLOSURE_COLLOCATION with Robin and Neumann %.2e %.2e %.2e %.2e, the balance to %.1e\n",
+                   F.name, ed[0], ed[1], ed[2], ed[3], er[0], er[1], er[2], er[3], bal, ec[0], ec[1], ec[2], ec[3], balc );
+      check( ok && same, std::string( F.name ) + ": the emulator's nodal errors, to 1%, on the four meshes and both sets of conditions" + ( ok? std::string(): " -- " + why.substr( 0, 120 ) ), er[3] );
+      check( ok && bal < 1e-12, "the flux conditions lifted: outflow - inflow - sources closed to 1e-12 on every mesh", bal );
+      check( ok && okc && ec[1] > 5.*er[1] && ec[2] > 5.*er[2] && ec[3] > 5.*er[3], "more than 5x below CLOSURE_COLLOCATION on 4, 8 and 16 elements", ec[3]/er[3] );
+      Steady const t = steady( F.t, 16, true, 4 ), g = steady( F.t, 16, true, 3 );
+      check( t.ok && g.ok && maxdiff( t.u, g.u ) < 1e-10, "IC_TRACE = IC_STRONG, to 1e-10 (16 elements, Robin and Neumann)" + ( t.ok? std::string(): " -- " + t.why ), t.ok && g.ok? maxdiff( t.u, g.u ): -1. );
+      // in time: the problems of (F) and (E), marching
+      double fg[3], fc[3];  bool okf = true;
+      for( int k = 0; k < 3; ++k ){ Gal X;  X.nodes = F.t;  X.decl = "flux";  X.eps = 0.02;  X.nnd = 6;  X.nel = 3 << k;  X.nelt = 40;  X.tol = 1e-11;  okf = gal( X, &fg[k] ).ok && okf;
+        Gal C = X;  C.imp = 0;  okf = gal( C, &fc[k] ).ok && okf; }
+      std::printf( "    %s, the flux conditions of (F), 3 / 6 / 12 x 6:  CLOSURE_GALERKIN %.2e %.2e %.2e;  CLOSURE_COLLOCATION %.2e %.2e %.2e\n", F.name, fg[0], fg[1], fg[2], fc[0], fc[1], fc[2] );
+      check( okf && fg[0] < 1.5e-4 && fg[1] < 2.0e-6 && fg[2] < 2.4e-8, "in time, the flux conditions of (F): within 1.5e-4, 2.0e-6, 2.4e-8", fg[2] );
+      check( okf && fc[0] > 5.*fg[0] && fc[1] > 5.*fg[1] && fc[2] > 5.*fg[2], "more than 5x below CLOSURE_COLLOCATION on each mesh", fc[2]/fg[2] );
+      double eb, ebc, en[3];
+      Gal B;  B.nodes = F.t;  B.nnd = 6;  B.nel = 12;  B.nelt = 40;  B.tol = 1e-11;  Res const gb = gal( B, &eb );   Gal BC = B;  BC.decl = "hand";  BC.imp = 0;  Res const gbc = gal( BC, &ebc );
+      bool okn = true;
+      for( int k = 0; k < 3; ++k ){ Gal N;  N.nodes = F.t;  N.decl = "nondiv";  N.nnd = 6;  N.nel = 3 << k;  N.nelt = 40;  N.tol = 1e-11;  okn = gal( N, &en[k] ).ok && okn; }
+      std::printf( "    %s, Burgers of (E) on 12 x 6:  CLOSURE_GALERKIN %.2e;  CLOSURE_COLLOCATION %.2e;   D(u) u_xx + ... on 3 / 6 / 12 x 6: %.2e %.2e %.2e\n", F.name, eb, ebc, en[0], en[1], en[2] );
+      check( gb.ok && gbc.ok && eb < 2.5e-7 && ebc > 100.*eb, "Burgers on 12 x 6: within 2.5e-7, more than 100x below CLOSURE_COLLOCATION" + ( gb.ok? std::string(): " -- " + gb.why.substr( 0, 120 ) ), ebc/eb );
+      check( okn && en[1] < en[0]/50. && en[2] < en[1]/50., "a coefficient that is not a constant: more than 50x per doubling", en[2] );
+      // the method of lines: as before
+      Gal M;  M.nodes = F.t;  M.decl = "cd";  M.eps = 0.02;  M.nnd = 6;  M.nel = 6;  Res const mg = gal( M );   Gal MC = M;  MC.imp = 0;  Res const mc0 = gal( MC );
+      check( !mg.ok && !mc0.ok, "the method of lines does not take these elements with a second-order operator, under either closure (as before)" ); } }
 
   std::printf( "\n  DAESLV_molburger: %d passed, %d failed -- %s\n", npass, nfail, nfail? "FAILURES": "ALL PASS" );
   return nfail? 1: 0;

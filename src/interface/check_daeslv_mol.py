@@ -8,13 +8,15 @@ mirror the C++ gates (DAESLV_molpde, DAESLV_moltime) with closed forms where one
   (C) a TRANSITION u(tau+) = u(tau-)/2 on a zero-flux rod with a source: J and dJ/dp = closed forms, exact on
       any mesh (a uniform field is in the operator's kernel);
   (D) the semi-discrete system's unknowns and the fields' nodes, from semidiscrete_states / semidiscrete_nodes;
-  (E) nonlinear functions of horizon integrals; (F) a trajectory output; (G) a transition reading an input.
+  (E) nonlinear functions of horizon integrals; (F) a trajectory output; (G) a transition reading an input;
+  (H) a moving mesh (set_moving_mesh, FFModel.MovingMesh, moving_mesh, reset_moving_mesh): Burgers against Cole-Hopf;
+  (I) a map given (set_coordinate_map, reset_coordinate_map, EqnOptions.reference_frame): Burgers on an analytic map.
 """
 import math, os, sys
 for d in reversed(os.environ.get("CRONOS_PYPATH", "").split(":")):
     if d and d not in sys.path:
         sys.path.insert(0, d)
-from pymcpp import FFGraph, FFPartial, FFIntegral, FFEval, exp as ffexp, sqrt as ffsqrt
+from pymcpp import FFGraph, FFVar, FFPartial, FFIntegral, FFEval, exp as ffexp, sqrt as ffsqrt, sin as ffsin
 from cronos import FFDom, FFModel, DAESLV, OCFESLV, CollocationOptions
 
 npass = nfail = 0
@@ -260,6 +262,148 @@ for name, solve in (("forward", S.solve_fsens), ("adjoint", S.solve_asens)):
     check(rel(J, RF * (1. + PF * (1. - e5)) + PF * (e5 - e1)) < 1e-8
           and rel(G[0][0], RF * (1. - e5) + e5 - e1) < 1e-6 and rel(G[1][0], 1. + PF * (1. - e5)) < 1e-6,
           "u(tau+) = r u(tau-): J, dJ/dp and dJ/dr = closed forms (%s)" % name)
+
+# ---- (H) a moving mesh: Burgers u_t + u u_x = EPS u_xx, u = 0 at both ends, u(0,x) = sin(2 pi x) + sin(pi x)/2, on 10
+#      elements of 8 Gauss-Lobatto nodes, CLOSURE_GALERKIN, TAU 2, SIGMA 1 (DAESLV_molburger_elem (H), from Python).
+#      Measured at t = 0.25: max error 1.7e-3 on the fixed mesh, 2.4e-6 on the moving one (bound 1e-5).
+EPS, TB, NB = 1e-2, 0.25, 10
+def burger(moving, pinned=(), equi=False):
+    G = FFGraph()
+    t, x, u = G.add_var("t"), G.add_var("x"), G.add_var("u")
+    S = DAESLV(G)
+    S.add_domain(t, FFDom(0., TB, 25, FFDom.LGR, 2))
+    S.add_domain(x, FFDom(0., 1., NB, FFDom.LGL, 8))
+    S.set_evolution_domain(t)
+    S.add_state(u, [t, x])
+    S.add_equation(OpP(u, t) + u * OpP(u, x) - EPS * OpP(u, {x: 2}), [t, x], [TI, ZI], io)
+    S.add_equation(u - (ffsin(2. * math.pi * x) + 0.5 * ffsin(math.pi * x)), [t, x], [FFDom.LB, FFDom.ALL], ii)
+    S.add_equation(u, [t, x], [TI, FFDom.LB], ib)
+    S.add_equation(u, [t, x], [TI, FFDom.UB], ib)
+    S.update_ref(u, lambda c: math.sin(2. * math.pi * c[x]) + 0.5 * math.sin(math.pi * c[x]))
+    if moving:
+        mm = FFModel.MovingMesh()
+        mm.TAU = 2.; mm.SIGMA = 1.; mm.STATES = [u]; mm.PINNED = set(pinned)
+        if equi: mm.INITIAL = FFModel.MovingMesh.EQUIDISTRIBUTED
+        S.set_moving_mesh(x, mm)
+    S.options.INTERFACE.IMPOSITION = CollocationOptions.IC_STRONG
+    S.options.INTERFACE.CLOSURE = CollocationOptions.CLOSURE_GALERKIN
+    S.options.SOLVE.RTOL = S.options.SOLVE.ATOL = 1e-8
+    S.options.SOLVE.NMAX = 20000; S.options.SOLVE.VERBOSE = 0; S.options.DISPLAY_LEVEL = 0
+    return S, x, u
+def cole_hopf(t, x, eps=EPS):
+    """u = int (x-y)/t K dy / int K dy, K = exp(-((x-y)^2/(2t) + U0(y))/(2 eps)): the midpoint rule over +-L"""
+    U0 = lambda y: (1. - math.cos(2. * math.pi * y)) / (2. * math.pi) + (1. - math.cos(math.pi * y)) / (2. * math.pi)
+    L, n = math.sqrt(2. * t * (0.7 + 90. * eps)), 4000
+    ys = [x - L + 2. * L * (i + 0.5) / n for i in range(n)]
+    F = [(x - y) ** 2 / (2. * t) + U0(y) for y in ys]
+    Fm = min(F)
+    K = [math.exp(-(f - Fm) / (2. * eps)) for f in F]
+    return sum((x - y) / t * k for y, k in zip(ys, K)) / sum(K)
+def burger_error(S, x, u):
+    """max |u - Cole-Hopf| at the nodes at TB; the node's x from the boundaries (the map is affine per element)"""
+    last = S.val_state()[-1]
+    s = S.moving_mesh(x)
+    b = [k / NB for k in range(NB + 1)] if not s else \
+        [v if isinstance(v, float) else last[S.semidiscrete_nodes(v)[0][0]] for v in s]
+    err = 0.
+    for col, c in S.semidiscrete_nodes(u):
+        e = min(NB - 1, max(0, int(math.floor(NB * c[x] - 1e-9))))
+        xk = b[e] + (b[e + 1] - b[e]) * (NB * c[x] - e)
+        err = max(err, abs(last[col] - cole_hopf(TB, xk)))
+    return err, b
+mm = FFModel.MovingMesh()
+check(mm.EQUATION == FFModel.MovingMesh.MMPDE5 and mm.TAU.cst() and mm.TAU.num().val == 1. and mm.SIGMA.num().val == 1.
+      and mm.STATES == [] and mm.PINNED == set() and mm.INITIAL == FFModel.MovingMesh.DECLARED,
+      "MovingMesh(): MMPDE5, TAU 1, SIGMA 1, no states, nothing pinned, the declared start")
+Gt = FFGraph(); w = Gt.add_var("w")
+mm.TAU = w; mm.SIGMA = 0.5
+check(not mm.TAU.cst() and mm.TAU.id == w.id and mm.SIGMA.num().val == 0.5, "MovingMesh: TAU and SIGMA take an FFVar or a float")
+S, x, u = burger(False)
+check(S.setup() and S.solve({}) == DAESLV.NORMAL and S.moving_mesh(x) == [], "Burgers, fixed mesh: solved; moving_mesh(x) is empty")
+ef, _ = burger_error(S, x, u)
+S, x, u = burger(True)
+check(S.moving_mesh(x) == [], "moving_mesh(x) is empty before setup()")
+check(S.setup(), "Burgers, set_moving_mesh: sets up  (%s)" % (S.extract_error() or "ok"))
+s = S.moving_mesh(x)
+check(len(s) == NB + 1 and s[0] == 0. and s[-1] == 1. and all(isinstance(v, FFVar) for v in s[1:-1]),
+      "moving_mesh(x): the ends 0. and 1., the %d interior boundaries states" % (NB - 1))
+check(S.solve({}) == DAESLV.NORMAL, "Burgers, moving mesh: solved")
+em, b = burger_error(S, x, u)
+check(all(b[k] < b[k + 1] for k in range(NB)) and max(abs(b[k] - k / NB) for k in range(NB + 1)) > 0.05,
+      "the boundaries at t = %g moved, in order  (%s)" % (TB, " ".join("%.3f" % v for v in b)))
+check(em < 1e-5 and ef > 1e2 * em, "max error at t = %g: moving %.1e < 1e-5, fixed %.1e (the same nodes)" % (TB, em, ef))
+S, x, u = burger(True, equi=True)
+ok = S.setup() and S.solve({}) == DAESLV.NORMAL
+e0, _ = burger_error(S, x, u) if ok else (1., None)
+s0 = [v if isinstance(v, float) else S.val_state()[0][S.semidiscrete_nodes(v)[0][0]] for v in S.moving_mesh(x)] if ok else []
+check(ok and max(abs(v - k / NB) for k, v in enumerate(s0)) > 0.05 and e0 < 1e-5,
+      "INITIAL = EQUIDISTRIBUTED: the boundaries start at rest (s_1 = %.4f), max error at t = %g %.1e" % (s0[1] if s0 else -1., TB, e0))
+S, x, u = burger(True, pinned=[5])
+check(S.setup() and S.moving_mesh(x)[5] == 0.5 and isinstance(S.moving_mesh(x)[4], FFVar), "PINNED {5}: s_5 = 0.5, a number")
+nxp = S.nx()
+S.reset_moving_mesh()
+check(S.setup() and S.moving_mesh(x) == [] and S.nx() < nxp, "reset_moving_mesh: a fixed mesh again (%d -> %d unknowns)" % (nxp, S.nx()))
+
+# ---- (I) the map given: Burgers at EPS_I = 5e-2 on 10 x 8 (DAESLV_molmove (A), (D)) with x = xi + a t xi (1 - xi), a = 1/2 --
+#      no unknown of the mesh; the error against Cole-Hopf at the node's place X(TI_END, xi). A state w with the row w - x = 0:
+#      written in the reference frame it is xi at every node, else X.  Measured: 1.3e-9 on the map, 2.6e-9 on the fixed mesh.
+EPS_I, TI_END, AM = 5e-2, 0.5, 0.5
+def burger_map(map, refw=None):
+    """map: None the fixed mesh; 'id' the identity given as a map; 'X' the analytic map, J taken; 'XJ' the same, J given.
+    refw: None no w; True / False w - x = 0 written in the reference frame or not.  Returns (S, x, u, w)"""
+    G = FFGraph()
+    t, x, u, w = G.add_var("t"), G.add_var("x"), G.add_var("u"), G.add_var("w")
+    S = DAESLV(G)
+    S.add_domain(t, FFDom(0., TI_END, 10, FFDom.LGR, 2))
+    S.add_domain(x, FFDom(0., 1., 10, FFDom.LGL, 8))
+    S.set_evolution_domain(t)
+    S.add_state(u, [t, x])
+    S.add_equation(OpP(u, t) + u * OpP(u, x) - EPS_I * OpP(u, {x: 2}), [t, x], [TI, ZI], io)
+    S.add_equation(u - (ffsin(2. * math.pi * x) + 0.5 * ffsin(math.pi * x)), [t, x], [FFDom.LB, FFDom.ALL], ii)
+    S.add_equation(u, [t, x], [TI, FFDom.LB], ib)
+    S.add_equation(u, [t, x], [TI, FFDom.UB], ib)
+    S.update_ref(u, lambda c: math.sin(2. * math.pi * c[x]) + 0.5 * math.sin(math.pi * c[x]))
+    if refw is not None:
+        S.add_state(w, [t, x])
+        o = FFModel.EqnOptions(Role.INTERIOR); o.reference_frame = refw
+        S.add_equation(w - x, [t, x], [FFDom.ALL, FFDom.ALL], o)
+    X = x + AM * t * x * (1. - x)
+    if map == "id":  S.set_coordinate_map(x, 1. * x)
+    elif map == "X":  S.set_coordinate_map(x, X)
+    elif map == "XJ": S.set_coordinate_map(x, X, 1. + AM * t * (1. - 2. * x))
+    S.options.INTERFACE.IMPOSITION = CollocationOptions.IC_STRONG
+    S.options.INTERFACE.CLOSURE = CollocationOptions.CLOSURE_GALERKIN
+    S.options.SOLVE.RTOL = S.options.SOLVE.ATOL = 1e-10
+    S.options.SOLVE.NMAX = 20000; S.options.SOLVE.VERBOSE = 0; S.options.DISPLAY_LEVEL = 0
+    return S, x, u, w
+def nodal(S, x, v):
+    last = S.val_state()[-1]
+    return [(c[x], last[col]) for col, c in S.semidiscrete_nodes(v)]
+xmap = lambda xi: xi + AM * TI_END * xi * (1. - xi)
+U = {}
+for map in (None, "id", "X", "XJ"):
+    S, x, u, w = burger_map(map)
+    check(S.setup() and S.solve({}) == DAESLV.NORMAL, "Burgers, %s: solved" % {None: "fixed mesh", "id": "the identity map",
+          "X": "x = xi + a t xi (1 - xi)", "XJ": "the same map, J given"}[map])
+    U[map] = nodal(S, x, u)
+dif = lambda a, b: max(abs(p[1] - q[1]) for p, q in zip(U[a], U[b]))
+check(dif(None, "id") < 1e-8, "the identity map = the fixed mesh, to 1e-8 (%.1e)" % dif(None, "id"))
+check(dif("X", "XJ") < 1e-8, "J taken = J given, to 1e-8 (%.1e)" % dif("X", "XJ"))
+ef = max(abs(v - cole_hopf(TI_END, xi, EPS_I)) for xi, v in U[None])
+em = max(abs(v - cole_hopf(TI_END, xmap(xi), EPS_I)) for xi, v in U["X"])
+check(em < 1e-8, "the map: max error at t = %g against Cole-Hopf at X(t, xi) %.1e < 1e-8 (fixed mesh %.1e)" % (TI_END, em, ef))
+for refw in (True, False):
+    S, x, u, w = burger_map("X", refw)
+    ok = S.setup() and S.solve({}) == DAESLV.NORMAL
+    W = nodal(S, x, w) if ok else []
+    want = (lambda xi: xi) if refw else xmap
+    err = max(abs(v - want(xi)) for xi, v in W) if W else 1.
+    where, what = ("in the reference frame", "xi") if refw else ("in the physical frame", "X(t, xi)")
+    check(ok and err < 1e-10, "w - x = 0 %s: w = %s at every node (%.1e)" % (where, what, err))
+S.reset_coordinate_map()
+check(S.setup() and S.solve({}) == DAESLV.NORMAL and max(abs(v - xi) for xi, v in nodal(S, x, w)) < 1e-10
+      and max(abs(p[1] - q[1]) for p, q in zip(nodal(S, x, u), U[None])) < 1e-8,
+      "reset_coordinate_map: the fixed mesh again (w = x = xi, u as on the fixed mesh)")
 
 print("\ncheck_daeslv_mol: %d passed, %d failed -- %s" % (npass, nfail, "FAILURES" if nfail else "ALL PASS"))
 sys.exit(1 if nfail else 0)

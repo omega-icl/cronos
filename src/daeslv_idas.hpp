@@ -247,6 +247,13 @@ public:
     override
     { return true; }
 
+  //! @brief Whether the IC systems are solved by their block lower-triangular form; see BASE_DE's hook.
+  bool _ic_block_triangular
+    ()
+    const
+    override
+    { return options.INITIAL.DECOMPOSITION == BASE_IDAS::Options::t_Initial::BLOCK_TRIANGULAR; }
+
   //! @brief The IC knobs, from this solver's INITIAL group.
   BASE_KINSOL::Knobs _ic_knobs
     ()

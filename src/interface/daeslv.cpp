@@ -464,6 +464,11 @@ For a model distributed in space: the nodes of ``field``, in mesh order, as a li
           "nf", [](S const& self) { return self.nf(); },
           "Number of output functions.")
       .def(
+          "ic_decomposition", [](S const& self) { return self.ic_decomposition(); },
+          "The block lower-triangular form of the consistent-initialisation system at the start, as setup built it "
+          "(options.INITIAL.DECOMPOSITION = BLOCK_TRIANGULAR): ``blocks``, ``levels``, ``largest`` and ``unknowns``; "
+          "all 0 where none was built.")
+      .def(
           "nx", [](S const& self) { return self.nx(); }, "Number of states.")
       .def(
           "nq", [](S const& self) { return self.nq(); },

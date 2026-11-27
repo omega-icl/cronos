@@ -213,6 +213,19 @@ public:
       //! @brief skip the solve where every INITIAL row pins one state linearly with no derivative, the
       //! case in which the divided form is exact and a Newton iteration buys nothing (default: true)
       bool BYPASS_EXPLICIT = true;
+      //! @brief How the consistent-initialisation systems -- at the start, at a stop, at a transition -- are solved
+      enum Decomposition {
+        MONOLITHIC = 0,     //!< as one system, by one Newton iteration (the default)
+        BLOCK_TRIANGULAR    //!< by their block lower-triangular form, computed at setup: its diagonal blocks grouped in
+                            //!< levels (a block's level one more than the highest level of a block it reads), each level
+                            //!< solved by its own Newton iteration with the levels before it fixed, then the whole system
+                            //!< (the polish to the integrator's weights, and the acceptance test).  A level that fails is
+                            //!< reported with its unknowns.  CRONOS_IC_DECOMPOSITION = BLOCK_TRIANGULAR | MONOLITHIC
+                            //!< overrides it
+      };
+      //! @brief how the consistent-initialisation systems are solved (MONOLITHIC); read at setup, where the
+      //! decomposition is built
+      Decomposition DECOMPOSITION = MONOLITHIC;
     } INITIAL;
    };
 
@@ -225,6 +238,13 @@ public:
     const
     override
     { return options.INITIAL.KIN; }
+
+  //! @brief Whether the IC systems are solved by their block lower-triangular form; see BASE_DE's hook.
+  bool _ic_block_triangular
+    ()
+    const
+    override
+    { return options.INITIAL.DECOMPOSITION == Options::t_Initial::BLOCK_TRIANGULAR; }
 
   //! @brief Whether the explicit fast path may be taken; see BASE_DE's hook.
   bool _ic_bypass_explicit

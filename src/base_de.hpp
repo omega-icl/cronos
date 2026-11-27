@@ -13,6 +13,7 @@
 #include <functional>
 
 #include "base_kinsol.hpp"
+#include "ffblock.hpp"
 #include "ffmodel.hpp"
 
 namespace mc
@@ -128,6 +129,22 @@ class BASE_DE
     std::vector<double>                dEvalP;
     std::vector<size_t>                jrowP, jcolP;
     size_t                             nnzP = 0;
+    //! @brief One LEVEL of the block lower-triangular form (INITIAL.DECOMPOSITION = BLOCK_TRIANGULAR): the diagonal
+    //! blocks that read no unknown of a block at the same or a later level -- independent of each other, so solved
+    //! together, by one Newton iteration whose Jacobian is block diagonal.  Built at setup with the system.
+    struct t_Level
+    {
+      std::vector<size_t>              row, unk;  //!< indices into row / unk
+      size_t                           nblk = 0, big = 0;   //!< its diagonal blocks, the largest of them
+      std::vector<FFVar>               evalF, evalJ;        //!< its rows; its rows and the SFAD entries within it
+      FFSubgraph                       sgF, sgJ;            //!< their subgraphs, built at setup
+      std::vector<double>              dF, dJ;
+      std::vector<size_t>              jr, jc, at;          //!< local row, column and CSC slot of each entry
+      BASE_KINSOL::Sparsity            sp;
+    };
+    std::vector<t_Level>               lev;      //!< the levels in order; empty: solved as one system
+    size_t                             nblk = 0; //!< diagonal blocks of the block lower-triangular form
+    std::string                        whyMono;  //!< why the system has no levels, when it was asked to
     std::vector<FFVar>                 hid;      //!< hidden levels, for DIAGNOSIS only -- never rows of the system
     std::vector<double>                dHid;
     size_t                             nLft = 0; //!< left-state placeholders in dVar, after the derivatives
@@ -355,6 +372,27 @@ class BASE_DE
     const
     { return false; }
 
+  //! @brief Whether the consistent-initialisation systems are solved by their block lower-triangular form (the
+  //! consumer's INITIAL.DECOMPOSITION = BLOCK_TRIANGULAR) rather than as one system.  A hook, as _ic_knobs.
+  virtual bool _ic_block_triangular
+    ()
+    const
+    { return false; }
+
+  //! @brief _ic_block_triangular(), or CRONOS_IC_DECOMPOSITION = BLOCK_TRIANGULAR | MONOLITHIC when set (a corpus
+  //! sweep without editing the drivers).  Read at setup, where the decomposition is built, and at each solve.
+  bool _ic_decompose
+    ()
+    const
+    {
+      if( char const* e = std::getenv( "CRONOS_IC_DECOMPOSITION" ) ){
+        std::string const v( e );
+        if( v == "BLOCK_TRIANGULAR" ) return true;
+        if( v == "MONOLITHIC" ) return false;
+      }
+      return _ic_block_triangular();
+    }
+
   //! @brief Whether to take the explicit fast path where every INITIAL row pins one state linearly with
   //! no derivative.  There the divided form is exact and a Newton iteration buys nothing, so this is on
   //! by default; a consumer exposes it so the solve can be forced for comparison.
@@ -537,6 +575,16 @@ class BASE_DE
     { return _icStart.row; }
 
   //! @brief Its unknowns: the states, then the state derivatives that appear in some row.
+  //! @brief The block lower-triangular form of the START system as setup built it (INITIAL.DECOMPOSITION =
+  //! BLOCK_TRIANGULAR): its diagonal blocks, its levels and its largest block; all 0 where none was built.
+  struct ICDecomposition { size_t blocks = 0, levels = 0, largest = 0, unknowns = 0; };
+  ICDecomposition ic_decomposition
+    ()
+    const
+    { ICDecomposition D;  D.blocks = _icStart.nblk;  D.levels = _icStart.lev.size();  D.unknowns = _icStart.unk.size();
+      for( auto const& L : _icStart.lev ) D.largest = std::max( D.largest, L.big );
+      return D; }
+
   std::vector<FFVar> const& ic_unknowns
     ()
     const
@@ -851,6 +899,20 @@ class BASE_DE
   //! @brief Bind @p S's parameters, constants, input placeholders and seed for an evaluation at @p tau.
   void _ic_bind
     ( t_ICSys& S, double const tau, std::vector<double> const& par );
+
+  //! @brief The block lower-triangular form of @p S, at setup: its diagonal blocks (FFBLOCK::block_triangular, HSL
+  //! MC21+MC13 or SuiteSparse BTF), grouped into LEVELS -- a block's level is one more than the highest level of a
+  //! block it reads -- each with its rows, its unknowns, its share of the Jacobian and their subgraphs.  A
+  //! structurally singular system keeps no levels (it is solved as one, as before), the reason in whyMono.
+  void _decompose_ic
+    ( t_ICSys& S );
+
+  //! @brief The level KINSOL is solving, for the level callbacks (as _icCur for the whole system).
+  t_ICSys::t_Level*                    _icLev = nullptr;
+  static void _ic_lscatter( BASE_DE* M, int const n, double const* z );
+  static int _ic_lres( int const n, double const* z, double* f, void* user );
+  static int _ic_ljac( int const n, double const* z, double* J, void* user );
+  static int _ic_lspjac( int const n, double const* z, double* val, void* user );
 
   //! @brief Solve @p S at @p tau, with the time-varying inputs bound to their values there.
   BASE_KINSOL::Report _ic_solve
@@ -1840,8 +1902,69 @@ BASE_DE::_assemble_ic
   }
   S.dEval.assign( S.eval.size(), 0. );
   S.dVar.assign( _ic_dot0() + S.dotOf.size() + S.nLft, 0. );
+  S.lev.clear();  S.nblk = 0;  S.whyMono.clear();
+  if( _ic_decompose() ) _decompose_ic( S );                     // at setup: the solve only walks the levels
   S.ok = true;
   return true;
+}
+
+inline
+void
+BASE_DE::_decompose_ic
+( t_ICSys& S )
+{
+  size_t const n = S.unk.size(), nr = S.row.size();
+  if( !n || nr != n ) return;
+  std::vector< std::vector<int> > pat( n );                    // row -> the unknowns it reads (0-based)
+  for( size_t e = 0; e < S.nnz; ++e ) pat[ S.jrow[e] ].push_back( (int)S.jcol[e] );
+  for( auto& r : pat ){ std::sort( r.begin(), r.end() );  r.erase( std::unique( r.begin(), r.end() ), r.end() ); }
+  std::vector<int> IPERM( n ), IOR( n ), IB( n + 1 );  int NB = 0;
+  if( !FFBLOCK::block_triangular( (unsigned)n, pat, IPERM.data(), IOR.data(), IB.data(), NB ) || NB <= 0 ){
+    S.whyMono = "structurally singular (no transversal): solved as one system";
+    FFModel::_disp( 1 ) << "BASE_DE::setup ** consistent initialisation" << ( &S == &_icStart? "": " at a stop" ) << ": " << S.whyMono << "\n";
+    return; }
+  auto first = [&]( int b ){ return (size_t)( IB[b] - 1 ); };
+  auto last  = [&]( int b ){ return (size_t)( ( b + 1 < NB? IB[b+1]: (int)n + 1 ) - 1 ); };
+  // position p of the permuted system: unknown IOR[p]-1, row IPERM[IOR[p]-1]-1 (FFBLOCK's convention)
+  std::vector<int> blkOf( n, 0 ), lv( NB, 0 );
+  for( int b = 0; b < NB; ++b ) for( size_t p = first( b ); p < last( b ); ++p ) blkOf[ IOR[p] - 1 ] = b;
+  int nlev = 0;
+  for( int b = 0; b < NB; ++b ){
+    for( size_t p = first( b ); p < last( b ); ++p )
+      for( int c : pat[ IPERM[ IOR[p] - 1 ] - 1 ] ){ int const bc = blkOf[c];  if( bc != b ) lv[b] = std::max( lv[b], lv[bc] + 1 ); }
+    nlev = std::max( nlev, lv[b] + 1 );
+  }
+  S.nblk = NB;
+  S.lev.clear();  S.lev.resize( nlev );
+  for( int b = 0; b < NB; ++b ){
+    auto& L = S.lev[ lv[b] ];  ++L.nblk;  L.big = std::max( L.big, last( b ) - first( b ) );
+    for( size_t p = first( b ); p < last( b ); ++p ){ L.unk.push_back( IOR[p] - 1 );  L.row.push_back( IPERM[ IOR[p] - 1 ] - 1 ); }
+  }
+  std::vector<long> lrow( n, -1 ), lcol( n, -1 );
+  for( auto& L : S.lev ){
+    for( size_t i = 0; i < L.row.size(); ++i ){ lrow[ L.row[i] ] = i;  lcol[ L.unk[i] ] = i; }
+    for( size_t i : L.row ) L.evalF.push_back( S.row[i] );
+    L.evalJ = L.evalF;
+    for( size_t e = 0; e < S.nnz; ++e )
+      if( lrow[ S.jrow[e] ] >= 0 && lcol[ S.jcol[e] ] >= 0 ){       // within the level: the blocks' own entries
+        L.jr.push_back( lrow[ S.jrow[e] ] );  L.jc.push_back( lcol[ S.jcol[e] ] );  L.evalJ.push_back( S.eval[ nr + e ] ); }
+    L.dF.assign( L.evalF.size(), 0. );  L.dJ.assign( L.evalJ.size(), 0. );
+    L.sgF = S.dag->subgraph( L.evalF.size(), L.evalF.data() );
+    L.sgJ = S.dag->subgraph( L.evalJ.size(), L.evalJ.data() );
+    // CSC of the level's Jacobian, as the whole system's
+    size_t const m = L.unk.size(), ne = L.jr.size();
+    std::vector<size_t> ord( ne );  for( size_t e = 0; e < ne; ++e ) ord[e] = e;
+    std::sort( ord.begin(), ord.end(), [&]( size_t a, size_t b ){ return std::make_pair( L.jc[a], L.jr[a] ) < std::make_pair( L.jc[b], L.jr[b] ); } );
+    L.sp.colptr.assign( m + 1, 0 );  L.sp.rowidx.assign( ne, 0 );  L.at.assign( ne, 0 );
+    for( size_t k2 = 0; k2 < ne; ++k2 ){ size_t const e = ord[k2];  L.sp.rowidx[k2] = (sunindextype)L.jr[e];  L.at[e] = k2;  ++L.sp.colptr[ L.jc[e] + 1 ]; }
+    for( size_t c = 0; c < m; ++c ) L.sp.colptr[c+1] += L.sp.colptr[c];
+    L.sp.jac = &BASE_DE::_ic_lspjac;
+    for( size_t i = 0; i < L.row.size(); ++i ){ lrow[ L.row[i] ] = -1;  lcol[ L.unk[i] ] = -1; }
+  }
+  size_t big = 0;  for( auto const& L : S.lev ) big = std::max( big, L.big );
+  FFModel::_disp( 1 ) << "BASE_DE::setup ** consistent initialisation" << ( &S == &_icStart? "": " at a stop" ) << ": " << n
+                      << " unknowns, " << NB << " diagonal block(s) of the block-triangular form (largest " << big << ") in "
+                      << nlev << " level(s)\n";
 }
 
 inline
@@ -2185,7 +2308,48 @@ BASE_DE::_ic_solve
 
   _icLast = &S;
   _icCur = &S;
+  // INITIAL.DECOMPOSITION = BLOCK_TRIANGULAR: the levels of the block lower-triangular form built at setup, in order,
+  // each by its own Newton iteration with the levels before it fixed, then the whole system -- which polishes the
+  // point to the integrator's error weights where asked, and is the acceptance test of either way.  A level that
+  // fails is reported by name; nothing is retried as one system.
+  long itLev = 0;
+  BASE_KINSOL::Report RLworst;  RLworst.status = BASE_KINSOL::AT_ROOT;   // the worst outcome among the levels
+  if( !S.lev.empty() && _ic_decompose() ){
+    BASE_KINSOL::Knobs kl = k;  kl.RTOL = kl.ATOL = 0.;          // the polish is the whole system's
+    for( size_t l = 0; l < S.lev.size(); ++l ){
+      auto& L = S.lev[l];
+      std::vector<double> y( L.unk.size() );
+      for( size_t i = 0; i < y.size(); ++i ) y[i] = z[ L.unk[i] ];
+      _icLev = &L;
+      bool const sparse = kl.SPARSE && y.size() > 1;
+      BASE_KINSOL::Report const RL = BASE_KINSOL::solve( (int)y.size(), &BASE_DE::_ic_lres, &BASE_DE::_ic_ljac, this, y, kl,
+                                                         sparse? &L.sp: nullptr );
+      _icLev = nullptr;
+      for( size_t i = 0; i < y.size(); ++i ) z[ L.unk[i] ] = y[i];
+      itLev += RL.iterations;
+      if( RL.status == BASE_KINSOL::RANK_DEFICIENT || ( RL.status == BASE_KINSOL::OK && RLworst.status == BASE_KINSOL::AT_ROOT ) ) RLworst = RL;
+      if( RL.status == BASE_KINSOL::FAILED ){
+        std::ostringstream m;
+        m << "level " << l + 1 << " of " << S.lev.size() << " of the block-triangular form (" << L.nblk << " block(s), "
+          << L.unk.size() << " unknown(s):";
+        for( size_t i = 0; i < L.unk.size() && i < 8; ++i ) m << " " << S.unk[ L.unk[i] ].name();
+        if( L.unk.size() > 8 ) m << " ...";
+        m << "): " << RL.message;
+        _icCur = nullptr;
+        BASE_KINSOL::Report F = RL;  F.message = m.str();  F.iterations = itLev;
+        x.assign( _nx, 0. ); dx.assign( _nx, 0. );
+        for( size_t i = 0; i < _nx; ++i ) x[i] = z[i];
+        for( size_t d = 0; d < S.dotOf.size(); ++d ) dx[ S.dotOf[d] ] = z[_nx+d];
+        return F;
+      }
+    }
+  }
   R = BASE_KINSOL::solve( (int)z.size(), &BASE_DE::_ic_res, &BASE_DE::_ic_jac, this, z, k, &S.sp );
+  // the report is the solve's as a whole: a level that converged makes it converged although the whole system then
+  // starts at its root; a level that converged only linearly (a rank-deficient block) makes it rank-deficient
+  if( R.status == BASE_KINSOL::AT_ROOT && RLworst.status != BASE_KINSOL::AT_ROOT ){ R.status = RLworst.status;  R.message = RLworst.message; }
+  else if( R.status == BASE_KINSOL::OK && RLworst.status == BASE_KINSOL::RANK_DEFICIENT ){ R.status = RLworst.status;  R.message = RLworst.message; }
+  R.iterations += itLev;
   _icCur = nullptr;
 
   x.assign( _nx, 0. ); dx.assign( _nx, 0. );
@@ -2218,6 +2382,57 @@ BASE_DE::_ic_scatter
   t_ICSys& S = *M->_icCur;
   size_t const dot0 = M->_ic_dot0();
   for( int i = 0; i < n; ++i ) S.dVar[ i < (int)M->_nx? 1+i: dot0 + ( i - M->_nx ) ] = z[i];
+}
+
+//! Scatter a LEVEL's iterate into the current system's value array (the unknowns of the level only).
+inline
+void
+BASE_DE::_ic_lscatter
+( BASE_DE* M, int const n, double const* z )
+{
+  t_ICSys& S = *M->_icCur;  auto const& L = *M->_icLev;
+  size_t const dot0 = M->_ic_dot0();
+  for( int i = 0; i < n; ++i ){ size_t const u = L.unk[i];  S.dVar[ u < M->_nx? 1+u: dot0 + ( u - M->_nx ) ] = z[i]; }
+}
+
+inline
+int
+BASE_DE::_ic_lres
+( int const n, double const* z, double* f, void* user )
+{
+  BASE_DE* M = static_cast<BASE_DE*>( user );
+  t_ICSys& S = *M->_icCur;  auto& L = *M->_icLev;
+  _ic_lscatter( M, n, z );
+  S.dag->eval( L.sgF, S.wrk, L.evalF.size(), L.evalF.data(), L.dF.data(), S.all.size(), S.all.data(), S.dVar.data() );
+  for( int i = 0; i < n; ++i ) f[i] = L.dF[i];
+  return 0;
+}
+
+inline
+int
+BASE_DE::_ic_ljac
+( int const n, double const* z, double* J, void* user )
+{
+  BASE_DE* M = static_cast<BASE_DE*>( user );
+  t_ICSys& S = *M->_icCur;  auto& L = *M->_icLev;
+  _ic_lscatter( M, n, z );
+  S.dag->eval( L.sgJ, S.wrk, L.evalJ.size(), L.evalJ.data(), L.dJ.data(), S.all.size(), S.all.data(), S.dVar.data() );
+  for( int i = 0; i < n*n; ++i ) J[i] = 0.;
+  for( size_t e = 0; e < L.jr.size(); ++e ) J[ L.jr[e] + (size_t)n * L.jc[e] ] = L.dJ[ n + e ];
+  return 0;
+}
+
+inline
+int
+BASE_DE::_ic_lspjac
+( int const n, double const* z, double* val, void* user )
+{
+  BASE_DE* M = static_cast<BASE_DE*>( user );
+  t_ICSys& S = *M->_icCur;  auto& L = *M->_icLev;
+  _ic_lscatter( M, n, z );
+  S.dag->eval( L.sgJ, S.wrk, L.evalJ.size(), L.evalJ.data(), L.dJ.data(), S.all.size(), S.all.data(), S.dVar.data() );
+  for( size_t e = 0; e < L.jr.size(); ++e ) val[ L.at[e] ] = L.dJ[ n + e ];
+  return 0;
 }
 
 inline

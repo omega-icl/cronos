@@ -40,7 +40,7 @@
 //        it forms, t ~ 0.3, and the integration stops at t ~ 0.39;
 //   (R3) the adjoint of the SUBSTITUTED form: its backward integration stops (the declared form's completes, (E)).
 // USAGE  ./DAESLV_molburger_move [--repro]   or, one run:  --eps E --nel N --nnd n --tau T --smooth s --tf t --tol r
-//        [--x0 a] [--prescribed a] [--static] [--icxi] [--subst] [--divtau] [--deriv] [--speed] [--fixed] [--no-linesearch] [--dump] [--log]
+//        [--x0 a] [--prescribed a] [--static] [--icxi] [--subst] [--divtau] [--deriv] [--speed] [--fixed] [--no-linesearch] [--blocks] [--dump] [--log]
 #include <algorithm>
 #include <chrono>
 #include <cmath>
@@ -91,6 +91,7 @@ struct Par { double eps = 5e-2, tf = 0.5, tau = 1e-2, smooth = 0.05, tol = 1e-8,
                   weighted = false,   // the two rows of u written TIMES x_xi: what set_coordinate_map() writes
                   phys = false,       // the model declared in the PHYSICAL coordinate, the map x given (set_coordinate_map())
                   nols = false,       // plain Newton in the consistent initialisation (INITIAL.KIN.LINESEARCH off)
+                  blocks = false,     // the consistent initialisation by its block lower-triangular form (INITIAL.DECOMPOSITION)
                   dump = false,
                   log = false; };      // the solver's own account of the run, after it
 struct Res { bool setup = false, ok = false; std::string why; double err = 1., dxmin = 0., dxmax = 0., sec = 0.; size_t n = 0, steps = 0, back = 0;
@@ -166,6 +167,7 @@ static Res run( Par const& P )
   S.options.DISPLAY_LEVEL = P.log? 2: 0;  S.options.SOLVE.VERBOSE = 0;  S.options.SOLVE.NMAX = P.mode > 0? 20000: 5000;
   S.options.SOLVE.RTOL = S.options.SOLVE.ATOL = S.options.SOLVE.RTOLS = S.options.SOLVE.ATOLS = S.options.SOLVE.RTOLB = S.options.SOLVE.ATOLB = P.tol;
   if( P.nols ) S.options.INITIAL.KIN.LINESEARCH = false;
+  if( P.blocks ) S.options.INITIAL.DECOMPOSITION = BASE_IDAS::Options::t_Initial::BLOCK_TRIANGULAR;
   std::ostringstream os;  auto* old = std::cerr.rdbuf( os.rdbuf() );  auto* oldo = std::cout.rdbuf( os.rdbuf() );
   try{ R.setup = S.setup(); } catch( std::exception const& e ){ R.why = std::string( "setup threw: " ) + e.what(); }
   if( R.setup ){ R.n = S.nx();
@@ -207,7 +209,7 @@ int main( int argc, char** argv )
     if( a == "--eps" ) Q.eps = num(); else if( a == "--tf" ) Q.tf = num(); else if( a == "--tau" ) Q.tau = num(); else if( a == "--smooth" ) Q.smooth = num();
     else if( a == "--tol" ) Q.tol = num(); else if( a == "--nel" ) Q.nel = (size_t)num(); else if( a == "--nnd" ) Q.nnd = (size_t)num(); else if( a == "--prescribed" ) Q.prescribed = num();
     else if( a == "--x0" ) Q.x0 = num(); else if( a == "--static" ) Q.stat = true; else if( a == "--icxi" ) Q.icxi = true; else if( a == "--speed" ) Q.speed = true; else if( a == "--fixed" ) Q.fixed = true;
-    else if( a == "--weighted" ) Q.weighted = true; else if( a == "--phys" ) Q.phys = true; else if( a == "--subst" ) Q.subst = true; else if( a == "--divtau" ) Q.divtau = true; else if( a == "--deriv" ) Q.deriv = true; else if( a == "--no-linesearch" ) Q.nols = true; else if( a == "--dump" ) Q.dump = true; else if( a == "--log" ) Q.log = true;
+    else if( a == "--weighted" ) Q.weighted = true; else if( a == "--phys" ) Q.phys = true; else if( a == "--subst" ) Q.subst = true; else if( a == "--divtau" ) Q.divtau = true; else if( a == "--deriv" ) Q.deriv = true; else if( a == "--no-linesearch" ) Q.nols = true; else if( a == "--blocks" ) Q.blocks = true; else if( a == "--dump" ) Q.dump = true; else if( a == "--log" ) Q.log = true;
     else { std::printf( "unknown argument %s\n", a.c_str() ); return 2; } }
   if( one && Q.phys ){                                              // declared in x, against the rows written by hand times x_xi and as declared
     Par H = Q;  H.phys = false;  H.weighted = true;  Par D = H;  D.weighted = false;
@@ -284,7 +286,12 @@ int main( int argc, char** argv )
     check( R3.setup && !R3.ok && R3.why.find( "initial-condition solve" ) != std::string::npos && R3.why.find( "line search" ) != std::string::npos,
            "the declared form from a non-uniform mesh at tau = 1e-2: the initialisation's stall is refused by name (was integrated from)" );
     P3.nols = true;  Res const R4 = run( P3 );  line( "... with plain Newton (INITIAL.KIN.LINESEARCH off):", R4 );
-    check( R4.ok && !R4.back && R4.err < 1e-5, "... and integrates with the line search off: the exact solution to 1e-5", R4.err ); }
+    check( R4.ok && !R4.back && R4.err < 1e-5, "... and integrates with the line search off: the exact solution to 1e-5", R4.err );
+    // the same system by its block lower-triangular form (26 Nov 2026): 514 diagonal blocks in 8 levels; level by level,
+    // the line search on, it converges -- the rate rows are solved after the states they multiply
+    P3.nols = false;  P3.blocks = true;  Res const R5 = run( P3 );  line( "... by its block-triangular form (INITIAL.DECOMPOSITION), the line search on:", R5 );
+    double d5 = 9.;  if( R4.ok && R5.ok && R4.u.size() == R5.u.size() ){ d5 = 0.;  for( size_t k = 0; k < R4.u.size(); ++k ) d5 = std::max( d5, std::max( std::fabs( R4.u[k] - R5.u[k] ), std::fabs( R4.x[k] - R5.x[k] ) ) ); }
+    check( R5.ok && !R5.back && R5.err < 1e-5 && d5 < 1e-7, "... and level by level with the line search on: it converges, plain Newton's values to 1e-7", d5 ); }
 
   std::printf( "\n(G) the model declared in the physical coordinate, the map given (FFModel::set_coordinate_map): the library writes the rows of u\n" );
   { auto diff = []( Res const& a, Res const& b ){ double d = 9.;

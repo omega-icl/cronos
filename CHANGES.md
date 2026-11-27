@@ -22,6 +22,51 @@
   SuiteSparse BTF is found and linked (`-lbtf` in `makeoptions.mk`). `ffblock.hpp` is installed, and `test/BLOCK`
   is built and registered with CTest under `ENABLE_EXAMPLES`.
 
+### The consistent initialisation by its block lower-triangular form (ODESLV, DAESLV)
+
+* **`INITIAL.DECOMPOSITION`** (new, ODESLV and DAESLV): `MONOLITHIC` (the default: one Newton iteration on the whole
+  system, as before) or `BLOCK_TRIANGULAR`. The systems the integrators solve at the start, at a stop and at a
+  transition (`BASE_DE::_icStart`, `_icStop`, one per transition time; the method of lines' included) are decomposed
+  AT SETUP, where they are built: the block lower-triangular form of their Jacobian's pattern (`FFBLOCK::block_triangular`,
+  `ffblock.hpp`: HSL MC21+MC13 or SuiteSparse BTF), its diagonal blocks grouped in LEVELS -- a block's level is one
+  more than the highest level of a block it reads -- each level with its rows, its unknowns, its share of the Jacobian
+  (dense, or the CSC pattern under `INITIAL.KIN.SPARSE`) and their subgraphs. At each solve the levels are solved in
+  order, each by its own KINSOL iteration with the levels before it fixed; then the whole system, which polishes the
+  point to the integrator's error weights where asked and is the acceptance test either way. A level that fails is
+  reported with its place and its unknowns ("level 2 of 3 of the block-triangular form (1 block(s), 2 unknown(s): z y):
+  ..."); nothing is retried as one system. The report is the solve's as a whole: converged when a level iterated
+  (the whole system then starts at its root), rank-deficient when a level converged only linearly. A structurally
+  singular system keeps no levels and is solved as one (said
+  at display level 1, with the form of each system). `ic_sens` and `ic_adjoint` are unchanged: the same Jacobian at the
+  root. `ic_decomposition()` (C++ and Python) gives the start system's form. `CRONOS_IC_DECOMPOSITION =
+  BLOCK_TRIANGULAR | MONOLITHIC` overrides the option (a corpus sweep).
+* **Measured before it was built** (an instrument and a prototype, predictions stated first). The forms: under the
+  method of lines all or nearly all blocks are 1x1 -- DAESLV_mol's 5998 unknowns are 5998 blocks, DAESLV_molpsa 351
+  blocks of 369 (the largest 2) --; the moving mesh started at rest one block of 177 of 267 (s, W and u together);
+  the index-reduced pendulum 3 blocks of 5. The monolithic Newton iteration takes 1 to 3 iterations nearly everywhere
+  and a small share of a run (DAESLV_mol 0.2 s of 44 s), and KLU already orders by BTF inside a factorisation: the gain
+  is not speed. Found: the corpus's one stall -- DAESLV_molburger_move (F), the mesh started off uniform at tau 1e-2:
+  200 iterations under the line search, |F| = 40.7, refused by name -- converges level by level WITH the line search
+  (8 levels, 7 iterations in all, then 1 on the whole system) to plain Newton's values (3.8e-12): the rate rows are
+  solved after the states they multiply. Block by block (514 KINSOL solves) it converged too, in 352 iterations: the
+  levels are what makes the cost that of a few solves. Elsewhere the two agree within the corrector's tolerance (two
+  consistent points, not round-off: values at the integration tolerance).
+* **Sandbox sweep, ODESLV (34) and DAESLV (45 drivers), with and without `CRONOS_IC_DECOMPOSITION = BLOCK_TRIANGULAR`:**
+  without it, every output is the previous one (the decomposition is not built; the solve path is unchanged). With it,
+  every ODESLV driver is unchanged and the DAESLV ones agree within the integration tolerance, except four, by
+  design: DAESLV_molburger_move (F) (the stall it gates is solved), DAESLV_icblocks (its check that the default
+  builds nothing), DAESLV_test2 (the pendulum released horizontally is rank-deficient at its root BY CONSTRUCTION:
+  the singular blocks start at their root and are not factorised, so the diagnosis the monolithic iteration makes on
+  the way is not made -- the point is exact, not accurate to sqrt(FTOL) only), DAESLV_molsens (C) (a central
+  difference held to 1e-9 over solves whose consistent points differ by 1.7e-10 -- the corrector's polish -- with step
+  0.1; the forward and adjoint gradients are identical).
+* Gates: **DAESLV_icblocks** (new; 7 checks): the form of an index-1 DAE's start system (3 blocks in 3 levels),
+  the states, an output and its forward and adjoint gradients against the monolithic solve's across 3 stops and across
+  a transition; ODESLV with implicit initial rows; the default builds nothing; a failing level named. DAESLV_molburger_move
+  (F) +1, check_daeslv +3.
+* `base_de.hpp` includes `ffblock.hpp`: a driver of ODESLV or DAESLV links SuiteSparse BTF (in `LIB_SUITESPARSE` of
+  `makeoptions.mk` already) or the HSL routines under `CRONOS__WITH_HSL`.
+
 ### A moving mesh at rest at the start; initial rows attributed by a matching
 
 * **`MovingMesh::INITIAL`** (new): `DECLARED` (the default: the boundaries start at the declared ones, as before) or

@@ -175,9 +175,24 @@ bind_idas_options(PyOpt& c)
       "t0 by default, repairing a derivative that was never handed to IDAS; "
       "retired with its options.)");
   c_INITIAL.def(py::init<>());
+  py::enum_<mc::BASE_IDAS::Options::t_Initial::Decomposition>(
+      c_INITIAL, "Decomposition",
+      "How the consistent-initialisation systems -- at the start, at a stop, "
+      "at a transition -- are solved")
+      .value("MONOLITHIC", mc::BASE_IDAS::Options::t_Initial::MONOLITHIC,
+             "as one system, by one Newton iteration (the default)")
+      .value("BLOCK_TRIANGULAR",
+             mc::BASE_IDAS::Options::t_Initial::BLOCK_TRIANGULAR,
+             "by their block lower-triangular form, computed at setup: its "
+             "diagonal blocks grouped in")
+      .export_values();
   c_INITIAL.def_readwrite("KIN", &mc::BASE_IDAS::Options::t_Initial::KIN,
                           "the KINSOL corrector's own knobs, embedded rather "
                           "than a fourth options object");
+  c_INITIAL.def_readwrite(
+      "DECOMPOSITION", &mc::BASE_IDAS::Options::t_Initial::DECOMPOSITION,
+      "how the consistent-initialisation systems are solved (MONOLITHIC); read "
+      "at setup, where the decomposition is built");
   c.def_readwrite(
       "INITIAL", &mc::BASE_IDAS::Options::INITIAL,
       "Consistent initialisation: the KINSOL solve of the INITIAL rows "

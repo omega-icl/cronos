@@ -43,6 +43,17 @@ bind_odeslv_options(PyOpt& c)
       "jointly with the dynamics residual at t0 over (x, dx/dt). Same group, "
       "same knobs as DAESLV's.");
   c_INITIAL.def(py::init<>());
+  py::enum_<mc::ODESLV_CVODES::Options::t_Initial::Decomposition>(
+      c_INITIAL, "Decomposition",
+      "How the consistent-initialisation systems -- at the start, at a stop, "
+      "at a transition -- are solved")
+      .value("MONOLITHIC", mc::ODESLV_CVODES::Options::t_Initial::MONOLITHIC,
+             "as one system, by one Newton iteration (the default)")
+      .value("BLOCK_TRIANGULAR",
+             mc::ODESLV_CVODES::Options::t_Initial::BLOCK_TRIANGULAR,
+             "by their block lower-triangular form, computed at setup: its "
+             "diagonal blocks grouped in")
+      .export_values();
   c_INITIAL.def_readwrite("KIN", &mc::ODESLV_CVODES::Options::t_Initial::KIN,
                           "the KINSOL corrector's own knobs, embedded rather "
                           "than a third options object");
@@ -52,6 +63,10 @@ bind_odeslv_options(PyOpt& c)
       "skip the solve where every INITIAL row pins one state linearly with no "
       "derivative, the case in which the divided form is exact and a Newton "
       "iteration buys nothing (default: true)");
+  c_INITIAL.def_readwrite(
+      "DECOMPOSITION", &mc::ODESLV_CVODES::Options::t_Initial::DECOMPOSITION,
+      "how the consistent-initialisation systems are solved (MONOLITHIC); read "
+      "at setup, where the decomposition is built");
   c.def_readwrite(
       "INITIAL", &mc::ODESLV_CVODES::Options::INITIAL,
       "How the initial conditions are resolved. An ODE consumer has one too, "

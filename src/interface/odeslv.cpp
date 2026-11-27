@@ -244,6 +244,14 @@ Running gradient of each output with respect to the sensitivity directions,
 shape (nf, n, nsen); its value at t = 0 is the gradient.
 )doc");
 
+  // BASE_DE's, the SAME C++ type for both solvers: registered here, once (mc_odeslv runs first)
+  py::class_<mc::BASE_DE::ICDecomposition>(m, "ICDecomposition",
+                                           "The block lower-triangular form of a consistent-initialisation system.")
+      .def_readonly("blocks", &mc::BASE_DE::ICDecomposition::blocks, "diagonal blocks")
+      .def_readonly("levels", &mc::BASE_DE::ICDecomposition::levels, "levels: a block's level is one more than the "
+                    "highest level of a block it reads")
+      .def_readonly("largest", &mc::BASE_DE::ICDecomposition::largest, "unknowns of the largest block")
+      .def_readonly("unknowns", &mc::BASE_DE::ICDecomposition::unknowns, "unknowns of the system");
   py::class_<mc::BASE_CVODES::Stats>(pyODESLV, "Stats", R"doc(
 Statistics of an integration.
 )doc")
@@ -396,6 +404,11 @@ control).
       .def(
           "nf", [](S const& self) { return self.nf(); },
           "Number of output functions.")
+      .def(
+          "ic_decomposition", [](S const& self) { return self.ic_decomposition(); },
+          "The block lower-triangular form of the consistent-initialisation system at the start, as setup built it "
+          "(options.INITIAL.DECOMPOSITION = BLOCK_TRIANGULAR): ``blocks``, ``levels``, ``largest`` and ``unknowns``; "
+          "all 0 where none was built.")
       .def(
           "nx", [](S const& self) { return self.nx(); }, "Number of states.")
       .def(

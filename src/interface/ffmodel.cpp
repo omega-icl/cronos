@@ -776,6 +776,61 @@ tau : float
           { self.add_transition(l, r); }, py::arg("left"), py::arg("right"),
           "Scalar form of the one-sided ``add_transition``.")
       .def(
+          "set_state_bounds", [](M& self, mc::FFVar const& x, double lo, double up)
+          { self.set_state_bounds(x, lo, up); }, py::arg("state"), py::arg("lo"), py::arg("up"), R"doc(
+BOUNDS of a state: an enclosure the model asserts for it over its whole domain,
+``[lo, up]`` -- either may be infinite; no bounds by default. For a state
+distributed in space they hold at every point. Used by the initialisation, stop
+and transition solves of ODESLV and DAESLV under
+``options.INITIAL.DECOMPOSITION = BLOCK_TRIANGULAR`` (a scalar block that is
+not affine in its unknown is solved within its bounds: a sign change across
+them brackets the root, the root inside them is the one taken), by
+``options.INITIAL.CHECK_BOUNDS`` (a solution outside its bounds is a failure
+that names it), and by a set-valued solver as its a priori enclosure. The
+integrators do not enforce them along a trajectory.
+
+Parameters
+----------
+state : FFVar or list of FFVar
+    The state, or several states.
+lo, up : float or list of float
+    The bounds; with several states, the same for all (floats) or one pair
+    each (lists).
+)doc")
+      .def(
+          "set_state_bounds", [](M& self, std::vector<mc::FFVar> const& x, double lo, double up)
+          { self.set_state_bounds(x, lo, up); }, py::arg("states"), py::arg("lo"), py::arg("up"),
+          "The same bounds for several states.")
+      .def(
+          "set_state_bounds",
+          [](M& self, std::vector<mc::FFVar> const& x, std::vector<double> const& lo, std::vector<double> const& up)
+          { self.set_state_bounds(x, lo, up); }, py::arg("states"), py::arg("lo"), py::arg("up"),
+          "Bounds for several states, one pair each.")
+      .def(
+          "set_rate_bounds", [](M& self, mc::FFVar const& x, double lo, double up)
+          { self.set_rate_bounds(x, lo, up); }, py::arg("state"), py::arg("lo"), py::arg("up"),
+          "BOUNDS of the RATE of a state -- its derivative along the evolution direction: as ``set_state_bounds``, "
+          "for the rate unknowns of the initialisation, stop and transition systems.")
+      .def(
+          "set_rate_bounds", [](M& self, std::vector<mc::FFVar> const& x, double lo, double up)
+          { self.set_rate_bounds(x, lo, up); }, py::arg("states"), py::arg("lo"), py::arg("up"),
+          "The same rate bounds for several states.")
+      .def(
+          "set_rate_bounds",
+          [](M& self, std::vector<mc::FFVar> const& x, std::vector<double> const& lo, std::vector<double> const& up)
+          { self.set_rate_bounds(x, lo, up); }, py::arg("states"), py::arg("lo"), py::arg("up"),
+          "Rate bounds for several states, one pair each.")
+      .def(
+          "state_bounds", [](M const& self, mc::FFVar const& x) { return self.state_bounds(x); }, py::arg("state"),
+          "The bounds ``(lo, up)`` of a state: ``(-inf, inf)`` where none were set.")
+      .def(
+          "rate_bounds", [](M const& self, mc::FFVar const& x) { return self.rate_bounds(x); }, py::arg("state"),
+          "The bounds ``(lo, up)`` of the rate of a state: ``(-inf, inf)`` where none were set.")
+      .def(
+          "reset_state_bounds", [](M& self) { self.reset_state_bounds(); }, "Remove every bound of a state.")
+      .def(
+          "reset_rate_bounds", [](M& self) { self.reset_rate_bounds(); }, "Remove every bound of a rate.")
+      .def(
           "update_ref", [](M& self, mc::FFVar const& v, double val)
           { self.update_ref(v, val); }, py::arg("var"), py::arg("ref"),
           "Set the reference value of a state or input.")

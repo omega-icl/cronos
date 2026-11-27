@@ -557,6 +557,13 @@ public:
     ( std::vector<size_t>& jac_ptr, std::vector<size_t>& jac_col )
     const;
 
+  //! @brief The entries of jacobian_pattern() a row is NOT linear in (CSR, a subset of it): the dependency analysis
+  //! of the collocated system typed them other than linear.  An entry of the pattern not listed here is a constant
+  //! -- the row is affine in that unknown with a constant coefficient (FFMOLRES tells FFInv so).
+  void jacobian_nonlinear_pattern
+    ( std::vector<size_t>& jac_ptr, std::vector<size_t>& jac_col )
+    const;
+
 protected:
 
   t_Peel                _peel;      //!< the peel along t (working model)
@@ -646,6 +653,7 @@ protected:
   std::vector<size_t>   _nsRow;      //!< full row -> reduced row (npos: a dropped constraint row)
   std::vector<double>   _nsX, _nsR;  //!< work: the full state and residual
   std::vector< std::vector<size_t> > _jacPatternRed, _jacPatternFctRed;   //!< the patterns over the reduced columns (+ inputs)
+  std::vector< std::vector<size_t> > _jacNonlinRed;                       //!< _jacNonlinEqn over the reduced rows and columns
   size_t n_reduced() const { return _nsActive? _nsN: _nCollVar; }
   double const* _expand( double const* y )
     { if( !_nsActive ) return y;  _nsX.assign( _nCollVar, 0. );
@@ -1135,6 +1143,7 @@ OCFEMOL::_eliminate_multipliers
     red.assign( acc.size(), {} );  for( size_t r = 0; r < acc.size(); ++r ) red[r].assign( acc[r].begin(), acc[r].end() ); };
   contract_pattern( _jacPatternEqn, _jacPatternRed, true );
   contract_pattern( _jacPatternFct, _jacPatternFctRed, false );
+  contract_pattern( _jacNonlinEqn, _jacNonlinRed, true );          // a merged row or column is nonlinear where a part of it is
   _shape.n_states = _nsN;  _shape.n_rows = _nsM;  _shape.n_tau = _nsTau;
   _shape.n_diff_cols = 0;  for( bool b : _colDiff ) _shape.n_diff_cols += b;
   _shape.n_alg_rows = 0;   for( bool b : _rowAlg )  _shape.n_alg_rows  += b;
@@ -1153,6 +1162,19 @@ const
   jac_ptr.assign( 1, 0 ); jac_col.clear();
   for( size_t r = 0; r < pat.size(); ++r ){
     for( size_t c : pat[r] ) if( c < nred ) jac_col.push_back( c );   // the xc columns only
+    jac_ptr.push_back( jac_col.size() );
+  }
+}
+
+inline void
+OCFEMOL::jacobian_nonlinear_pattern
+( std::vector<size_t>& jac_ptr, std::vector<size_t>& jac_col )
+const
+{
+  auto const& pat = _nsActive? _jacNonlinRed: _jacNonlinEqn;  size_t const nred = n_reduced();
+  jac_ptr.assign( 1, 0 ); jac_col.clear();
+  for( size_t r = 0; r < pat.size(); ++r ){
+    for( size_t c : pat[r] ) if( c < nred ) jac_col.push_back( c );
     jac_ptr.push_back( jac_col.size() );
   }
 }

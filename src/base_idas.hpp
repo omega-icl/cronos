@@ -202,6 +202,9 @@ public:
       //! @brief how the consistent-initialisation systems are solved (MONOLITHIC); read at setup, where the
       //! decomposition is built
       Decomposition DECOMPOSITION = MONOLITHIC;
+      //! @brief whether a solution of an initialisation, stop or transition system outside the bounds the model
+      //! asserts (set_state_bounds, set_rate_bounds) is a failure, naming the state or the rate (default: false)
+      bool CHECK_BOUNDS = false;
     } INITIAL;
 
     //! @brief Output options, mirroring ODESLV_CVODES::Options::t_Output.

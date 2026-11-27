@@ -837,7 +837,7 @@ ODESLV_BASE::_IC_D_STA
     // only driver with implicit initial rows declares no parameters.
     for( size_t j = 0; j < _np; ++j ) par[j] = _Dp[j];
     BASE_KINSOL::Report const R = BASE_DE::solve_ic( xv, dxv, _ic_knobs(), par );
-    if( R.status == BASE_KINSOL::FAILED ) return false;
+    if( R.status == BASE_KINSOL::FAILED ){ std::cerr << "ODESLV ** at the initial time: " << R.message << std::endl;  return false; }
     // A rank-deficient root is a DIAGNOSIS, not a failure: the iterate is accurate only to sqrt(FTOL)
     // there, so say which it is rather than returning it as if it were converged, exactly as DAESLV does
     // at its own stops.  Dropping it here was an asymmetry between the two consumers of one solve.
@@ -852,6 +852,9 @@ ODESLV_BASE::_IC_D_STA
   }
   _dICSens.clear();  _dICSensDot.clear();       // explicit: the divided form is exact, leave FSA alone
   _dag->eval( _nx, _pIC, (double*)x, _np+1, _pVAR+_nx, _DVAR+_nx );
+  if( _ic_check_bounds() ){                                         // INITIAL.CHECK_BOUNDS, where the states are evaluated
+    std::string const why = _ic_state_violation( (double const*)x, t );
+    if( !why.empty() ){ std::cerr << "ODESLV ** at the initial time: " << why << std::endl;  return false; } }
   return true;
 }
 

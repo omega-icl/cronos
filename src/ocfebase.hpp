@@ -5464,6 +5464,10 @@ protected:
   //! @brief Cached row-wise sparsity pattern of the output-function Jacobian. Columns are stacked as [collocated states, collocated inputs]. Thus columns 0.._nCollVar-1 correspond to state coefficients and columns _nCollVar.._nCollVar+_nCollInp-1 correspond to input coefficients.
   std::vector< std::vector<size_t> > _jacPatternFct;
 
+  //! @brief Per row of the equation Jacobian, the columns (as in _jacPatternEqn, sorted) the row is NOT linear in:
+  //! FFDep typed the dependence other than L.  An entry of the pattern that is not listed is a constant.
+  std::vector< std::vector<size_t> > _jacNonlinEqn;
+
   //! @brief Per-row linearity flags derived from FFDep.
   std::vector<bool>                  _jacLinearEqn;
   std::vector<bool>                  _jacLinearFct;
@@ -18885,6 +18889,7 @@ OCFEBASE::_build_jacobian_pattern
   _jacReady = false;
   _jacPatternEqn.clear();
   _jacPatternFct.clear();
+  _jacNonlinEqn.clear();
   _jacLinearEqn.clear();
   _jacLinearFct.clear();
   _jacColor.clear();
@@ -18922,8 +18927,9 @@ OCFEBASE::_build_jacobian_pattern
 
     auto fill = [&]( std::vector<FFDep> const& dep_rows,
                      std::vector<std::vector<size_t>>& pat,
-                     std::vector<bool>& lin )
+                     std::vector<bool>& lin, std::vector<std::vector<size_t>>* nonlin )
     {
+      if( nonlin ) nonlin->assign( dep_rows.size(), std::vector<size_t>() );
       for( size_t k = 0; k < dep_rows.size(); ++k ){
         auto const& dep = dep_rows[k].dep();
         pat[k].reserve( dep.size() );
@@ -18931,8 +18937,10 @@ OCFEBASE::_build_jacobian_pattern
         for( auto const& kv : dep ){
           if( kv.first >= 0 && static_cast<size_t>( kv.first ) < ncol )
             pat[k].push_back( static_cast<size_t>( kv.first ) );
-          if( kv.second != FFDep::L ) islin = false;
+          if( kv.second != FFDep::L ){ islin = false;
+            if( nonlin && kv.first >= 0 && static_cast<size_t>( kv.first ) < ncol ) (*nonlin)[k].push_back( static_cast<size_t>( kv.first ) ); }
         }
+        if( nonlin ) std::sort( (*nonlin)[k].begin(), (*nonlin)[k].end() );
         // FFDep::dep() is ordered by column, but keep this robust if FFDep's
         // internal container changes in the future.
         std::sort( pat[k].begin(), pat[k].end() );
@@ -18940,8 +18948,8 @@ OCFEBASE::_build_jacobian_pattern
         lin[k] = islin;
       }
     };
-    fill( eqn_dep, _jacPatternEqn, _jacLinearEqn );
-    fill( fct_dep, _jacPatternFct, _jacLinearFct );
+    fill( eqn_dep, _jacPatternEqn, _jacLinearEqn, &_jacNonlinEqn );
+    fill( fct_dep, _jacPatternFct, _jacLinearFct, nullptr );
 
     if( _jacPatternEqn.size() != _nCollEqn || _jacPatternFct.size() != _nCollFct )
       throw Exceptions( Exceptions::INTERNAL );

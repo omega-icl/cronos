@@ -254,6 +254,44 @@ public:
     override
     { return options.INITIAL.DECOMPOSITION == BASE_IDAS::Options::t_Initial::BLOCK_TRIANGULAR; }
 
+  //! @brief A working state in a message: under the method of lines, the field and the node the unknown is
+  //! ("u(x = 0.25)"), or the unknown itself where it is no field's (a multiplier).  A node two elements share holds
+  //! one unknown of each: the working name tells them apart ("u(x = 0.5; xc_12)").
+  std::string _ic_state_name
+    ( size_t const i )
+    const
+    override
+    {
+      std::string const nm = BASE_DE::_ic_state_name( i );
+      if( !_mol ) return nm;
+      for( size_t c = 0; c < _molXc.size(); ++c ){
+        if( _molXc[c].name() != nm ) continue;
+        FFVar fld;  double ref = 0.;
+        if( !_mol->column_field( c, fld, ref ) ) return nm;
+        auto const& cols = _mol->field_columns( fld );  auto const& nodes = _mol->field_nodes( fld );
+        std::ostringstream os;  os << fld.name();
+        for( size_t j = 0; j < cols.size() && j < nodes.size(); ++j ){
+          if( cols[j] != c ) continue;
+          // the node as it is written; another node of the field written the same is the other side of an element boundary
+          auto at = [&]( size_t const k ){ std::ostringstream on;
+            for( size_t d = 0; d < nodes[k].size(); ++d ) on << ( d? ", ": "" ) << nodes[k][d].first.name() << " = " << nodes[k][d].second;
+            return on.str(); };
+          std::string const here = at( j );  bool shared = false;
+          for( size_t k = 0; k < cols.size() && k < nodes.size() && !shared; ++k ) shared = k != j && at( k ) == here;
+          os << "(" << here;  if( shared ) os << "; " << nm;  os << ")";
+          break; }
+        return os.str();
+      }
+      return nm;
+    }
+
+  //! @brief Whether a solution outside its bounds is a failure; see BASE_DE's hook.
+  bool _ic_check_bounds
+    ()
+    const
+    override
+    { return options.INITIAL.CHECK_BOUNDS; }
+
   //! @brief The IC knobs, from this solver's INITIAL group.
   BASE_KINSOL::Knobs _ic_knobs
     ()

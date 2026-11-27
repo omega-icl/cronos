@@ -226,6 +226,9 @@ public:
       //! @brief how the consistent-initialisation systems are solved (MONOLITHIC); read at setup, where the
       //! decomposition is built
       Decomposition DECOMPOSITION = MONOLITHIC;
+      //! @brief whether a solution of an initialisation, stop or transition system outside the bounds the model
+      //! asserts (set_state_bounds, set_rate_bounds) is a failure, naming the state or the rate (default: false)
+      bool CHECK_BOUNDS = false;
     } INITIAL;
    };
 
@@ -245,6 +248,13 @@ public:
     const
     override
     { return options.INITIAL.DECOMPOSITION == Options::t_Initial::BLOCK_TRIANGULAR; }
+
+  //! @brief Whether a solution outside its bounds is a failure; see BASE_DE's hook.
+  bool _ic_check_bounds
+    ()
+    const
+    override
+    { return options.INITIAL.CHECK_BOUNDS; }
 
   //! @brief Whether the explicit fast path may be taken; see BASE_DE's hook.
   bool _ic_bypass_explicit

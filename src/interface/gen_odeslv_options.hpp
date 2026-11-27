@@ -67,6 +67,12 @@ bind_odeslv_options(PyOpt& c)
       "DECOMPOSITION", &mc::ODESLV_CVODES::Options::t_Initial::DECOMPOSITION,
       "how the consistent-initialisation systems are solved (MONOLITHIC); read "
       "at setup, where the decomposition is built");
+  c_INITIAL.def_readwrite(
+      "CHECK_BOUNDS", &mc::ODESLV_CVODES::Options::t_Initial::CHECK_BOUNDS,
+      "whether a solution of an initialisation, stop or transition system "
+      "outside the bounds the model asserts (set_state_bounds, "
+      "set_rate_bounds) is a failure, naming the state or the rate (default: "
+      "false)");
   c.def_readwrite(
       "INITIAL", &mc::ODESLV_CVODES::Options::INITIAL,
       "How the initial conditions are resolved. An ODE consumer has one too, "

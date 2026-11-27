@@ -8,6 +8,7 @@
 
 #include <sstream>
 #include <stdexcept>
+#include "ffinv.hpp"
 #include "ocfemol.hpp"
 
 namespace mc
@@ -135,6 +136,8 @@ public:
         return eval( nRes, static_cast<FFVar*>(vRes), nVar, static_cast<FFVar const*>(vVar), mVar );
       else if( mc::same_type( idU, typeid( FFDep ) ) )
         return eval( nRes, static_cast<FFDep*>(vRes), nVar, static_cast<FFDep const*>(vVar), mVar );
+      else if( mc::same_type( idU, typeid( FFInv ) ) )
+        return eval( nRes, static_cast<FFInv*>(vRes), nVar, static_cast<FFInv const*>(vVar), mVar );
       else if( mc::same_type( idU, typeid( double ) ) )
         return eval( nRes, static_cast<double*>(vRes), nVar, static_cast<double const*>(vVar), mVar );
       else if( mc::same_type( idU, typeid( FADType<double> ) ) )
@@ -148,6 +151,14 @@ public:
     const;
   void eval
     ( unsigned const nRes, FADType<double>* vRes, unsigned const nVar, FADType<double> const* vVar, unsigned const* mVar )
+    const;
+  //! @brief The invertible structure (FFInv): a residual row is LINEAR (L) in an unknown the collocated system's
+  //! dependency analysis typed linear -- a constant coefficient -- and UNDETERMINED (U) in every other unknown it
+  //! reads, in the input slots and in t.  Sound, not sharp: a coefficient that depends on other unknowns (FFInv's S)
+  //! is not told apart from a nonlinear dependence, which needs the collocation evaluated in FFInv arithmetic.  The
+  //! outputs' operation types every dependence U.
+  void eval
+    ( unsigned const nRes, FFInv* vRes, unsigned const nVar, FFInv const* vVar, unsigned const* mVar )
     const;
   void eval
     ( unsigned const nRes, FFDep* vRes, unsigned const nVar, FFDep const* vVar, unsigned const* mVar )
@@ -358,6 +369,27 @@ const
 
 inline void
 FFMOLRES::eval
+( unsigned const nRes, FFInv* vRes, unsigned const nVar, FFInv const* vVar, unsigned const* mVar )
+const
+{
+  (void)mVar;
+  if( !_pMOL || nVar != _nSta + _nInp || nRes != _nRow ) throw std::runtime_error( "FFMOLRES::eval FFInv ** size mismatch\n" );
+  std::vector<size_t> ptr, col, pu, cu, pn, cn;  molop::pattern_x( _pMOL, _kind, ptr, col );  molop::pattern_u( _pMOL, _kind, pu, cu );
+  if( _kind == RESIDUAL ) _pMOL->jacobian_nonlinear_pattern( pn, cn );
+  for( unsigned k = 0; k < nRes; ++k ){
+    vRes[k] = FFInv();
+    size_t n0 = _kind == RESIDUAL? pn[k]: 0, n1 = _kind == RESIDUAL? pn[k+1]: 0;
+    for( size_t j = ptr[k]; j < ptr[k+1]; ++j ){
+      bool const lin = _kind == RESIDUAL && !std::binary_search( cn.begin() + n0, cn.begin() + n1, col[j] );
+      vRes[k].combine( FFInv::copy( vVar[col[j]], lin? FFInv::TYPE::L: FFInv::TYPE::U ), FFInv::TYPE::L );
+    }
+    for( size_t j = pu[k]; j < pu[k+1]; ++j ) vRes[k].combine( FFInv::copy( vVar[ _nSta + cu[j] ], FFInv::TYPE::U ), FFInv::TYPE::L );
+    vRes[k].combine( FFInv::copy( vVar[ _nSta + _pMOL->time_slot() ], FFInv::TYPE::U ), FFInv::TYPE::L );
+  }
+}
+
+inline void
+FFMOLRES::eval
 ( unsigned const nRes, FFDep* vRes, unsigned const nVar, FFDep const* vVar, unsigned const* mVar )
 const
 {
@@ -493,7 +525,13 @@ declare_semidiscrete
   FFVar fld;  double ref = 0.;
   for( size_t i = 0; i < D.n_states; ++i ){
     M.add_state( xc[i], {t} );
-    M.update_ref( xc[i], mol.column_field( i, fld, ref )? ref: 0. );
+    bool const owned = mol.column_field( i, fld, ref );
+    M.update_ref( xc[i], owned? ref: 0. );
+    if( !owned ) continue;                                         // a multiplier: no field, no bounds
+    // the bounds of a field hold at each of its nodes, and those of its rate
+    auto const bs = mol.state_bounds( fld ), br = mol.rate_bounds( fld );
+    if( std::isfinite( bs.first ) || std::isfinite( bs.second ) ) M.set_state_bounds( xc[i], bs.first, bs.second );
+    if( std::isfinite( br.first ) || std::isfinite( br.second ) ) M.set_rate_bounds( xc[i], br.first, br.second );
   }
 
   // the collocated input vector: t in its slot; each slot of a time-invariant input a PARAMETER of the integrator,

@@ -1187,6 +1187,8 @@ protected:
     std::map<FFVar,double,lt_FFVar>    _classDomRefUsr;  //!< reference coordinates of domains
     std::map<FFVar,t_Fun,lt_FFVar>     _classVarRefFunUsr;  //!< reference functions of states
     std::map<FFVar,t_Fun,lt_FFVar>     _classInpRefFunUsr;  //!< reference functions of inputs
+    std::map<FFVar,std::pair<double,double>,lt_FFVar> _classVarBndUsr;   //!< bounds of states (set_state_bounds); absent: none
+    std::map<FFVar,std::pair<double,double>,lt_FFVar> _classRateBndUsr;  //!< bounds of the rates of states (set_rate_bounds)
 
 
     //! @brief Clear the declared model; the user-DAG pointer is kept.
@@ -1208,6 +1210,8 @@ protected:
       _classDomRefUsr.clear();
       _classVarRefFunUsr.clear();
       _classInpRefFunUsr.clear();
+      _classVarBndUsr.clear();
+      _classRateBndUsr.clear();
       _evolution_dom_userUsr = false;
       _evolution_dom_setUsr  = false;
     }
@@ -2290,7 +2294,8 @@ public:
       for( FFVar const& r : M.rows )
         for( auto it = _usr._mEqnUsr.begin(); it != _usr._mEqnUsr.end(); ++it )
           if( it->var.dag() && it->var.id() == r.id() ){ _usr._mEqnUsr.erase( it );  break; }
-      for( FFVar const& v : M.states ){ _usr._mVarUsr.erase( v );  _usr._classVarRefUsr.erase( v );  _usr._classVarRefFunUsr.erase( v ); }
+      for( FFVar const& v : M.states ){ _usr._mVarUsr.erase( v );  _usr._classVarRefUsr.erase( v );  _usr._classVarRefFunUsr.erase( v );
+                                        _usr._classVarBndUsr.erase( v );  _usr._classRateBndUsr.erase( v ); }
       if( M.wrote_map ) _usr._mMoveUsr.erase( x );
       M.rows.clear();  M.states.clear();  M.wrote_map = false;
     }
@@ -2641,7 +2646,69 @@ public:
     ( FFVar const& var )
     const;
 
+  //! @brief BOUNDS of a state: an enclosure the model asserts for it over its whole domain -- [ @p lo, @p up ],
+  //! either infinite where it has none (the default: no bounds).  For a state distributed in space they hold at
+  //! every point (every node under the method of lines).  What uses them: the initialisation, stop and transition
+  //! solves of ODESLV and DAESLV by their block lower-triangular form (INITIAL.DECOMPOSITION) -- a scalar block
+  //! that is not affine in its unknown is solved within its bounds: a sign change across them brackets the root,
+  //! the root inside them is the one taken, no iterate leaves them; INITIAL.CHECK_BOUNDS, which makes a solution
+  //! outside its bounds a failure that names it; a set-valued solver, as its a priori enclosure.  The integrators
+  //! do not enforce them along a trajectory.  An auxiliary the library mints has none.  Invalidates setup.
+  //! @throw Exceptions::INDEX if @p x is not a declared state, or if lo > up
+  void set_state_bounds
+    ( FFVar const& x, double const lo, double const up )
+    { _set_bounds( _usr._classVarBndUsr, x, lo, up ); }
+  //! @brief The same bounds for several states.
+  void set_state_bounds
+    ( std::vector<FFVar> const& vx, double const lo, double const up )
+    { for( FFVar const& x : vx ) _set_bounds( _usr._classVarBndUsr, x, lo, up ); }
+  //! @brief Bounds for several states, one pair each.
+  void set_state_bounds
+    ( std::vector<FFVar> const& vx, std::vector<double> const& lo, std::vector<double> const& up )
+    { if( lo.size() != vx.size() || up.size() != vx.size() ) throw Exceptions( Exceptions::INDEX );
+      for( size_t i = 0; i < vx.size(); ++i ) _set_bounds( _usr._classVarBndUsr, vx[i], lo[i], up[i] ); }
+
+  //! @brief BOUNDS of the RATE of a state -- its derivative along the evolution direction: as set_state_bounds, for
+  //! the rate unknowns of the initialisation, stop and transition systems (and of a set-valued solver).
+  void set_rate_bounds
+    ( FFVar const& x, double const lo, double const up )
+    { _set_bounds( _usr._classRateBndUsr, x, lo, up ); }
+  void set_rate_bounds
+    ( std::vector<FFVar> const& vx, double const lo, double const up )
+    { for( FFVar const& x : vx ) _set_bounds( _usr._classRateBndUsr, x, lo, up ); }
+  void set_rate_bounds
+    ( std::vector<FFVar> const& vx, std::vector<double> const& lo, std::vector<double> const& up )
+    { if( lo.size() != vx.size() || up.size() != vx.size() ) throw Exceptions( Exceptions::INDEX );
+      for( size_t i = 0; i < vx.size(); ++i ) _set_bounds( _usr._classRateBndUsr, vx[i], lo[i], up[i] ); }
+
+  //! @brief The bounds of state @p x, of its rate: ( -inf, +inf ) where none were set.  Looked up in the working
+  //! model then the declared one after setup(), in the reverse order before (as ref()).
+  std::pair<double,double> state_bounds( FFVar const& x ) const { return _get_bounds( _classVarBnd, _usr._classVarBndUsr, x ); }
+  std::pair<double,double> rate_bounds( FFVar const& x ) const { return _get_bounds( _classRateBnd, _usr._classRateBndUsr, x ); }
+
+  //! @brief Remove every bound of a state, of a rate.  Invalidates setup.
+  void reset_state_bounds(){ _usr._classVarBndUsr.clear();  _issetup = false; }
+  void reset_rate_bounds(){ _usr._classRateBndUsr.clear();  _issetup = false; }
+
 protected:
+
+  void _set_bounds
+    ( std::map<FFVar,std::pair<double,double>,lt_FFVar>& bnd, FFVar const& x, double const lo, double const up )
+    {
+      if( !( lo <= up ) ) throw Exceptions( Exceptions::INDEX );
+      for( auto const& [v, dom] : _usr._mVarUsr ){ (void)dom;
+        if( v.id() != x.id() ) continue;
+        bnd[v] = { lo, up };  _issetup = false;  return; }
+      throw Exceptions( Exceptions::INDEX );
+    }
+  std::pair<double,double> _get_bounds
+    ( std::map<FFVar,std::pair<double,double>,lt_FFVar> const& wrk, std::map<FFVar,std::pair<double,double>,lt_FFVar> const& usr, FFVar const& x )
+    const
+    {
+      for( auto const* m : { _issetup? &wrk: &usr, _issetup? &usr: &wrk } )
+        for( auto const& [v, b] : *m ) if( v.id() == x.id() ) return b;
+      return { -std::numeric_limits<double>::infinity(), std::numeric_limits<double>::infinity() };
+    }
 
   //! @brief Append a point-output record to the declared outputs (sizes checked by the caller).
   size_t _append_output_point
@@ -2690,6 +2757,9 @@ protected:
 
   //! @brief Scalar references of inputs (working copy).
   std::map<FFVar,double,lt_FFVar>           _classInpRef;
+
+  //! @brief Bounds of states and of their rates (working copies; declared values are in _usr).
+  std::map<FFVar,std::pair<double,double>,lt_FFVar> _classVarBnd, _classRateBnd;
 
   //! @brief Reference coordinates of domains (working copy).
   std::map<FFVar,double,lt_FFVar>           _classDomRef;
@@ -4876,6 +4946,8 @@ FFModel::_reset_model
   _classDomRef.clear();
   _classVarRefFun.clear();
   _classInpRefFun.clear();
+  _classVarBnd.clear();
+  _classRateBnd.clear();
   _issetup    = false;
   _classified = false;
 }
@@ -5010,6 +5082,8 @@ FFModel::_deep_copy_model
   _classDomRef    = cmap( src._classDomRef );
   _classVarRefFun = cfun( src._classVarRefFun );
   _classInpRefFun = cfun( src._classInpRefFun );
+  _classVarBnd    = cmap( src._classVarBnd );
+  _classRateBnd   = cmap( src._classRateBnd );
   return true;
 }
 
@@ -11491,6 +11565,8 @@ FFModel::_copy_usr_to_local
     _evolution_dom_set  = false;
   }
 
+  _classVarBnd  = _copy( _usr._classVarBndUsr,  vAllVarsLoc, ndxAllVars );
+  _classRateBnd = _copy( _usr._classRateBndUsr, vAllVarsLoc, ndxAllVars );
   _classVarRef = _copy( _usr._classVarRefUsr, vAllVarsLoc, ndxAllVars );
   _classInpRef = _copy( _usr._classInpRefUsr, vAllVarsLoc, ndxAllVars );
   _classDomRef = _copy( _usr._classDomRefUsr, vAllVarsLoc, ndxAllVars );
@@ -11582,6 +11658,8 @@ FFModel::set_model
   _usr._evolution_dom_userUsr = src._usr._evolution_dom_userUsr;
   if( src._usr._evolution_dom_setUsr )
     _usr._evolution_dom_varUsr = _local( src._usr._evolution_dom_varUsr, rootsLoc, ndx );
+  _usr._classVarBndUsr  = _copy( src._usr._classVarBndUsr,  rootsLoc, ndx );
+  _usr._classRateBndUsr = _copy( src._usr._classRateBndUsr, rootsLoc, ndx );
   _usr._classVarRefUsr = _copy( src._usr._classVarRefUsr, rootsLoc, ndx );
   _usr._classInpRefUsr = _copy( src._usr._classInpRefUsr, rootsLoc, ndx );
   _usr._classDomRefUsr = _copy( src._usr._classDomRefUsr, rootsLoc, ndx );

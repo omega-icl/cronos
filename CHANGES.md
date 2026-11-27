@@ -60,6 +60,50 @@
   the way is not made -- the point is exact, not accurate to sqrt(FTOL) only), DAESLV_molsens (C) (a central
   difference held to 1e-9 over solves whose consistent points differ by 1.7e-10 -- the corrector's polish -- with step
   0.1; the forward and adjoint gradients are identical).
+
+### Scalar blocks without KINSOL; bounds of states and rates
+
+* **The scalar blocks of the block-triangular form are solved without KINSOL** (`INITIAL.DECOMPOSITION =
+  BLOCK_TRIANGULAR`). At setup each block of one unknown is classified by `FFInv` (the level's scalar unknowns the
+  only independents): a row AFFINE in its unknown -- linear, or linear with a coefficient that reads other unknowns
+  (types L and S) -- is solved by one Newton step, which is exact; any other by a safeguarded Newton iteration
+  WITHIN ITS BOUNDS. All the scalars of a level are evaluated together (one evaluation of their rows and diagonal
+  derivatives per sweep; under the method of lines that is one evaluation of the residual operation) and each
+  converges on its own. The safeguards: where the residual changes sign across finite bounds, or between two
+  iterates, the root is bracketed from then on -- a Newton step that leaves the bracket, or a step after which the
+  residual was not at least halved, is replaced by the middle of the bracket --; with no bracket a step that does
+  not reduce the residual is shortened, and no iterate leaves the bounds. KINSOL then solves the level's blocks of
+  two unknowns or more, and the whole system as before (the polish and the acceptance test). A failure names the
+  unknown ("level 2 of 2 of the block-triangular form, a scalar block: w = 3 (residual 5): it is at a bound, and the
+  step leaves its bounds"). `ic_decomposition()` gains `scalars` and `affine`.
+* **`FFMOLRES` evaluates in `FFInv` arithmetic** (it threw before): an entry the collocated system's dependency pass
+  typed linear is L (kept per entry at setup: `OCFEBASE::_jacNonlinEqn`, `OCFEMOL::jacobian_nonlinear_pattern`), any
+  other U. The collocation itself is not evaluated in `FFInv` arithmetic -- MC++'s `FFPartial`, `FFIntegral` and
+  `FFEval` dispatch on `OCVar<double>`, `OCVar<FAD>` and `OCVar<FFDep>` only -- so a row affine in its unknown with
+  a coefficient that reads other unknowns INSIDE the operation is left to the iteration, whose first step solves it.
+* **`FFModel::set_state_bounds`, `set_rate_bounds`** (new; C++ and Python): an enclosure `[lo, up]` the model asserts
+  for a state, for its rate along the evolution direction, either end infinite; none by default. Three forms each:
+  one state; several with the same bounds; several with a pair each. `state_bounds`, `rate_bounds` (the pair;
+  `(-inf, inf)` where none), `reset_state_bounds`, `reset_rate_bounds`. A variable that is no declared state, or
+  `lo > up`, is refused. The bounds follow the model to its working form; under the method of lines a field's
+  bounds hold at each of its nodes; an auxiliary the library mints has none. What reads them: the scalar path above
+  (a root is selected by its bounds: 0 = w^2 - x, x = 4 from the seed -1 gives -2 with no bounds, +2 within
+  [0, 10] or [0.5, inf)); `INITIAL.CHECK_BOUNDS`; later a set-valued solver, as its a priori enclosure. KINSOL's
+  blocks and the integrators do not enforce them.
+* **`INITIAL.CHECK_BOUNDS`** (new, ODESLV and DAESLV; default false): a solution of an initialisation, stop or
+  transition system outside the bounds is a failure that names it -- "the state w = -2 is outside its bounds
+  [0, 10] at t = 0", "the rate of x = -4 ...", under the method of lines "the state u(z = 0) = 2 ... (and 7 more)" (the field and the node; where two elements
+  share a node, the working name too: "q(xi = 0.9; xc_231)") --
+  whichever way the system was solved; ODESLV's explicit initial state included. An ODESLV initial solve that fails
+  now says why on the error stream, as its rank-deficient diagnosis did.
+* **Measured before it was built** (instruments, predictions stated first; 19 runs under the block-triangular
+  form). 51 156 scalar blocks, 51 154 affine in their unknown numerically (the two others: DAESLV_trans's implicit
+  jump and one in DAESLV_hidden); 611 of 803 levels hold scalars only; KINSOL spent 0.22 s in all on them: the gain
+  is no solver set up for a row solved in closed form, and a root chosen by its bounds, not speed. At setup `FFDep`
+  saw 66% of the affine scalars under the library's method of lines (the residual operation typed every dependence
+  nonlinear); `FFInv` through the operation sees 8 104 of 8 326 = 97.3% (99.6% over all runs), none wrongly; the 222
+  left are in the three moving-mesh runs.
+* **Gates:** `DAESLV_icblocks` (F)-(I), 14 checks; `check_daeslv` (8).
 * Gates: **DAESLV_icblocks** (new; 7 checks): the form of an index-1 DAE's start system (3 blocks in 3 levels),
   the states, an output and its forward and adjoint gradients against the monolithic solve's across 3 stops and across
   a transition; ODESLV with implicit initial rows; the default builds nothing; a failing level named. DAESLV_molburger_move

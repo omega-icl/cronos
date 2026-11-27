@@ -251,7 +251,10 @@ shape (nf, n, nsen); its value at t = 0 is the gradient.
       .def_readonly("levels", &mc::BASE_DE::ICDecomposition::levels, "levels: a block's level is one more than the "
                     "highest level of a block it reads")
       .def_readonly("largest", &mc::BASE_DE::ICDecomposition::largest, "unknowns of the largest block")
-      .def_readonly("unknowns", &mc::BASE_DE::ICDecomposition::unknowns, "unknowns of the system");
+      .def_readonly("unknowns", &mc::BASE_DE::ICDecomposition::unknowns, "unknowns of the system")
+      .def_readonly("scalars", &mc::BASE_DE::ICDecomposition::scalars, "blocks of one unknown (solved without KINSOL)")
+      .def_readonly("affine", &mc::BASE_DE::ICDecomposition::affine, "scalar blocks affine in their unknown (FFInv, at "
+                    "setup): solved by one Newton step");
   py::class_<mc::BASE_CVODES::Stats>(pyODESLV, "Stats", R"doc(
 Statistics of an integration.
 )doc")

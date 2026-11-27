@@ -17,9 +17,24 @@
 //   (D) a level that fails (the corrector allowed one iteration from a seed far from the algebraic pair): the failure
 //       names the level and its unknowns;
 //   (E) the default is MONOLITHIC: no decomposition is built at setup.
+// THE SCALAR BLOCKS (26 Nov 2026) are solved without KINSOL: a row affine in its unknown -- FFInv, at setup: linear, or
+// linear with a coefficient that reads other unknowns -- by one Newton step; any other by a safeguarded Newton iteration
+// within its BOUNDS (FFModel::set_state_bounds, set_rate_bounds; none by default).  Measured first: 51 515 of the 51 517
+// scalar blocks of 21 runs are affine.
+//   (F) the scalar blocks of (A)'s start system and what FFInv says of them; x' = -x, 0 = w^2 - x, x(0) = 4 -- a scalar
+//       with two roots: from the seed w = -1 the root is -2; within the bounds [0, 10] (a sign change across them: a
+//       bracket) and within [0.5, inf) (a bracket found between two iterates) it is +2; within [3, 10], where there is
+//       none, the failure names w;
+//   (G) INITIAL.CHECK_BOUNDS (off by default): a solution outside the bounds the model asserts is a failure naming the
+//       state or the rate -- the monolithic solve of (F) within [0, 10], a rate, ODESLV's explicit initial state;
+//   (H) the declarations: one state, several with the same bounds, several with their own; the accessors; the resets;
+//       a variable that is no state refused;
+//   (I) the method of lines: a field's bounds hold at each of its nodes, and a violation names the field and the node.
 #include <cmath>
 #include <iomanip>
 #include <iostream>
+#include <limits>
+#include <sstream>
 #include "daeslv_idas.hpp"
 #include "odeslv_cvodes.hpp"
 
@@ -132,6 +147,117 @@ int main()
     std::cout << "    BLOCK_TRIANGULAR: " << B.why.substr( 0, 260 ) << "\n    MONOLITHIC:       " << M.why.substr( 0, 160 ) << "\n";
     check( "the failure names the level of the block-triangular form and its unknowns", !B.ok && B.why.find( "level 2 of 3" ) != std::string::npos
            && B.why.find( "2 unknown(s):" ) != std::string::npos && B.why.find( " y" ) != std::string::npos && B.why.find( " z" ) != std::string::npos ); }
+
+  double const INF = std::numeric_limits<double>::infinity();
+  // x' = -x, 0 = w^2 - x, x(0) = 4: w(0) from the seed, within [lo, up] if given; mode 1 monolithic, 2 CHECK_BOUNDS too
+  struct Root { bool setup = false, ok = false;  std::string why;  double w0 = 0.;  BASE_DE::ICDecomposition D; };
+  auto root = [&]( double seed, bool bounded, double lo, double up, int mode = 0, bool rate = false ){
+    Root R;
+    FFGraph G;  DAESLV_IDAS M;  M.set_dag( &G );
+    FFPartial OpP;
+    FFVar t = G.add_var( "t" ), x = G.add_var( "x" ), w = G.add_var( "w" );
+    int const TI = FFDom::ALL - FFDom::LB;
+    auto io = FFModel::EqnOptions( FFModel::EqnRole::INTERIOR, 0 ), ii = FFModel::EqnOptions( FFModel::EqnRole::INITIAL, 0 );
+    M.add_domain( t, FFDom( 0., 1., 1, FFDom::LGR, 3 ) );  M.set_evolution_domain( t );
+    M.add_state( x, { t } );  M.add_state( w, { t } );  M.update_ref( x, 4. );  M.update_ref( w, seed );
+    M.add_equation( OpP( x, t ) + x, { t }, { TI }, io );
+    M.add_equation( w*w - x,         { t }, { FFDom::ALL }, io );
+    M.add_equation( x - 4.,          { t }, { FFDom::LB }, ii );
+    if( bounded ) M.set_state_bounds( w, lo, up );
+    if( rate ) M.set_rate_bounds( x, 0., INF );
+    M.options.SOLVE.RTOL = M.options.SOLVE.ATOL = 1e-10;  M.options.DISPLAY_LEVEL = 0;  M.options.SOLVE.VERBOSE = 0;
+    if( mode == 0 ) M.options.INITIAL.DECOMPOSITION = BASE_IDAS::Options::t_Initial::BLOCK_TRIANGULAR;
+    if( mode == 2 ) M.options.INITIAL.CHECK_BOUNDS = true;
+    R.setup = M.setup();
+    if( !R.setup ){ R.why = M.extract_error();  return R; }
+    R.D = M.ic_decomposition();
+    if( M.solve( std::vector<double>{} ) != DAESLV_IDAS::NORMAL ){ R.why = M.extract_error();  return R; }
+    R.w0 = M.val_state().front().at( 1 );  R.ok = true;
+    return R; };
+
+  std::cout << "(F) the scalar blocks: one Newton step where the row is affine in its unknown, within its bounds otherwise\n";
+  { DaeRes const A = dae( true, false );
+    std::cout << "    (A)'s start system: " << A.D.scalars << " scalar blocks, " << A.D.affine << " affine in their unknown (FFInv, at setup)\n";
+    check( "(A)'s start system: x and dx/dt are scalar blocks, both affine in their unknown", A.D.scalars == 2 && A.D.affine == 2 );
+    Root const N = root( -1., false, 0., 0. ), B = root( -1., true, 0., 10. ), H = root( -1., true, 0.5, INF ), X = root( -1., true, 3., 10. );
+    std::cout << "    0 = w^2 - x, x = 4, from the seed w = -1: " << N.D.scalars << " scalar blocks, " << N.D.affine << " affine;  no bounds: w = " << std::setprecision( 12 ) << N.w0
+              << ";  within [0, 10]: " << B.w0 << ";  within [0.5, inf): " << H.w0 << "\n    within [3, 10]: " << ( X.ok? "solved": X.why.substr( 0, 230 ) ) << "\n";
+    check( "a scalar that is not affine in its unknown: 3 scalar blocks, 2 affine; with no bounds the root nearest the seed, w = -2",
+           N.ok && N.D.scalars == 3 && N.D.affine == 2 && std::fabs( N.w0 + 2. ) < 1e-9 );
+    check( "within the bounds [0, 10] -- a sign change across them brackets the root: w = +2 from the same seed", B.ok && std::fabs( B.w0 - 2. ) < 1e-9 );
+    check( "within [0.5, inf) -- no bracket at the start, one found between two iterates: w = +2", H.ok && std::fabs( H.w0 - 2. ) < 1e-9 );
+    check( "within [3, 10], where there is no root: the failure names the scalar block's unknown and its bound",
+           !X.ok && X.why.find( "a scalar block: w = 3" ) != std::string::npos && X.why.find( "bound" ) != std::string::npos ); }
+
+  std::cout << "(G) INITIAL.CHECK_BOUNDS: a solution outside the bounds the model asserts is a failure, named\n";
+  { Root const off = root( -1., true, 0., 10., 1 ), on = root( -1., true, 0., 10., 2 ), rt = root( 1., false, 0., 0., 2, true );
+    std::cout << "    monolithic, w within [0, 10], seed -1: CHECK_BOUNDS off: w = " << off.w0 << ";  on: " << on.why.substr( 0, 160 )
+              << "\n    the rate of x within [0, inf): " << rt.why.substr( 0, 160 ) << "\n";
+    check( "off (the default): the monolithic solve does not read the bounds, w = -2", off.ok && std::fabs( off.w0 + 2. ) < 1e-9 );
+    check( "on: the failure names the state, its value and its bounds", !on.ok && on.why.find( "the state w = -2" ) != std::string::npos
+           && on.why.find( "outside its bounds [0, 10]" ) != std::string::npos && on.why.find( "CHECK_BOUNDS" ) != std::string::npos );
+    check( "... and a rate outside its bounds: dx/dt(0) = -4 against [0, inf)", !rt.ok && rt.why.find( "the rate of x = -4" ) != std::string::npos );
+    bool st[2] = { false, false };
+    for( int c = 0; c < 2; ++c ){
+      FFGraph G;  ODESLV_CVODES I;  I.set_dag( &G );  FFPartial OpP;  FFEval OpE;
+      FFVar t = G.add_var( "t" ), x = G.add_var( "x" );
+      I.add_domain( t, FFDom( 0., 1., 1, FFDom::LGR, 4 ) );  I.set_evolution_domain( t );
+      I.add_state( x, { t } );  I.update_ref( x, 1. );
+      I.add_equation( OpP( x, t ) + x, { t }, { FFDom::ALL - FFDom::LB }, FFModel::EqnOptions( FFModel::EqnRole::INTERIOR, 0 ) );
+      I.add_equation( x - 1.,          { t }, { FFDom::LB }, FFModel::EqnOptions( FFModel::EqnRole::INITIAL, 0 ) );
+      I.add_output( OpE( x, t, 1. ) );
+      I.set_state_bounds( x, 2., 3. );
+      I.options.DISPLAY_LEVEL = 0;  I.options.SOLVE.VERBOSE = 0;  I.options.INITIAL.CHECK_BOUNDS = c == 1;
+      std::ostringstream os;  auto* old = std::cerr.rdbuf( os.rdbuf() );
+      st[c] = I.setup() && I.solve( std::vector<double>{} ) == ODESLV_CVODES::NORMAL;
+      std::cerr.rdbuf( old );
+      if( c ) std::cout << "    ODESLV, x(0) = 1 against [2, 3]: " << os.str().substr( 0, 150 );
+    }
+    check( "ODESLV's explicit initial state: integrated when off, refused when on", st[0] && !st[1] ); }
+
+  std::cout << "(H) the declarations\n";
+  { FFGraph G;  DAESLV_IDAS M;  M.set_dag( &G );
+    FFVar t = G.add_var( "t" ), a = G.add_var( "a" ), b = G.add_var( "b" ), c = G.add_var( "c" ), p = G.add_var( "p" );
+    M.add_domain( t, FFDom( 0., 1., 1, FFDom::LGR, 3 ) );  M.set_evolution_domain( t );
+    M.add_state( a, { t } );  M.add_state( b, { t } );  M.add_state( c, { t } );  M.add_input( p );
+    auto none = M.state_bounds( a );
+    M.set_state_bounds( a, -1., 1. );
+    M.set_state_bounds( std::vector<FFVar>{ b, c }, 0., 5. );
+    M.set_rate_bounds( std::vector<FFVar>{ a, b }, std::vector<double>{ -2., -3. }, std::vector<double>{ 2., INF } );
+    bool const set = M.state_bounds( a ) == std::make_pair( -1., 1. ) && M.state_bounds( b ) == std::make_pair( 0., 5. ) && M.state_bounds( c ) == std::make_pair( 0., 5. )
+                  && M.rate_bounds( a ) == std::make_pair( -2., 2. ) && M.rate_bounds( b ) == std::make_pair( -3., INF ) && M.rate_bounds( c ) == std::make_pair( -INF, INF );
+    check( "no bounds by default; one state, several with the same bounds, several with their own; states and rates", none == std::make_pair( -INF, INF ) && set );
+    bool thrown = false, thrown2 = false, thrown3 = false;
+    try{ M.set_state_bounds( p, 0., 1. ); } catch( ... ){ thrown = true; }
+    try{ M.set_state_bounds( a, 1., 0. ); } catch( ... ){ thrown2 = true; }
+    try{ M.set_rate_bounds( std::vector<FFVar>{ a, b }, std::vector<double>{ 0. }, std::vector<double>{ 1., 2. } ); } catch( ... ){ thrown3 = true; }
+    check( "refused: a variable that is no state, lo > up, a pair missing", thrown && thrown2 && thrown3 );
+    M.reset_state_bounds();  M.reset_rate_bounds();
+    check( "reset_state_bounds, reset_rate_bounds: none left", M.state_bounds( a ) == std::make_pair( -INF, INF ) && M.rate_bounds( a ) == std::make_pair( -INF, INF ) ); }
+
+  std::cout << "(I) the method of lines: u_t = u_zz on (0,1), zero flux at both ends, u(0,z) = 2, u within [0, 1]\n";
+  { std::string why[2];  bool ok[2] = { false, false };
+    for( int c = 0; c < 2; ++c ){
+      FFGraph G;  DAESLV_IDAS M;  M.set_dag( &G );  FFPartial OpP;
+      FFVar t = G.add_var( "t" ), z = G.add_var( "z" ), u = G.add_var( "u" );
+      int const ALL = FFDom::ALL, LB = FFDom::LB, UB = FFDom::UB;
+      M.add_domain( t, FFDom( 0., 0.1, 1, FFDom::LGR, 2 ) );  M.add_domain( z, FFDom( 0., 1., 2, FFDom::LGL, 4 ) );  M.set_evolution_domain( t );
+      M.add_state( u, { t, z } );  M.update_ref( u, 2. );
+      M.add_equation( OpP( u, t ) - OpP( u, { { z, 2 } } ), { t, z }, { ALL-LB, ALL-LB-UB }, FFModel::EqnRole::INTERIOR );
+      M.add_equation( u - 2.,      { t, z }, { LB, ALL },    FFModel::EqnRole::INITIAL );
+      M.add_equation( OpP( u, z ), { t, z }, { ALL-LB, LB }, FFModel::EqnRole::BOUNDARY );
+      M.add_equation( OpP( u, z ), { t, z }, { ALL-LB, UB }, FFModel::EqnRole::BOUNDARY );
+      M.set_state_bounds( u, 0., 1. );
+      M.options.INTERFACE.IMPOSITION = OCFEMOL::Options::IC_STRONG;
+      M.options.DISPLAY_LEVEL = 0;  M.options.SOLVE.VERBOSE = 0;  M.options.INITIAL.CHECK_BOUNDS = c == 1;
+      std::ostringstream os;  auto* old = std::cerr.rdbuf( os.rdbuf() );
+      ok[c] = M.setup() && M.solve( std::vector<double>{} ) == DAESLV_IDAS::NORMAL;
+      std::cerr.rdbuf( old );
+      why[c] = M.extract_error();
+    }
+    std::cout << "    CHECK_BOUNDS on: " << why[1].substr( 0, 200 ) << "\n";
+    check( "a field's bounds hold at each of its nodes: integrated when the check is off, refused when on", ok[0] && !ok[1] );
+    check( "... and the violation names the field and the node", why[1].find( "the state u(z = " ) != std::string::npos && why[1].find( "outside its bounds [0, 1]" ) != std::string::npos ); }
 
   std::cout << "\n  DAESLV_icblocks: " << n_pass << " passed, " << n_fail << " failed -- " << ( n_fail? "FAILURES": "ALL PASS" ) << "\n";
   return n_fail? 1: 0;

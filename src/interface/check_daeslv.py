@@ -362,6 +362,78 @@ check(Dm.blocks == 0 and (Db.unknowns, Db.blocks, Db.levels, Db.largest) == (4, 
 d = max(abs(a - b) for ra, rb in zip(Xm, Xb) for a, b in zip(ra, rb)) if okm and okb else 9.
 check(d < 1e-8, "the states at the stage times: the monolithic solve's, to 1e-8 (%.1e)" % d)
 
+# %% [markdown]
+# ### The scalar blocks, and the bounds of states and rates
+#
+# A block of one unknown is solved without KINSOL: by one Newton step where its row is affine in the unknown (FFInv,
+# at setup), within its bounds otherwise.  `set_state_bounds` and `set_rate_bounds` declare an enclosure the model
+# asserts (none by default); `options.INITIAL.CHECK_BOUNDS` (off by default) makes a solution outside it a failure.
+# x' = -x, 0 = w^2 - x, x(0) = 4, w seeded at -1: the root is -2 without bounds, +2 within [0, 10].
+
+# %%
+def root(bounds=None, blocks=True, check_bounds=False, rate=None):
+    G = FFGraph()
+    t, x, w = G.add_var("t"), G.add_var("x"), G.add_var("w")
+    S = DAESLV(G)
+    S.add_domain(t, FFDom(0., 1., 1, FFDom.LGR, 3))
+    S.set_evolution_domain(t)
+    S.add_state(x, [t], ref=4.)
+    S.add_state(w, [t], ref=-1.)
+    S.add_equation(OpP(x, t) + x, [t], [FFDom.ALL - FFDom.LB], FFModel.EqnOptions(FFModel.EqnRole.INTERIOR))
+    S.add_equation(w * w - x, [t], [FFDom.ALL], FFModel.EqnOptions(FFModel.EqnRole.INTERIOR))
+    S.add_equation(x - 4., [t], [FFDom.LB], FFModel.EqnOptions(FFModel.EqnRole.INITIAL))
+    if bounds:
+        S.set_state_bounds(w, *bounds)
+    if rate:
+        S.set_rate_bounds([x], [rate[0]], [rate[1]])
+    S.options.SOLVE.RTOL = S.options.SOLVE.ATOL = 1e-10
+    S.options.DISPLAY_LEVEL = 0
+    S.options.INITIAL.CHECK_BOUNDS = check_bounds
+    if blocks:
+        S.options.INITIAL.DECOMPOSITION = S.options.INITIAL.BLOCK_TRIANGULAR
+    ok = S.setup() and S.solve([]) == DAESLV.NORMAL
+    return ok, S.ic_decomposition(), (S.val_state()[0][1] if ok else None), S.extract_error(), S.state_bounds(w), S.rate_bounds(x)
+
+ok0, D0, w0, _, b0, r0 = root()
+ok1, _, w1, _, b1, _ = root(bounds=(0., 10.))
+check(ok0 and (D0.scalars, D0.affine) == (3, 2) and abs(w0 + 2.) < 1e-9,
+      "ic_decomposition(): 3 scalar blocks, 2 affine in their unknown; no bounds: w(0) = -2")
+check(b0 == (-math.inf, math.inf) and r0 == (-math.inf, math.inf) and b1 == (0., 10.),
+      "state_bounds, rate_bounds: (-inf, inf) by default, the pair that was set")
+check(ok1 and abs(w1 - 2.) < 1e-9, "set_state_bounds(w, 0, 10): the root within the bounds, w(0) = +2")
+ok2, _, w2, _, _, _ = root(bounds=(0., 10.), blocks=False)
+ok3, _, _, why3, _, _ = root(bounds=(0., 10.), blocks=False, check_bounds=True)
+check(ok2 and abs(w2 + 2.) < 1e-9 and not ok3 and "the state w = -2" in why3 and "CHECK_BOUNDS" in why3,
+      "INITIAL.CHECK_BOUNDS: off by default; on, the solution outside its bounds is a failure naming the state")
+ok4, _, _, why4, _, r4 = root(check_bounds=True, rate=(0., math.inf))
+check(not ok4 and "the rate of x = -4" in why4 and r4 == (0., math.inf),
+      "set_rate_bounds (several states, their own pairs): the rate outside its bounds named")
+
+G = FFGraph()
+t, a, b, p = G.add_var("t"), G.add_var("a"), G.add_var("b"), G.add_var("p")
+S = DAESLV(G)
+S.add_domain(t, FFDom(0., 1., 1, FFDom.LGR, 3))
+S.set_evolution_domain(t)
+S.add_state(a, [t])
+S.add_state(b, [t])
+S.add_input(p)
+S.set_state_bounds([a, b], 0., 5.)
+S.set_rate_bounds([a, b], -1., 1.)
+check(S.state_bounds(a) == (0., 5.) and S.state_bounds(b) == (0., 5.) and S.rate_bounds(b) == (-1., 1.),
+      "the same bounds for several states")
+refused = 0
+for call in (lambda: S.set_state_bounds(p, 0., 1.), lambda: S.set_state_bounds(a, 1., 0.),
+             lambda: S.set_rate_bounds([a, b], [0.], [1., 2.])):
+    try:
+        call()
+    except Exception:
+        refused += 1
+check(refused == 3, "refused: a variable that is no state, lo > up, a pair missing")
+S.reset_state_bounds()
+S.reset_rate_bounds()
+check(S.state_bounds(a) == (-math.inf, math.inf) and S.rate_bounds(a) == (-math.inf, math.inf),
+      "reset_state_bounds, reset_rate_bounds")
+
 # %%
 print("\ncheck_daeslv: %d passed, %d failed -- %s" % (npass, nfail, "FAILURES" if nfail else "ALL PASS"))
 if __name__ == "__main__" and "ipykernel" not in sys.modules and nfail:

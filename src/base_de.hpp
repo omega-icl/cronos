@@ -14,6 +14,7 @@
 
 #include "base_kinsol.hpp"
 #include "ffblock.hpp"
+#include "ffinv.hpp"
 #include "ffmodel.hpp"
 
 namespace mc
@@ -134,8 +135,16 @@ class BASE_DE
     //! together, by one Newton iteration whose Jacobian is block diagonal.  Built at setup with the system.
     struct t_Level
     {
-      std::vector<size_t>              row, unk;  //!< indices into row / unk
+      std::vector<size_t>              row, unk;  //!< indices into row / unk: the blocks of two unknowns or more
       size_t                           nblk = 0, big = 0;   //!< its diagonal blocks, the largest of them
+      //! The SCALAR blocks of the level -- one row, one unknown -- solved without KINSOL (_ic_scalars): srow[i] in
+      //! sunk[i].  saff[i]: the row is AFFINE in its unknown (FFInv, at setup: linear, or linear with a coefficient
+      //! that reads other unknowns) -- one Newton step is its solution.  evalS: the rows, then their derivatives.
+      std::vector<size_t>              srow, sunk;
+      std::vector<char>                saff;
+      std::vector<FFVar>               evalS;
+      FFSubgraph                       sgS;
+      std::vector<double>              dS;
       std::vector<FFVar>               evalF, evalJ;        //!< its rows; its rows and the SFAD entries within it
       FFSubgraph                       sgF, sgJ;            //!< their subgraphs, built at setup
       std::vector<double>              dF, dJ;
@@ -144,6 +153,7 @@ class BASE_DE
     };
     std::vector<t_Level>               lev;      //!< the levels in order; empty: solved as one system
     size_t                             nblk = 0; //!< diagonal blocks of the block lower-triangular form
+    size_t                             nscal = 0, naff = 0;   //!< its scalar blocks, those affine in their unknown
     std::string                        whyMono;  //!< why the system has no levels, when it was asked to
     std::vector<FFVar>                 hid;      //!< hidden levels, for DIAGNOSIS only -- never rows of the system
     std::vector<double>                dHid;
@@ -577,11 +587,12 @@ class BASE_DE
   //! @brief Its unknowns: the states, then the state derivatives that appear in some row.
   //! @brief The block lower-triangular form of the START system as setup built it (INITIAL.DECOMPOSITION =
   //! BLOCK_TRIANGULAR): its diagonal blocks, its levels and its largest block; all 0 where none was built.
-  struct ICDecomposition { size_t blocks = 0, levels = 0, largest = 0, unknowns = 0; };
+  struct ICDecomposition { size_t blocks = 0, levels = 0, largest = 0, unknowns = 0, scalars = 0, affine = 0; };
   ICDecomposition ic_decomposition
     ()
     const
     { ICDecomposition D;  D.blocks = _icStart.nblk;  D.levels = _icStart.lev.size();  D.unknowns = _icStart.unk.size();
+      D.scalars = _icStart.nscal;  D.affine = _icStart.naff;
       for( auto const& L : _icStart.lev ) D.largest = std::max( D.largest, L.big );
       return D; }
 
@@ -906,6 +917,59 @@ class BASE_DE
   //! structurally singular system keeps no levels (it is solved as one, as before), the reason in whyMono.
   void _decompose_ic
     ( t_ICSys& S );
+
+  //! @brief The SCALAR blocks of level @p L of @p S, each a row in one unknown, solved together WITHOUT KINSOL: one
+  //! evaluation of the rows and of their derivatives per sweep serves them all (under the method of lines the
+  //! residual is one operation), and each scalar converges on its own.  A row AFFINE in its unknown (FFInv, at
+  //! setup) is solved by one Newton step, exactly.  Any other by a safeguarded Newton iteration WITHIN ITS BOUNDS
+  //! (set_state_bounds / set_rate_bounds): the Newton step where it stays inside and reduces the residual; a
+  //! bisection of the bracket once a sign change is known -- across finite bounds, looked for at the start, or
+  //! between two iterates --, which cannot fail; a shortened step otherwise.  The root inside the bounds is the one
+  //! found.  @p z holds the unknowns of the system; the report is KINSOL's kind (a failure names the unknown).
+  BASE_KINSOL::Report _ic_scalars
+    ( t_ICSys& S, t_ICSys::t_Level& L, std::vector<double>& z, BASE_KINSOL::Knobs const& k );
+
+  //! @brief The bounds of unknown @p u of an IC system: a state's (set_state_bounds) or a rate's (set_rate_bounds).
+  std::pair<double,double> _ic_bounds
+    ( t_ICSys const& S, size_t const u )
+    const
+    { FFVar const& x = _mX.at( u < _nx? u: S.dotOf.at( u - _nx ) );
+      return u < _nx? state_bounds( x ): rate_bounds( x ); }
+
+  //! @brief The name of working state @p i in a message.  A hook: a solver whose working model is not the declared
+  //! one says it in the declared model's terms (DAESLV under the method of lines: the field and its node).
+  virtual std::string _ic_state_name
+    ( size_t const i )
+    const
+    { return _mX.at( i ).name(); }
+  //! @brief The name of unknown @p u of an IC system: a state, or "the rate of" one.
+  std::string _ic_unknown_name
+    ( t_ICSys const& S, size_t const u )
+    const
+    { return u < _nx? _ic_state_name( u ): "the rate of " + _ic_state_name( S.dotOf.at( u - _nx ) ); }
+
+  //! @brief The first state of @p x (in _mX order) outside its bounds, as a message; empty if none.  For a consumer
+  //! that evaluates its initial states rather than solves for them (ODESLV's explicit path).
+  std::string _ic_state_violation
+    ( double const* x, double const t )
+    const
+    {
+      for( size_t i = 0; i < _nx; ++i ){
+        auto const b = state_bounds( _mX[i] );
+        double const tol = 1e2*std::numeric_limits<double>::epsilon()*( 1. + std::fabs( x[i] ) );
+        if( x[i] >= b.first - tol && x[i] <= b.second + tol ) continue;
+        std::ostringstream m;  m << "the state " << _ic_state_name( i ) << " = " << x[i] << " is outside its bounds [" << b.first << ", " << b.second
+                                 << "] at t = " << t << " (INITIAL.CHECK_BOUNDS)";
+        return m.str();
+      }
+      return std::string();
+    }
+
+  //! @brief Whether a solution outside its bounds is a failure (the consumer's INITIAL.CHECK_BOUNDS).  A hook.
+  virtual bool _ic_check_bounds
+    ()
+    const
+    { return false; }
 
   //! @brief The level KINSOL is solving, for the level callbacks (as _icCur for the whole system).
   t_ICSys::t_Level*                    _icLev = nullptr;
@@ -1938,10 +2002,36 @@ BASE_DE::_decompose_ic
   S.lev.clear();  S.lev.resize( nlev );
   for( int b = 0; b < NB; ++b ){
     auto& L = S.lev[ lv[b] ];  ++L.nblk;  L.big = std::max( L.big, last( b ) - first( b ) );
+    if( last( b ) - first( b ) == 1 ){ size_t const p = first( b );  L.sunk.push_back( IOR[p] - 1 );  L.srow.push_back( IPERM[ IOR[p] - 1 ] - 1 );  continue; }
     for( size_t p = first( b ); p < last( b ); ++p ){ L.unk.push_back( IOR[p] - 1 );  L.row.push_back( IPERM[ IOR[p] - 1 ] - 1 ); }
   }
   std::vector<long> lrow( n, -1 ), lcol( n, -1 );
+  S.nscal = S.naff = 0;
+  size_t const dot0 = _ic_dot0();
+  auto slot = [&]( size_t const u ){ return u < _nx? 1+u: dot0 + ( u - _nx ); };   // an unknown's place in S.all / S.dVar
   for( auto& L : S.lev ){
+    // the scalar blocks: each row with its own derivative, and what FFInv says of the row in its unknown -- the
+    // level's scalar unknowns the only independents (a row reads, among them, its own only)
+    if( !L.sunk.empty() ){
+      size_t const m = L.sunk.size();
+      std::map< std::pair<size_t,size_t>, size_t > diag;
+      for( size_t i = 0; i < m; ++i ) diag[ { L.srow[i], L.sunk[i] } ] = i;
+      L.evalS.assign( 2*m, FFVar( 0. ) );
+      for( size_t i = 0; i < m; ++i ) L.evalS[i] = S.row[ L.srow[i] ];
+      for( size_t e = 0; e < S.nnz; ++e ){ auto const it = diag.find( { S.jrow[e], S.jcol[e] } );  if( it != diag.end() ) L.evalS[ m + it->second ] = S.eval[ nr + e ]; }
+      L.dS.assign( 2*m, 0. );
+      L.sgS = S.dag->subgraph( L.evalS.size(), L.evalS.data() );
+      L.saff.assign( m, 0 );
+      try{
+        std::vector<FFInv> iv( S.all.size() ), irow( m );
+        for( size_t i = 0; i < m; ++i ) iv[ slot( L.sunk[i] ) ].indep( (int)i );
+        S.dag->eval( m, L.evalS.data(), irow.data(), S.all.size(), S.all.data(), iv.data() );
+        for( size_t i = 0; i < m; ++i ){ auto const t = irow[i].inv( (int)i );  L.saff[i] = t.first && ( t.second == FFInv::L || t.second == FFInv::S ); }
+      }
+      catch( ... ){ L.saff.assign( m, 0 ); }                     // an operation FFInv cannot go through: none is known affine
+      S.nscal += m;  for( char a : L.saff ) S.naff += a;
+    }
+    if( L.unk.empty() ) continue;
     for( size_t i = 0; i < L.row.size(); ++i ){ lrow[ L.row[i] ] = i;  lcol[ L.unk[i] ] = i; }
     for( size_t i : L.row ) L.evalF.push_back( S.row[i] );
     L.evalJ = L.evalF;
@@ -1964,7 +2054,7 @@ BASE_DE::_decompose_ic
   size_t big = 0;  for( auto const& L : S.lev ) big = std::max( big, L.big );
   FFModel::_disp( 1 ) << "BASE_DE::setup ** consistent initialisation" << ( &S == &_icStart? "": " at a stop" ) << ": " << n
                       << " unknowns, " << NB << " diagonal block(s) of the block-triangular form (largest " << big << ") in "
-                      << nlev << " level(s)\n";
+                      << nlev << " level(s); " << S.nscal << " scalar block(s), " << S.naff << " affine in their unknown\n";
 }
 
 inline
@@ -2318,23 +2408,36 @@ BASE_DE::_ic_solve
     BASE_KINSOL::Knobs kl = k;  kl.RTOL = kl.ATOL = 0.;          // the polish is the whole system's
     for( size_t l = 0; l < S.lev.size(); ++l ){
       auto& L = S.lev[l];
+      _ic_scatter( this, (int)z.size(), z.data() );                  // the levels before this one, as they were solved
+      BASE_KINSOL::Report RS;  RS.status = BASE_KINSOL::AT_ROOT;
+      if( !L.sunk.empty() ){                                          // the scalar blocks: no KINSOL
+        RS = _ic_scalars( S, L, z, kl );
+        itLev += RS.iterations;
+        if( RS.status == BASE_KINSOL::RANK_DEFICIENT || ( RS.status == BASE_KINSOL::OK && RLworst.status == BASE_KINSOL::AT_ROOT ) ) RLworst = RS;
+      }
+      if( RS.status != BASE_KINSOL::FAILED && L.unk.empty() ) continue;
+      BASE_KINSOL::Report RL = RS;
+      if( RS.status != BASE_KINSOL::FAILED ){
+      _ic_scatter( this, (int)z.size(), z.data() );
       std::vector<double> y( L.unk.size() );
       for( size_t i = 0; i < y.size(); ++i ) y[i] = z[ L.unk[i] ];
       _icLev = &L;
       bool const sparse = kl.SPARSE && y.size() > 1;
-      BASE_KINSOL::Report const RL = BASE_KINSOL::solve( (int)y.size(), &BASE_DE::_ic_lres, &BASE_DE::_ic_ljac, this, y, kl,
-                                                         sparse? &L.sp: nullptr );
+      RL = BASE_KINSOL::solve( (int)y.size(), &BASE_DE::_ic_lres, &BASE_DE::_ic_ljac, this, y, kl, sparse? &L.sp: nullptr );
       _icLev = nullptr;
       for( size_t i = 0; i < y.size(); ++i ) z[ L.unk[i] ] = y[i];
       itLev += RL.iterations;
       if( RL.status == BASE_KINSOL::RANK_DEFICIENT || ( RL.status == BASE_KINSOL::OK && RLworst.status == BASE_KINSOL::AT_ROOT ) ) RLworst = RL;
+      }
       if( RL.status == BASE_KINSOL::FAILED ){
         std::ostringstream m;
-        m << "level " << l + 1 << " of " << S.lev.size() << " of the block-triangular form (" << L.nblk << " block(s), "
-          << L.unk.size() << " unknown(s):";
-        for( size_t i = 0; i < L.unk.size() && i < 8; ++i ) m << " " << S.unk[ L.unk[i] ].name();
-        if( L.unk.size() > 8 ) m << " ...";
-        m << "): " << RL.message;
+        m << "level " << l + 1 << " of " << S.lev.size() << " of the block-triangular form";
+        if( RS.status == BASE_KINSOL::FAILED ) m << ", a scalar block: " << RL.message;
+        else{
+          m << " (" << L.nblk - L.sunk.size() << " block(s), " << L.unk.size() << " unknown(s):";
+          for( size_t i = 0; i < L.unk.size() && i < 8; ++i ) m << ( i? ", ": " " ) << _ic_unknown_name( S, L.unk[i] );
+          if( L.unk.size() > 8 ) m << ", ...";
+          m << "): " << RL.message; }
         _icCur = nullptr;
         BASE_KINSOL::Report F = RL;  F.message = m.str();  F.iterations = itLev;
         x.assign( _nx, 0. ); dx.assign( _nx, 0. );
@@ -2351,6 +2454,19 @@ BASE_DE::_ic_solve
   else if( R.status == BASE_KINSOL::OK && RLworst.status == BASE_KINSOL::RANK_DEFICIENT ){ R.status = RLworst.status;  R.message = RLworst.message; }
   R.iterations += itLev;
   _icCur = nullptr;
+  // INITIAL.CHECK_BOUNDS: a solution outside the bounds the model asserts is a failure, named
+  if( R.status != BASE_KINSOL::FAILED && _ic_check_bounds() ){
+    std::ostringstream m;  size_t nout = 0;
+    for( size_t u = 0; u < z.size(); ++u ){
+      auto const [lo, up] = _ic_bounds( S, u );
+      double const tol = 1e2*std::numeric_limits<double>::epsilon()*( 1. + std::fabs( z[u] ) );
+      if( z[u] >= lo - tol && z[u] <= up + tol ) continue;
+      if( !nout++ ) m << ( u < _nx? "the state ": "" ) << _ic_unknown_name( S, u ) << " = " << z[u]
+                      << " is outside its bounds [" << lo << ", " << up << "]";
+    }
+    if( nout ){ if( nout > 1 ) m << " (and " << nout - 1 << " more)";  m << " at t = " << tau << " (INITIAL.CHECK_BOUNDS)";
+      R.status = BASE_KINSOL::FAILED;  R.message = m.str(); }
+  }
 
   x.assign( _nx, 0. ); dx.assign( _nx, 0. );
   for( size_t i = 0; i < _nx; ++i ) x[i] = z[i];
@@ -2382,6 +2498,125 @@ BASE_DE::_ic_scatter
   t_ICSys& S = *M->_icCur;
   size_t const dot0 = M->_ic_dot0();
   for( int i = 0; i < n; ++i ) S.dVar[ i < (int)M->_nx? 1+i: dot0 + ( i - M->_nx ) ] = z[i];
+}
+
+inline
+BASE_KINSOL::Report
+BASE_DE::_ic_scalars
+( t_ICSys& S, t_ICSys::t_Level& L, std::vector<double>& z, BASE_KINSOL::Knobs const& k )
+{
+  BASE_KINSOL::Report R;  R.status = BASE_KINSOL::AT_ROOT;  R.message = "already consistent";
+  size_t const m = L.sunk.size(), dot0 = _ic_dot0();
+  if( !m ) return R;
+  double const inf = std::numeric_limits<double>::infinity();
+  auto slot = [&]( size_t const u ){ return u < _nx? 1+u: dot0 + ( u - _nx ); };
+  // one evaluation of the rows and of their derivatives, at the points y
+  std::vector<double> y( m ), f( m ), J( m );
+  auto eval = [&]( std::vector<double> const& at, std::vector<double>& fo, std::vector<double>& Jo ){
+    for( size_t i = 0; i < m; ++i ) S.dVar[ slot( L.sunk[i] ) ] = at[i];
+    S.dag->eval( L.sgS, S.wrk, L.evalS.size(), L.evalS.data(), L.dS.data(), S.all.size(), S.all.data(), S.dVar.data() );
+    for( size_t i = 0; i < m; ++i ){ fo[i] = L.dS[i];  Jo[i] = L.dS[m+i]; } };
+  auto name = [&]( size_t const i ){ return _ic_unknown_name( S, L.sunk[i] ); };
+  auto fail = [&]( size_t const i, std::string const& why ){
+    std::ostringstream os;  os << name( i ) << " = " << y[i] << " (residual " << f[i] << "): " << why;
+    R.status = BASE_KINSOL::FAILED;  R.message = os.str(); };
+  // the bounds; an iterate that starts outside them starts at the nearer one
+  std::vector<double> lo( m, -inf ), up( m, inf );
+  for( size_t i = 0; i < m; ++i ){
+    y[i] = z[ L.sunk[i] ];
+    if( L.saff[i] ) continue;
+    std::tie( lo[i], up[i] ) = _ic_bounds( S, L.sunk[i] );
+    y[i] = std::min( std::max( y[i], lo[i] ), up[i] );
+  }
+  eval( y, f, J );
+  // 0: done; 1: iterating
+  std::vector<char> act( m, 0 );  size_t nact = 0;  bool moved = false, slow = false;
+  for( size_t i = 0; i < m; ++i ){
+    if( !std::isfinite( f[i] ) ){ fail( i, "its row is not finite here" );  break; }
+    if( std::fabs( f[i] ) <= k.FTOL ) continue;
+    moved = true;
+    if( L.saff[i] ){                                               // affine in its unknown: one step, exact
+      if( J[i] == 0. || !std::isfinite( J[i] ) ){ fail( i, "its row is affine in it with a zero coefficient here: singular" );  break; }
+      y[i] -= f[i]/J[i];  f[i] = 0.;
+      continue;
+    }
+    act[i] = 1;  ++nact;
+  }
+  long sweeps = 0;
+  if( nact && R.status != BASE_KINSOL::FAILED ){
+    // the bracket [a, b] of each iterating scalar, with the residuals at its ends: known where the residual changes
+    // sign across finite bounds (two evaluations, at the lower then the upper bounds), or between two iterates
+    std::vector<double> a( lo ), b( up ), fa( m, 0. ), fb( m, 0. );  std::vector<char> brk( m, 0 );
+    bool anyfin = false;  for( size_t i = 0; i < m; ++i ) anyfin = anyfin || ( act[i] && std::isfinite( lo[i] ) && std::isfinite( up[i] ) );
+    if( anyfin ){
+      std::vector<double> yt( y ), ft( m ), Jt( m );
+      for( size_t i = 0; i < m; ++i ) if( act[i] && std::isfinite( lo[i] ) && std::isfinite( up[i] ) ) yt[i] = lo[i];
+      eval( yt, fa, Jt );
+      for( size_t i = 0; i < m; ++i ) if( act[i] && std::isfinite( lo[i] ) && std::isfinite( up[i] ) ) yt[i] = up[i];
+      eval( yt, fb, Jt );
+      for( size_t i = 0; i < m; ++i ){
+        if( !( act[i] && std::isfinite( lo[i] ) && std::isfinite( up[i] ) ) ) continue;
+        if( std::isfinite( fa[i] ) && std::isfinite( fb[i] ) && fa[i]*fb[i] <= 0. ){
+          brk[i] = 1;                                               // the iterate tightens it at once
+          if( f[i]*fa[i] > 0. ){ a[i] = y[i];  fa[i] = f[i]; } else { b[i] = y[i];  fb[i] = f[i]; } }
+      }
+    }
+    std::vector<double> yt( y ), ft( m ), Jt( m ), lam( m, 1. ), step( m, 0. );
+    std::vector<long> its( m, 0 );
+    for( size_t i = 0; i < m; ++i ) if( act[i] ) step[i] = J[i] != 0. && std::isfinite( J[i] )? -f[i]/J[i]: 0.;
+    while( nact && sweeps < k.MAXIT && R.status != BASE_KINSOL::FAILED ){
+      ++sweeps;
+      // the trial points: the Newton step, shortened where the last one did not reduce the residual; the middle of
+      // the bracket where the step leaves it, or where there is no step
+      for( size_t i = 0; i < m; ++i ){
+        if( !act[i] ) continue;
+        double t = y[i] + lam[i]*step[i];
+        if( brk[i] ){ if( step[i] == 0. || !( t > a[i] && t < b[i] ) || lam[i] < 1. ) t = 0.5*( a[i] + b[i] ); }
+        else{
+          if( step[i] == 0. ){ fail( i, "its row does not depend on it here, and no sign change is known" );  break; }
+          t = std::min( std::max( t, lo[i] ), up[i] );
+          if( t == y[i] ){ fail( i, lam[i] < 1e-12? "no step reduces its residual": "it is at a bound, and the step leaves its bounds" );  break; }
+        }
+        yt[i] = t;
+      }
+      if( R.status == BASE_KINSOL::FAILED ) break;
+      eval( yt, ft, Jt );
+      for( size_t i = 0; i < m; ++i ){
+        if( !act[i] ) continue;
+        ++its[i];
+        if( !std::isfinite( ft[i] ) ){                               // outside the row's domain
+          // inside a bracket the sign change may then be a pole, not a root: say so; with none, a shorter step
+          if( brk[i] ){ std::ostringstream os;  os << "its row is not finite at " << yt[i] << ", between " << a[i] << " and " << b[i]
+                                                   << " where its residual changes sign";  fail( i, os.str() );  break; }
+          lam[i] *= 0.5;  if( lam[i] < 1e-12 ){ fail( i, "its row is not finite near here" );  break; }
+          continue; }
+        // a sign change between the iterate and the trial point is a bracket, kept from then on
+        if( !brk[i] && f[i]*ft[i] < 0. ){ brk[i] = 1;
+          if( y[i] < yt[i] ){ a[i] = y[i];  fa[i] = f[i];  b[i] = yt[i];  fb[i] = ft[i]; } else { a[i] = yt[i];  fa[i] = ft[i];  b[i] = y[i];  fb[i] = f[i]; } }
+        else if( brk[i] ){ if( ft[i]*fa[i] > 0. ){ a[i] = yt[i];  fa[i] = ft[i]; } else { b[i] = yt[i];  fb[i] = ft[i]; } }
+        // inside a bracket every trial point is taken (the bracket shrinks), and the next one is its middle unless the
+        // residual was at least halved; with no bracket a point is taken only if it reduces the residual
+        bool const accept = brk[i] || std::fabs( ft[i] ) < std::fabs( f[i] );
+        if( accept ){ double const fprev = std::fabs( f[i] );
+          y[i] = yt[i];  f[i] = ft[i];  J[i] = Jt[i];  lam[i] = brk[i] && std::fabs( ft[i] ) > 0.5*fprev? 0.5: 1.;
+          step[i] = J[i] != 0. && std::isfinite( J[i] )? -f[i]/J[i]: 0.; }
+        else lam[i] *= 0.5;
+        if( std::fabs( f[i] ) <= k.FTOL ){ act[i] = 0;  --nact;  if( its[i] > k.SLOW_ITERS && !brk[i] ) slow = true;  continue; }
+        // a bracket narrowed to the step tolerance: the root is located as well as it can be; whether the residual
+        // there is small enough is the whole system's acceptance test
+        if( brk[i] && b[i] - a[i] <= k.STEPTOL*( 1. + std::fabs( y[i] ) ) ){ act[i] = 0;  --nact; }
+      }
+    }
+    if( nact && R.status != BASE_KINSOL::FAILED )
+      for( size_t i = 0; i < m; ++i ) if( act[i] ){ fail( i, "no convergence in " + std::to_string( k.MAXIT ) + " iterations" );  break; }
+  }
+  for( size_t i = 0; i < m; ++i ) z[ L.sunk[i] ] = y[i];
+  for( size_t i = 0; i < m; ++i ) S.dVar[ slot( L.sunk[i] ) ] = y[i];
+  R.iterations = sweeps + ( moved && !sweeps? 1: 0 );
+  if( R.status == BASE_KINSOL::FAILED ) return R;
+  if( moved ){ R.status = slow? BASE_KINSOL::RANK_DEFICIENT: BASE_KINSOL::OK;
+    R.message = slow? "converged slowly: a root where the row's derivative vanishes": "converged"; }
+  return R;
 }
 
 //! Scatter a LEVEL's iterate into the current system's value array (the unknowns of the level only).

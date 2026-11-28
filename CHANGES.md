@@ -22,6 +22,64 @@
   SuiteSparse BTF is found and linked (`-lbtf` in `makeoptions.mk`). `ffblock.hpp` is installed, and `test/BLOCK`
   is built and registered with CTest under `ENABLE_EXAMPLES`.
 
+### The method of lines' residual propagates its tangents (DAESLV)
+
+* **Why.** Under the method of lines the residual is one operation of the integrator's DAG (`FFMOLRES`), and its
+  derivative entries are outputs of a companion operation that returns the WHOLE Jacobian (`FFGradMOLRES`: one forward
+  sweep of the collocation with as many directions as the pattern has colours, 4 to 5 times a residual). Measured on
+  DAESLV_molburger_elem (135 solves of about 300 unknowns), the 4% the block-triangular default cost there was the
+  initialisation solves and nothing else: by levels each evaluation of a level's scalar blocks read its derivatives as
+  entries of the system's Jacobian, and so swept the residual's whole Jacobian (an initialisation twice the
+  whole-system solve's; the integration itself the same, 36111 against 36183 steps).
+* **`OCFEMOL::tangent_residual( t, xc, uc, txc, tuc, nDir, rc, dr )`**: the derivative of Rc along given directions --
+  the forward sweep of `deriv_residual_full` carrying the directions it is given in place of the colours. One
+  direction costs 1.5 to 2.8 residuals (303, 189 and 160 unknowns) and equals the Jacobian's product to round-off.
+  **`OCFEMOL::sweeps()`** counts the sweeps of the collocated residual since setup or `reset_sweeps()`: in double, for
+  the Jacobian, along directions.
+* **`FFTanMOLRES`**, the residual's derivative along the tangents of its inputs as an operation (operands `[xc, uc,
+  txc, tuc]`), and **`FFMOLRES::has_tangent` / `tangent`** (MC++ 5.2's hooks for an operation whose derivative along a
+  direction is cheaper than its Jacobian): the residual propagates its tangents itself where at most one sweep goes
+  through it -- a directional derivative (`FFGraph::DFAD`), or a derivative in independents of which one or none is
+  among its ancestors; a row that reads no operand with a tangent keeps its structural zero. For more sweeps the
+  Jacobian is formed as before.
+* **The scalar blocks of a level** (`BASE_DE::_decompose_ic`): where the level's rows go through an operation that
+  propagates tangents, their derivatives are ONE directional derivative of the rows, along the direction that is 1 on
+  each of the level's scalar unknowns (a row reads its own only among them). Elsewhere they are the Jacobian's entries
+  as before: a model without the method of lines is initialised as it was, to the bit.
+* **What it buys** (sandbox, DAESLV_molburger_elem, the two builds side by side on two pinned cores, cores swapped).
+  By levels: an evaluation of a level's scalars 8.1 -> 3.2 ms (a residual sweep and a tangent sweep; a residual is 2.0
+  ms), an initialisation 111 -> 80 ms (as one system: 58), the decomposition at setup 0.87 -> 1.75 s for 272 systems
+  (one directional derivative per level). The driver's wall 376 -> 345 and 375 -> 340 s (-8 and -9%), its printed
+  results and IDAS counters unchanged: the initialisations account for 4 s of that (the decomposition takes 0.9 s
+  back), and **the setup for the rest**, which was not looked for. MC++'s forward modes ask `has_tangent` before
+  `deriv`; as built, every derivative of a row in ONE variable taken at setup (the divided form, the transitions, the
+  reductions) gathered the pattern and the entries of the residual's whole Jacobian, whether or not the variable
+  reaches the operation -- on a 303-unknown case `FFMOLRES::deriv` was called 652 times, and is now called 7 (the
+  system's Jacobians); `extract_from_model` there 1.12 .. 1.33 -> 0.82 .. 1.07 s. By levels against as one system,
+  both with this change: +1.9% and +1.6% of the wall (it was +2.4 and +2.6%): the initialisations 58 -> 81 ms and the
+  decomposition. DAESLV_scaling (no method of lines): decomposition and scalars as before (0.18 s for 48 systems, 12
+  .. 14 ms).
+* **Tried and not kept** (measured in a scratch tree): the level's rows evaluated through the DAG in forward
+  arithmetic (`FADType<double>`) with one direction. Under the method of lines it does better than this change (3.0 ms
+  per evaluation: value and derivative in ONE sweep); on a model whose rows are expressions it costs 2.5 to 3 times
+  the entries it replaces (DAESLV_scaling: 12 -> 31 .. 38 ms), whatever is kept between evaluations.
+* **Gates:** `DAESLV_molsetup` L (102 checks; was 97): a `DFAD` of the residual is one tangent sweep, no Jacobian
+  sweep and no residual, equal to the Jacobian's product (3.9e-17 relative); in one unknown alone 24 of 30 rows stay
+  the constant 0; `SFAD` in t alone is a tangent sweep; the Jacobian in all of `[xc, t]` still one Jacobian sweep.
+  `DAESLV_icblocks` (L) (31 checks; was 27): u_t = u_zz - u^2 by levels, every block a scalar (3 tangent sweeps, 1
+  Jacobian sweep, the whole system's at the end) and with a block of six among 49 scalars (4 and 1): no more Jacobian
+  sweeps than as one system (2), the same point (4e-16, 9e-16). Without `has_tangent` the first fails 3 and the second
+  2 (by levels 4 and 5 Jacobian sweeps); with it but the levels' derivatives from the Jacobian's entries, the second
+  fails 2.
+* **Sandbox sweep, ODESLV (34) and DAESLV (45 drivers), with and without `CRONOS_IC_DECOMPOSITION = MONOLITHIC`:**
+  without it all 79 exit 0 and every output is the previous tree's -- 64 of 79 byte-identical, the others wall-time
+  lines and the two gates' new sections; no step count and no printed digit moves. With it likewise (64 of 79), and
+  the gates of the block form fail by design as before: `DAESLV_icblocks` 13 of 31 (it was 11 of 27: (L)'s two runs by
+  levels are forced as one system), `DAESLV_molburger_move` (F) 1 of 20. `check` (no variable) passes.
+* **Left as found:** by levels the whole-system solve at the end still sweeps one Jacobian per initialisation (some 18
+  ms of the 80); the outputs' operation (`FFMOLRES` of kind OUTPUTS) has no tangent operation; DAESLV_scaling's gain by
+  levels is still not instrumented.
+
 ### The block-triangular initialisation is the default (ODESLV, DAESLV)
 
 * **`INITIAL.DECOMPOSITION` defaults to `BLOCK_TRIANGULAR`** (was `MONOLITHIC`) in ODESLV and DAESLV: the systems at
@@ -53,7 +111,7 @@
   129 -> 130 s; DAESLV_molmove 64 -> 68 and 65 -> 65 s; the runs of DAESLV_molburger_move on 560 unknowns take
   0.93 s either way. Setup carries the decomposition of each system: the DAE setup at N = 800 took 0.676 s (dense)
   and 0.647 s (sparse) as one system, 0.703 / 0.731 and 0.714 / 0.686 by levels. Where the 4% of
-  DAESLV_molburger_elem goes was not measured.
+  DAESLV_molburger_elem goes: the entry above.
 * **DAESLV_reduction records `INTERPOLATED`.** Its table is the cost of two index reductions, and with 200 records
   stopped at, the step count was the records' (453 or 749 steps under dummy derivatives at rtol 1e-10 as the last
   bit of the consistent point fell; 749 under this default, the error at 74% of the driver's bound): read from the

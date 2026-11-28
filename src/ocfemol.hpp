@@ -282,6 +282,12 @@ public:
         ptr.push_back( col.size() );
       }
     }
+  //! @brief How many sweeps of the collocated residual ran since setup or reset_sweeps(): in double (eval_residual),
+  //! for its Jacobian (deriv_residual_full: one sweep of as many directions as the pattern has colours), and along
+  //! given directions (tangent_residual).  What a solve cost the semi-discrete system, in its own units.
+  struct t_Sweeps { size_t residual = 0, jacobian = 0, tangent = 0; };
+  t_Sweeps const& sweeps() const { return _sweeps; }
+  void reset_sweeps() const { _sweeps = t_Sweeps(); }
   //! @brief Size of the collocated input vector uc, the evolution variable's slot included.
   size_t n_input_slots() const { return _nCollInp; }
   //! @brief The evolution variable's slot in uc.
@@ -334,6 +340,15 @@ public:
   bool deriv_residual_full
     ( double t, double const* xc, double const* uc, double* rc,
       std::vector<size_t>& ptr, std::vector<size_t>& col, std::vector<double>& val );
+  //! @brief The derivative of Rc along given directions: for each of the @p nDir directions (@p txc[ c + d n_states ]
+  //! over xc, @p tuc[ j + d n_input_slots() ] over uc, the time slot included; @p tuc nullptr: no direction there),
+  //! @p dr[ r + d n_rows ] = sum_c dRc_r/dxc_c txc_c + sum_j dRc_r/duc_j tuc_j.  The forward sweep of
+  //! deriv_residual_full, carrying the directions given in place of the pattern's colours: the cheaper of the two
+  //! where the directions are fewer than the colours (one direction: between one and three residuals).  A zero
+  //! component carries nothing.  @p rc, if given, receives Rc.
+  bool tangent_residual
+    ( double t, double const* xc, double const* uc, double const* txc, double const* tuc, unsigned nDir,
+      double* rc, double* dr );
   //! @brief The pattern of deriv_residual_full.
   void jacobian_pattern_full
     ( std::vector<size_t>& ptr, std::vector<size_t>& col )
@@ -649,6 +664,7 @@ protected:
   //      layout; the integrator sees the reduced unknowns (expand on entry, contract rows and columns on exit).
   bool                  _nsActive = false;
   size_t                _nsN = 0, _nsM = 0, _nsTau = 0;   //!< reduced counts
+  mutable t_Sweeps      _sweeps;     //!< see sweeps()
   std::vector<size_t>   _nsCol;      //!< full column -> reduced column (npos: an eliminated multiplier)
   std::vector<size_t>   _nsRow;      //!< full row -> reduced row (npos: a dropped constraint row)
   std::vector<double>   _nsX, _nsR;  //!< work: the full state and residual
@@ -1041,6 +1057,7 @@ OCFEMOL::eval_residual
 ( double t, double const* xc, double const* uc, double* rc )
 {
   if( !_shape.ran || !xc || !rc ) return false;
+  ++_sweeps.residual;
   xc = _expand( xc );                                            // the full state, when multipliers were eliminated
   // the collocated input vector: the caller's values, t in its own slot
   std::vector<double> inp( _nCollInp, 0. );
@@ -1199,6 +1216,7 @@ OCFEMOL::deriv_residual_full
   std::vector<double>& jac_val )
 {
   if( !_shape.ran || !_jacReady || !xc ) return false;
+  ++_sweeps.jacobian;
   bool const reduce = _nsActive;  xc = _expand( xc );
   size_t const ncol = _nCollVar + _nCollInp;
   // the FAD buffers, seeded by colour exactly as OCFESLV::_reset_autodiff seeds its own -- uc's slots coloured with xc
@@ -1226,6 +1244,52 @@ OCFEMOL::deriv_residual_full
     jac_ptr.push_back( jac_col.size() );
   }
   if( reduce ){ _contract_csr( jac_ptr, jac_col, jac_val, _nsM );  if( rc ) _contract_rows( rfull.data(), rc ); }
+  return true;
+}
+
+inline bool
+OCFEMOL::tangent_residual
+( double t, double const* xc, double const* uc, double const* txc, double const* tuc, unsigned nDir,
+  double* rc, double* dr )
+{
+  if( !_shape.ran || !xc || !txc || !dr || !nDir ) return false;
+  ++_sweeps.tangent;
+  bool const reduce = _nsActive;  size_t const nsta = n_reduced();  xc = _expand( xc );
+  // the directions of a full column are those of its reduced one (an eliminated multiplier: value 0, no direction)
+  auto seed = [&]( t_FAD& F, double const* tan ){
+    bool any = false;  for( unsigned d = 0; d < nDir && !any; ++d ) any = tan[d] != 0.;
+    if( !any ) return;
+    F.diff( 0, nDir );  for( unsigned d = 0; d < nDir; ++d ) F.d( d ) = tan[d]; };
+  std::vector<t_FAD> Fvar( _nCollVar ), Finp( _nCollInp ), Feqn( _nCollEqn );
+  std::vector<double> tan( nDir );
+  for( size_t i = 0; i < _nCollVar; ++i ){
+    Fvar[i] = xc[i];
+    size_t const c = reduce? _nsCol[i]: i;  if( c == std::string::npos ) continue;
+    for( unsigned d = 0; d < nDir; ++d ) tan[d] = txc[ c + (size_t)d*nsta ];
+    seed( Fvar[i], tan.data() );
+  }
+  size_t const it = _nCollInp? pos_input( _evolution_dom_var, {} ): 0;
+  for( size_t i = 0; i < _nCollInp; ++i ){
+    Finp[i] = ( i == it? t: ( uc? uc[i]: 0. ) );
+    if( !tuc ) continue;
+    for( unsigned d = 0; d < nDir; ++d ) tan[d] = tuc[ i + (size_t)d*_nCollInp ];
+    seed( Finp[i], tan.data() );
+  }
+  _reset_colloc( _OCFVar, _OCFInp, _OCFDom, _OCFCst );
+  _OCFEqn = OCVar<t_FAD>();  _wrkOCF.clear();
+  std::vector<t_FAD> Fcst( _vCstVal.begin(), _vCstVal.end() );          // the model's constants, as deriv_residual_full
+  for( size_t i = 0; i < _vCst.size() && i < Fcst.size(); ++i ) _OCFCst[i].update( &Fcst[i] );
+  _eval_eqn( Feqn.data(), Fvar.empty()? nullptr: Fvar.data(), Finp.empty()? nullptr: Finp.data(),
+             _OCFEqn, _OCFVar, _OCFInp, _OCFDom, _OCFCst, _wrkOCF );
+  // a reduced row is the sum of the full rows it stands for (_contract_rows), in value and in every direction
+  size_t const m = reduce? _nsM: _nCollEqn;
+  if( rc ) std::fill( rc, rc + m, 0. );
+  std::fill( dr, dr + m*nDir, 0. );
+  for( size_t r = 0; r < _nCollEqn; ++r ){
+    size_t const rr = reduce? _nsRow[r]: r;  if( rr == std::string::npos ) continue;
+    if( rc ) rc[rr] += Feqn[r].val();
+    if( Feqn[r].depend() ) for( unsigned d = 0; d < nDir; ++d ) dr[ rr + (size_t)d*m ] += Feqn[r].deriv( d );
+  }
   return true;
 }
 

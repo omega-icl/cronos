@@ -38,8 +38,12 @@ inline bool deriv_full( OCFEMOL* m, int kind, double t, double const* xc, double
 //! AD in double, dependence, symbolic insertion, and the sparse derivative.  The mass matrix is not part of the
 //! operation: the integrator's residual is  Mc(xc) d_t xc - Rc(t, xc)  with Mc from OCFEMOL::mass().
 //! MoL workplan 2026-10-31, phase 4.
+//! A derivative along ONE direction does not go through the Jacobian: the residual propagates tangents itself
+//! (FFOp::has_tangent, FFOp::tangent), with FFTanMOLRES as the operation that produces Rc's derivative along the
+//! tangents of its inputs in a single forward sweep (OCFEMOL::tangent_residual).
 ////////////////////////////////////////////////////////////////////////
 class FFGradMOLRES;
+class FFTanMOLRES;
 class FFMOLRES
 : public FFOp
 {
@@ -181,6 +185,23 @@ public:
       size_t* nnz, size_t** colnz )
     const;
 
+  // ---- tangents: one sweep through FFTanMOLRES
+  //! @brief The residual propagates its tangents itself where at most ONE sweep goes through it -- a directional
+  //! derivative, or a derivative in independents of which one, or none, is among its ancestors: one forward sweep
+  //! of the collocation, between one and three residuals, where its Jacobian takes a sweep of as many directions as
+  //! the pattern has colours; and where no independent reaches it, nothing at all -- deriv() gathers the pattern
+  //! and the entries of the whole Jacobian at every call, which every derivative of a row in ONE variable paid
+  //! (the divided form, the transitions, the reductions).  For more sweeps the Jacobian, formed once, is the
+  //! cheaper, and deriv() is called as before.  The outputs' operation has no tangent operation.
+  bool has_tangent
+    ( unsigned const nSweep )
+    const
+    { return _kind == RESIDUAL && nSweep <= 1; }
+  void tangent
+    ( unsigned const nRes, FFVar const* vRes, unsigned const nVar, FFVar const* vVar, FFVar const* const* vTan,
+      FFVar* vResTan )
+    const;
+
   // ---- identity in the DAG
   bool lt
     ( FFOp const* op )
@@ -287,6 +308,76 @@ public:
 
   bool lt( FFOp const* op ) const { if( data != op->data ) return data < op->data; return _kind < static_cast<FFGradMOLRES const*>( op )->_kind; }
   std::string name() const { std::ostringstream oss; oss << ( _name.empty()? ( _kind? "GradMOLFCT": "GradMOLRES" ): _name ) << "[" << _nnz + _nnu + _nRow << "]"; return oss.str(); }
+  bool commutative() const { return false; }
+};
+
+//! @brief The derivative of FFMOLRES along a direction as a DAG external operation: from the inputs [xc, uc] of
+//! the residual followed by their tangents [txc, tuc], the n_rows values of  dRc/dxc txc + dRc/duc tuc  -- the
+//! time slot's tangent included.  One forward sweep of the collocation (OCFEMOL::tangent_residual), whatever the
+//! tangents; a tangent that is a structural zero is the constant 0.
+////////////////////////////////////////////////////////////////////////
+class FFTanMOLRES
+: public FFOp
+{
+protected:
+  OCFEMOL*     _pMOL = nullptr;
+  size_t       _nSta = 0, _nInp = 1, _nRow = 0;
+  std::string  _name;
+
+public:
+  FFTanMOLRES
+    ()
+    : FFOp( EXTERN )
+    {}
+
+  //! @brief Insert over the operands [xc, uc, txc, tuc] (2 (n_states + n_input_slots) of them): see the class.
+  FFVar** operator()
+    ( size_t const nSta, size_t const nInp, FFVar const* pOpd, OCFEMOL* pMOL, std::string const& name )
+    {
+      _pMOL = pMOL; _nSta = nSta; _nInp = nInp; _nRow = molop::rows( pMOL, FFMOLRES::RESIDUAL ); _name = name;
+      data = pMOL;  owndata = false;
+      return insert_external_operation( *this, _nRow, 2*( nSta + nInp ), pOpd );
+    }
+
+  virtual void feval
+    ( std::type_info const& idU, unsigned const nRes, void* vRes, unsigned const nVar, void const* vVar, unsigned const* mVar )
+    const
+    {
+      if( mc::same_type( idU, typeid( FFVar ) ) )
+        return eval( nRes, static_cast<FFVar*>(vRes), nVar, static_cast<FFVar const*>(vVar), mVar );
+      else if( mc::same_type( idU, typeid( double ) ) )
+        return eval( nRes, static_cast<double*>(vRes), nVar, static_cast<double const*>(vVar), mVar );
+      throw std::runtime_error( "FFTanMOLRES::feval ** no evaluation method for type " + std::string( idU.name() ) + "\n" );
+    }
+
+  void eval
+    ( unsigned const nRes, double* vRes, unsigned const nVar, double const* vVar, unsigned const* mVar )
+    const
+    {
+      (void)mVar;
+      size_t const n = _nSta + _nInp;
+      if( !_pMOL || nVar != 2*n || nRes != _nRow ) throw std::runtime_error( "FFTanMOLRES::eval double ** size mismatch\n" );
+      double const* tuc = _pMOL->n_input_slots()? vVar + n + _nSta: nullptr;
+      if( !_pMOL->tangent_residual( vVar[ _nSta + _pMOL->time_slot() ], vVar, vVar + _nSta, vVar + n, tuc, 1, nullptr, vRes ) )
+        throw std::runtime_error( "FFTanMOLRES::eval double ** OCFEMOL::tangent_residual failed\n" );
+    }
+  void eval
+    ( unsigned const nRes, FFVar* vRes, unsigned const nVar, FFVar const* vVar, unsigned const* mVar )
+    const
+    {
+      (void)mVar;
+      FFTanMOLRES op;
+      FFVar** ppRes = op( _nSta, _nInp, vVar, _pMOL, _name );
+      for( unsigned k = 0; k < nRes; ++k ) vRes[k] = *ppRes[k];
+    }
+  template <typename U>
+  void eval
+    ( unsigned const nRes, U* vRes, unsigned const nVar, U const* vVar, unsigned const* mVar )
+    const
+    { throw std::runtime_error( "FFTanMOLRES::eval ** evaluation type not supported\n" ); }
+
+  bool lt( FFOp const* op ) const { return data < op->data; }
+  std::string name() const { std::ostringstream oss; oss << ( _name.empty()? "TanMOLRES": _name ) << "[" << _nRow << "]"; return oss.str(); }
   bool commutative() const { return false; }
 };
 
@@ -460,6 +551,29 @@ const
     for( size_t j = ptr[k]; j < ptr[k+1]; ++j ) vDer[k][m++] = ppG[j];
     for( size_t j = pu[k]; j < pu[k+1]; ++j ) vDer[k][m++] = ppG[ col.size() + j ];
     vDer[k][m] = ppG[ col.size() + cu.size() + k ];
+  }
+}
+
+inline void
+FFMOLRES::tangent
+( unsigned const nRes, FFVar const* vRes, unsigned const nVar, FFVar const* vVar, FFVar const* const* vTan,
+  FFVar* vResTan )
+const
+{
+  (void)vRes;
+  if( !_pMOL || nVar != _nSta + _nInp || nRes != _nRow ) throw std::runtime_error( "FFMOLRES::tangent ** size mismatch\n" );
+  std::vector<FFVar> vOpd( vVar, vVar + nVar );
+  for( unsigned i = 0; i < nVar; ++i ) vOpd.push_back( vTan[i]? *vTan[i]: FFVar( 0. ) );
+  FFTanMOLRES top;
+  FFVar** ppTan = top( _nSta, _nInp, vOpd.data(), _pMOL, _name.empty()? std::string(): "Tan" + _name );
+  // a row that reads no operand with a tangent keeps its structural zero; every row may read t (as deriv declares)
+  std::vector<size_t> ptr, col, pu, cu;  molop::pattern_x( _pMOL, _kind, ptr, col );  molop::pattern_u( _pMOL, _kind, pu, cu );
+  bool const tt = vTan[ _nSta + _pMOL->time_slot() ];
+  for( unsigned k = 0; k < nRes; ++k ){
+    bool any = tt;
+    for( size_t j = ptr[k]; j < ptr[k+1] && !any; ++j ) any = vTan[ col[j] ];
+    for( size_t j = pu[k]; j < pu[k+1] && !any; ++j ) any = vTan[ _nSta + cu[j] ];
+    if( any ) vResTan[k] = *ppTan[k];
   }
 }
 

@@ -2025,21 +2025,38 @@ BASE_DE::_decompose_ic
   auto slot = [&]( size_t const u ){ return u < _nx? 1+u: dot0 + ( u - _nx ); };   // an unknown's place in S.all / S.dVar
   for( auto& L : S.lev ){
     // the scalar blocks: each row with its own derivative, and what FFInv says of the row in its unknown -- the
-    // level's scalar unknowns the only independents (a row reads, among them, its own only)
+    // level's scalar unknowns the only independents (a row reads, among them, its own only).  The derivative is the
+    // system's Jacobian entry, an expression already built -- unless the level's rows go through an operation that
+    // propagates tangents itself (FFOp::has_tangent: the method of lines' residual), where that entry is an output of
+    // the operation's whole Jacobian: there, since a row reads its own unknown only among the level's scalars, the
+    // derivatives are ONE directional derivative of the rows, along the direction that is 1 on each of those
+    // unknowns -- a single sweep through the operation
     if( !L.sunk.empty() ){
       size_t const m = L.sunk.size();
-      std::map< std::pair<size_t,size_t>, size_t > diag;
-      for( size_t i = 0; i < m; ++i ) diag[ { L.srow[i], L.sunk[i] } ] = i;
       L.evalS.assign( 2*m, FFVar( 0. ) );
       for( size_t i = 0; i < m; ++i ) L.evalS[i] = S.row[ L.srow[i] ];
-      for( size_t e = 0; e < S.nnz; ++e ){ auto const it = diag.find( { S.jrow[e], S.jcol[e] } );  if( it != diag.end() ) L.evalS[ m + it->second ] = S.eval[ nr + e ]; }
+      FFSubgraph sgR = S.dag->subgraph( m, L.evalS.data() );                // the rows alone
+      bool tangent = false;
+      for( auto const* op : sgR.l_op ) if( op->type >= FFOp::EXTERN && op->has_tangent( 1 ) ){ tangent = true;  break; }
+      if( tangent ){
+        std::vector<FFVar> unk( m ), one( m, FFVar( 1. ) );
+        for( size_t i = 0; i < m; ++i ) unk[i] = S.all[ slot( L.sunk[i] ) ];
+        FFVar const* const dS = S.dag->DFAD( m, L.evalS.data(), m, unk.data(), one.data() );
+        for( size_t i = 0; i < m; ++i ) L.evalS[ m + i ] = dS[i];
+        delete[] dS;
+      }
+      else{
+        std::map< std::pair<size_t,size_t>, size_t > diag;
+        for( size_t i = 0; i < m; ++i ) diag[ { L.srow[i], L.sunk[i] } ] = i;
+        for( size_t e = 0; e < S.nnz; ++e ){ auto const it = diag.find( { S.jrow[e], S.jcol[e] } );  if( it != diag.end() ) L.evalS[ m + it->second ] = S.eval[ nr + e ]; }
+      }
       L.dS.assign( 2*m, 0. );
       L.sgS = S.dag->subgraph( L.evalS.size(), L.evalS.data() );
       L.saff.assign( m, 0 );
       try{
         std::vector<FFInv> iv( S.all.size() ), irow( m );
         for( size_t i = 0; i < m; ++i ) iv[ slot( L.sunk[i] ) ].indep( (int)i );
-        S.dag->eval( m, L.evalS.data(), irow.data(), S.all.size(), S.all.data(), iv.data() );
+        S.dag->eval( sgR, m, L.evalS.data(), irow.data(), S.all.size(), S.all.data(), iv.data() );
         for( size_t i = 0; i < m; ++i ){ auto const t = irow[i].inv( (int)i );  L.saff[i] = t.first && ( t.second == FFInv::L || t.second == FFInv::S ); }
       }
       catch( ... ){ L.saff.assign( m, 0 ); }                     // an operation FFInv cannot go through: none is known affine

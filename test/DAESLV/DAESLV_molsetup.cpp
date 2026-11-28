@@ -497,6 +497,36 @@ int main()
     }
     std::cout << "      SFAD: " << Je.size() << " nonzeros, " << matched << " matched to deriv_residual, max diff " << dj << "\n";
     check( "op: MC++'s sparse forward mode through the DAG reproduces deriv_residual exactly", matched == Je.size() && dj == 0. );
+    // a derivative along ONE direction does not go through the Jacobian: the residual propagates its tangents itself
+    // (FFOp::has_tangent), one sweep of the collocation along the direction (OCFEMOL::tangent_residual, FFTanMOLRES)
+    auto along = [&]( std::vector<FFVar> const& ind, std::vector<size_t> const& at, std::vector<double> const& v,
+                      OCFEMOL::t_Sweeps& sw, size_t& zeros ){
+      std::vector<FFVar> dir( v.begin(), v.end() );
+      FFVar const* pT = H.DFAD( m, rc.data(), ind.size(), ind.data(), dir.data() );
+      std::vector<FFVar> tan( pT, pT + m );  delete[] pT;
+      zeros = 0;  for( auto const& e : tan ) if( e.cst() ) ++zeros;
+      std::vector<double> tv( m ), ref( m, 0. );
+      oc.reset_sweeps();  H.eval( tan, tv, leaves, x );  sw = oc.sweeps();
+      for( size_t k = 0; k < Je.size(); ++k ) for( size_t i = 0; i < at.size(); ++i ) if( Jc[k] == at[i] ) ref[ Jr[k] ] += jv[k] * v[i];
+      double e = 0., sc = 0.;  for( size_t r = 0; r < m; ++r ){ e = std::max( e, std::fabs( tv[r] - ref[r] ) );  sc = std::max( sc, std::fabs( ref[r] ) ); }
+      return e / sc; };
+    { OCFEMOL::t_Sweeps sw;  size_t zeros = 0;
+      std::vector<size_t> at( n+1 );  std::vector<double> v( n+1 );  for( size_t i = 0; i <= n; ++i ){ at[i] = i;  v[i] = U( rng ) - 0.5; }
+      double const e = along( leaves, at, v, sw, zeros );
+      std::cout << "      DFAD along a direction over [xc, t]: " << sw.tangent << " tangent, " << sw.jacobian << " Jacobian, " << sw.residual
+                << " residual sweeps; against the Jacobian's product " << e << " relative\n";
+      check( "op: a directional derivative is ONE tangent sweep of the collocation -- no Jacobian sweep, no residual", sw.tangent == 1 && sw.jacobian == 0 && sw.residual == 0 );
+      check( "op: ... equal to the Jacobian's product with the direction", e <= 1e-13 );
+      double const e1 = along( { xc[0] }, { 0 }, { 1. }, sw, zeros );
+      std::cout << "      DFAD in xc[0] alone: " << zeros << " of " << m << " rows the constant 0; against the Jacobian's column " << e1 << " relative\n";
+      check( "op: a row that reads nothing the direction moves keeps its structural zero", zeros > 0 && zeros < m && e1 <= 1e-13 && sw.tangent == 1 && sw.jacobian == 0 );
+      auto Jt = H.SFAD( rc, std::vector<FFVar>{ tt } );  auto const& Jte = std::get<2>(Jt);  auto const& Jtr = std::get<0>(Jt);
+      std::vector<double> jt( Jte.size() );  oc.reset_sweeps();  H.eval( Jte, jt, leaves, x );  sw = oc.sweeps();
+      double et = 0.;  for( size_t k = 0; k < Jte.size(); ++k ) et = std::max( et, std::fabs( jt[k] - drdt[ Jtr[k] ] ) );
+      std::cout << "      SFAD in t alone: " << sw.tangent << " tangent, " << sw.jacobian << " Jacobian sweeps; against dRc/dt " << et << "\n";
+      check( "op: a derivative in ONE independent (t alone) is a tangent sweep too", Jte.size() == m && sw.tangent == 1 && sw.jacobian == 0 && et <= 1e-13 );
+      oc.reset_sweeps();  H.eval( Je, jv, leaves, x );  sw = oc.sweeps();
+      check( "op: the Jacobian in all of [xc, t] is still ONE Jacobian sweep, no tangent", sw.jacobian == 1 && sw.tangent == 0 ); }
     // the Ini stream as pointwise expressions in the same DAG (initial_expression -- the vectorised FFMOLINI was retired,
     // the integrator peels INITIAL rows one at a time): each evaluates like eval_initial, and its derivative on the rod
     // (u - 0) is the identity on the target

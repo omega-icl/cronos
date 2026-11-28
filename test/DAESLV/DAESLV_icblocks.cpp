@@ -37,6 +37,10 @@
 //   (K) a scalar at its root where its row's derivative vanishes (0 = w^2 - x at x = 0) is a rank-deficient root: said,
 //       as the whole-system iteration says it when it factorises there (DAESLV_test2 (B)).  Where EVERY row is at its
 //       root the whole-system solve factorises nothing and says nothing: printed, not asserted.
+// 28 Nov 2026, from the cost of the default (DAESLV_molburger_elem: an initialisation by levels twice the whole solve's):
+//   (L) the method of lines: the derivative of a level's scalar blocks is ONE tangent sweep of the residual
+//       (OCFEMOL::tangent_residual through FFTanMOLRES) -- it was entries of the system's Jacobian, each evaluation of a
+//       level's scalars a sweep of the residual's whole Jacobian.
 #include <cmath>
 #include <iomanip>
 #include <iostream>
@@ -322,6 +326,47 @@ int main()
     check( "w at its root with a zero derivative: reported RANK_DEFICIENT, naming w", B.setup && B.R.status == BASE_KINSOL::RANK_DEFICIENT
            && B.R.message.find( "w = 0" ) != std::string::npos && B.R.message.find( "SINGULAR" ) != std::string::npos );
     check( "... and not where the root is simple (x(0) = 4, w = 2): converged", R.setup && R.R.status == BASE_KINSOL::OK ); }
+
+  std::cout << "(L) the method of lines: u_t = u_zz - u^2 on (0,1), u(0,z) = 2 -- what the start costs; one element with u = 2 at z = 0\n"
+            << "    and zero flux at z = 1, then four elements with zero flux at both ends\n";
+  { struct Mol { bool ok = false;  BASE_KINSOL::Report R;  std::vector<double> y, yp;  OCFEMOL::t_Sweeps sw;  size_t scalars = 0, unknowns = 0; };
+    auto mol = [&]( bool blocks, int nel ){
+      Mol O;
+      FFGraph G;  DAESLV_IDAS M;  M.set_dag( &G );  FFPartial OpP;
+      FFVar t = G.add_var( "t" ), z = G.add_var( "z" ), u = G.add_var( "u" );
+      int const ALL = FFDom::ALL, LB = FFDom::LB, UB = FFDom::UB;
+      M.add_domain( t, FFDom( 0., 0.1, 1, FFDom::LGR, 2 ) );  M.add_domain( z, FFDom( 0., 1., nel, FFDom::LGL, 5 ) );  M.set_evolution_domain( t );
+      M.add_state( u, { t, z } );  M.update_ref( u, 1. );
+      M.add_equation( OpP( u, t ) - OpP( u, { { z, 2 } } ) + u*u, { t, z }, { ALL-LB, ALL-LB-UB }, FFModel::EqnRole::INTERIOR );
+      M.add_equation( u - 2.,      { t, z }, { LB, ALL },    FFModel::EqnRole::INITIAL );
+      M.add_equation( nel == 1? u - 2.: OpP( u, z ), { t, z }, { ALL-LB, LB }, FFModel::EqnRole::BOUNDARY );
+      M.add_equation( OpP( u, z ), { t, z }, { ALL-LB, UB }, FFModel::EqnRole::BOUNDARY );
+      M.options.INTERFACE.IMPOSITION = OCFEMOL::Options::IC_STRONG;
+      M.options.DISPLAY_LEVEL = 0;  M.options.SOLVE.VERBOSE = 0;
+      M.options.INITIAL.DECOMPOSITION = blocks? BASE_IDAS::Options::t_Initial::BLOCK_TRIANGULAR: BASE_IDAS::Options::t_Initial::MONOLITHIC;
+      if( !M.setup() || !M.semidiscrete_model() ) return O;
+      O.scalars = M.ic_decomposition().scalars;  O.unknowns = M.ic_decomposition().unknowns;
+      M.semidiscrete_model()->reset_sweeps();
+      O.R = M.solve_ic( O.y, O.yp );
+      O.sw = M.semidiscrete_model()->sweeps();
+      O.ok = true;
+      return O; };
+    for( int nel : { 1, 4 } ){
+    Mol const B = mol( true, nel ), W = mol( false, nel );
+    double d = 0.;
+    if( B.ok && W.ok && B.y.size() == W.y.size() && B.yp.size() == W.yp.size() ){
+      for( size_t i = 0; i < B.y.size(); ++i )  d = std::max( d, std::fabs( B.y[i] - W.y[i] ) );
+      for( size_t i = 0; i < B.yp.size(); ++i ) d = std::max( d, std::fabs( B.yp[i] - W.yp[i] ) ); }
+    else d = 1.;
+    std::cout << "    " << nel << ( nel == 1? " element": " elements" ) << ", by levels (" << B.scalars << " scalar blocks of " << B.unknowns << " unknowns): " << B.sw.residual << " residual, " << B.sw.tangent
+              << " tangent, " << B.sw.jacobian << " Jacobian sweeps;  as one system: " << W.sw.residual << " residual, " << W.sw.tangent << " tangent, "
+              << W.sw.jacobian << " Jacobian sweeps;  the two points differ by " << d << "\n";
+    // the Jacobian sweeps left by levels are the Newton iterations' (a level's larger blocks, the whole system at the end)
+    check( nel == 1? "every block a scalar: their derivatives are tangent sweeps -- no more Jacobian sweeps by levels than as one system"
+                   : "a block of six among the scalars: likewise",
+           B.ok && B.R.status == BASE_KINSOL::OK && ( nel == 1? B.scalars == B.unknowns: B.scalars < B.unknowns )
+           && B.sw.tangent > 0 && B.sw.jacobian <= W.sw.jacobian );
+    check( "... and the point is the whole-system solve's, which sweeps the Jacobian", W.ok && W.R.status == BASE_KINSOL::OK && W.sw.jacobian > 0 && d < 1e-9 ); } }
 
   std::cout << "\n  DAESLV_icblocks: " << n_pass << " passed, " << n_fail << " failed -- " << ( n_fail? "FAILURES": "ALL PASS" ) << "\n";
   return n_fail? 1: 0;

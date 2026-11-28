@@ -403,6 +403,20 @@ class BASE_DE
       return _ic_block_triangular();
     }
 
+  //! @brief Whether the records of OUTPUT.RESRECORD are INTERPOLATED (the consumer's OUTPUT.RECORDING) rather than
+  //! points the integrator is told to stop at.  CRONOS_RECORDING = INTERPOLATED | AT_STOPS overrides the option, for a
+  //! corpus-wide comparison of the two.
+  static bool _record_interpolated
+    ( bool const option )
+    {
+      if( char const* e = std::getenv( "CRONOS_RECORDING" ) ){
+        std::string const v( e );
+        if( v == "INTERPOLATED" ) return true;
+        if( v == "AT_STOPS" ) return false;
+      }
+      return option;
+    }
+
   //! @brief Whether to take the explicit fast path where every INITIAL row pins one state linearly with
   //! no derivative.  There the divided form is exact and a Newton iteration buys nothing, so this is on
   //! by default; a consumer exposes it so the solve can be forced for comparison.

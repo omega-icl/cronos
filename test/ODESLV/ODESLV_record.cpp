@@ -6,6 +6,8 @@
 //
 //   x' = -k x , x(0) = a , on [0,1];  f = int_0^1 x dt
 //   x(t) = a e^{-k t}, so every recorded state row is checkable against the closed form.
+// 28 Nov 2026: (E) OUTPUT.RECORDING = INTERPOLATED -- the records read from the steps that pass them, the integration
+// that of no record to the bit.
 #include <cmath>
 #include <fstream>
 #include <iomanip>
@@ -145,6 +147,72 @@ int main()
       check( "x at the last stage time = a e^-k", X.back().at(0), A*std::exp(-K), 1e-7 );
       check( "val_state_init() = x(0) = a",       I.val_state_init().at(0), A, 1e-9 );
     } }
+
+  // ------------------------------------------------------------------ E: OUTPUT.RECORDING = INTERPOLATED
+  // AT_STOPS (the default) tells the integrator to stop at every record: the step is cut there and regrown, so the
+  // integration -- its cost and, within the tolerance, its results -- depends on how many records are asked for.
+  // INTERPOLATED runs the integrator to the stage end a step at a time, as with no record, and reads each record from
+  // the step that passes it: the same integration whatever RESRECORD is, to the bit.
+  //   the model above at rtol = atol = 1e-9
+  { std::cout << "\n--- E. OUTPUT.RECORDING = INTERPOLATED: the records read from the steps, the integration that of no record\n";
+    double const TOL = 1e-9;
+    struct Run { bool ok = false;  unsigned steps = 0, fsteps = 0;  double f = 0., gf[2] = { 0., 0. }, ga[2] = { 0., 0. };
+                 decltype( I.results_solve ) R, R2;  decltype( I.results_fsens ) S;  size_t nadj = 0; };
+    auto run = [&]( unsigned const nrec, bool const interpolated ){
+      Run O;
+      FFGraph G2;  ODESLV_CVODES D( &G2 );
+      FFVar t2 = G2.add_var("t"), x2 = G2.add_var("x(t)"), k2 = G2.add_var("k"), a2 = G2.add_var("a");
+      D.add_domain( t2, FFDom( 0., 1., 4, FFDom::LGR, 4 ) );
+      D.add_state( x2, {t2} );  D.add_input( k2 );  D.add_input( a2 );
+      D.set_evolution_domain( t2 );  D.update_ref( x2, 1. );
+      D.add_equation( OpP( x2, t2 ) + k2*x2, {t2}, {TI}, io );
+      D.add_equation( x2 - a2,               {t2}, {FFDom::LB}, ii );
+      D.add_output( OpI( std::vector<FFVar>{ x2 }, { t2 } )[0] );
+      D.options.SOLVE.INTMETH = BASE_CVODES::Options::MSBDF;  D.options.SOLVE.NLINSOL = BASE_CVODES::Options::NEWTON;  D.options.SOLVE.LINSOL = BASE_CVODES::Options::DENSE;
+      D.options.SOLVE.RTOL  = D.options.SOLVE.ATOL  = D.options.SOLVE.RTOLS = D.options.SOLVE.ATOLS = TOL;
+      D.options.SOLVE.RTOLB = D.options.SOLVE.ATOLB = TOL;
+      D.options.OUTPUT.RESRECORD = nrec;  D.options.DISPLAY_LEVEL = 0;  D.options.SOLVE.VERBOSE = 0;
+      if( interpolated ) D.options.OUTPUT.RECORDING = ODESLV_CVODES::Options::t_Output::INTERPOLATED;
+      if( !D.setup() ) return O;
+      size_t const j2k = D.parameter_index( k2 )[0], j2a = D.parameter_index( a2 )[0];
+      std::vector<double> Q( D.np(), 0. );  Q[j2k] = K;  Q[j2a] = A;
+      D.solve( Q );
+      O.steps = D.stats_solve.numSteps;  O.f = D.val_function()[0];  O.R = D.results_solve;
+      D.solve_fsens( Q );
+      O.fsteps = D.stats_fsens.numSteps;  O.S = D.results_fsens;  O.R2 = D.results_solve;
+      O.gf[0] = D.val_function_gradient()[j2k][0];  O.gf[1] = D.val_function_gradient()[j2a][0];
+      D.solve_asens( Q );
+      O.ga[0] = D.val_function_gradient()[j2k][0];  O.ga[1] = D.val_function_gradient()[j2a][0];
+      O.nadj = D.results_asens.empty()? 0: D.results_asens[0].size();
+      O.ok = true;  return O; };
+    Run const N = run( 0, false ), St = run( 50, false ), In = run( 50, true ), I7 = run( 7, true );
+    check_bool( "the four runs complete", N.ok && St.ok && In.ok && I7.ok );
+    std::cout << "    steps of solve / solve_fsens:  no record " << N.steps << " / " << N.fsteps << ";  50 per stage AT_STOPS " << St.steps << " / " << St.fsteps
+              << ";  INTERPOLATED " << In.steps << " / " << In.fsteps << ";  7 per stage INTERPOLATED " << I7.steps << " / " << I7.fsteps << "\n";
+    check_bool( "INTERPOLATED: the steps of no record", In.steps == N.steps && I7.steps == N.steps && In.fsteps == N.fsteps && I7.fsteps == N.fsteps );
+    std::cout << "    f: no record " << std::scientific << std::setprecision(16) << N.f << ", AT_STOPS " << St.f << ", INTERPOLATED " << In.f << "\n";
+    check_bool( "... and its output TO THE BIT", In.f == N.f && I7.f == N.f );
+    check_bool( "... and its forward gradient", In.gf[0] == N.gf[0] && In.gf[1] == N.gf[1] && I7.gf[0] == N.gf[0] && I7.gf[1] == N.gf[1] );
+    bool grid = In.R.size() == St.R.size() && In.R2.size() == St.R2.size() && In.S.size() == St.S.size() && In.nadj == St.nadj;
+    for( size_t r = 0; grid && r < In.R.size(); ++r ) grid = ( In.R[r].t == St.R[r].t );
+    check_bool( "the records on the grid of AT_STOPS", grid );
+    // every record against the closed form: x and the running quadrature, of solve and of solve_fsens; the sensitivities
+    auto worst = [&]( Run const& O, double& ex, double& eq, double& es ){
+      ex = eq = es = 0.;
+      for( auto const* RR : { &O.R, &O.R2 } ) for( auto const& r : *RR ){ double const e = std::exp( -K*r.t );
+        ex = std::max( ex, std::fabs( r.x[0] - A*e ) );  eq = std::max( eq, std::fabs( r.x[1] - A*( 1. - e )/K ) ); }
+      if( O.S.size() == 2 ) for( size_t r = 0; r < O.S[ja].size(); ++r ){ double const tt = O.S[ja][r].t, e = std::exp( -K*tt );
+        es = std::max( es, std::fabs( O.S[ja][r].x[0] - e ) );            es = std::max( es, std::fabs( O.S[jk][r].x[0] + A*tt*e ) );
+        es = std::max( es, std::fabs( O.S[ja][r].x[1] - ( 1. - e )/K ) ); es = std::max( es, std::fabs( O.S[jk][r].x[1] - A*( K*tt*e - ( 1. - e ) )/( K*K ) ) ); } };
+    double sx, sq, ss, ix, iq, is;  worst( St, sx, sq, ss );  worst( In, ix, iq, is );
+    std::cout << std::setprecision(1) << "    worst over the records, AT_STOPS | INTERPOLATED:  x " << sx << " | " << ix << ";  int x " << sq << " | " << iq
+              << ";  sensitivities " << ss << " | " << is << "\n";
+    check_bool( "every interpolated record within 100 tol", ix < 100.*TOL && iq < 100.*TOL );
+    check_bool( "... the sensitivity records too", is < 100.*TOL && In.S.size() == 2 );
+    // the backward sweep reaches its records by interpolation in either mode, and sizes its first step from the first
+    // of them: the adjoint gradient is that of no record to the tolerance, not to the bit
+    std::cout << std::setprecision(16) << "    adjoint d f/dk: no record " << N.ga[0] << ", INTERPOLATED " << In.ga[0] << "\n";
+    check_bool( "the adjoint gradient: that of no record", std::fabs( In.ga[0] - N.ga[0] ) < 100.*TOL && std::fabs( In.ga[1] - N.ga[1] ) < 100.*TOL ); }
 
   std::cout << "\n==========  ODESLV_record: " << n_pass << " passed, " << n_fail << " failed -- "
             << ( n_fail? "FAILURES": "ALL PASS" ) << "  ==========\n\n";

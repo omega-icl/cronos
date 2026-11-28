@@ -25,9 +25,21 @@ bind_odeslv_options(PyOpt& c)
       "OCFESLV's option of the same name. The model's own verbosity stays "
       "DISPLAY_LEVEL, inherited from FFModel::Options.");
   c_OUTPUT.def(py::init<>());
+  py::enum_<mc::ODESLV_CVODES::Options::t_Output::Recording>(
+      c_OUTPUT, "Recording", "How the points of RESRECORD are reached")
+      .value("AT_STOPS", mc::ODESLV_CVODES::Options::t_Output::AT_STOPS,
+             "the integrator is told to STOP at each (the default): a recorded "
+             "row is a point it landed")
+      .value("INTERPOLATED", mc::ODESLV_CVODES::Options::t_Output::INTERPOLATED,
+             "the integrator runs to the end of the stage one step at a time, "
+             "as with no record, and")
+      .export_values();
   c_OUTPUT.def_readwrite("RESRECORD",
                          &mc::ODESLV_CVODES::Options::t_Output::RESRECORD,
                          "Whether or not to record results (default: 0)");
+  c_OUTPUT.def_readwrite("RECORDING",
+                         &mc::ODESLV_CVODES::Options::t_Output::RECORDING,
+                         "how the points of RESRECORD are reached (AT_STOPS)");
   c.def_readwrite(
       "OUTPUT", &mc::ODESLV_CVODES::Options::OUTPUT,
       "What the solver records or emits. DISPLAY is gone: it was an int whose "

@@ -200,6 +200,19 @@ public:
     {
       //! @brief Whether or not to record results (default: 0)
       unsigned RESRECORD = 0;
+      //! @brief How the points of RESRECORD are reached
+      enum Recording {
+        AT_STOPS = 0,       //!< the integrator is told to STOP at each (the default): a recorded row is a point it landed
+                            //!< on.  The step is cut at every record and regrown after it, so the integration itself --
+                            //!< its cost, and its results within the tolerance -- depends on RESRECORD
+        INTERPOLATED        //!< the integrator runs to the end of the stage one step at a time, as with no record, and
+                            //!< each record is read from the step that passes it (the interpolant of the method, of the
+                            //!< order of the step): the integration does not depend on RESRECORD.  The records carry the
+                            //!< integration's own error; a state held by an algebraic row is on that row to the same
+                            //!< accuracy, not to the corrector's.  CRONOS_RECORDING = INTERPOLATED | AT_STOPS overrides it
+      };
+      //! @brief how the points of RESRECORD are reached (AT_STOPS)
+      Recording RECORDING = AT_STOPS;
     } OUTPUT;
 
     //! @brief How the initial conditions are resolved.  An ODE consumer has one too, because the INITIAL
@@ -1239,12 +1252,42 @@ ODESLV_CVODES::_states_stage
   //if( _check_cv_flag( &_cv_flag, "CVodeSetInterpolateStopTime", 1 ) )
   //  { _END_STA(); return STATUS::FATAL; }
  
-  unsigned const NSTEP = options.OUTPUT.RESRECORD? options.OUTPUT.RESRECORD: 1;
+  // OUTPUT.RECORDING = INTERPOLATED: the integrator is given ONE stop time, the end of the stage, and advanced a step
+  // at a time, exactly as it runs with no record (its first step is sized from the stage end, not from the first
+  // record); each record is read from the step that passes it.  Nothing to interpolate where nothing is recorded: the
+  // forward pass of an adjoint solve then runs straight to the stage end.
+  bool const interp = options.OUTPUT.RESRECORD > 1 && _record_interpolated( options.OUTPUT.RECORDING == Options::t_Output::INTERPOLATED );
+  unsigned const NSTEP = ( options.OUTPUT.RESRECORD && ( record || !interp ) )? options.OUTPUT.RESRECORD: 1;
   double const TSTEP = ( _dT[istg+1] - t ) / NSTEP;
   double TSTOP = t + TSTEP;
+  double tn = t;  bool at_end = false;        // INTERPOLATED: the integrator's own time, and whether it has landed on the stage end
+  N_Vector Nr = interp && NSTEP > 1? N_VClone( Nx ): nullptr;   // an interior record; Nx stays what the integrator returned
+  if( interp ){
+    _cv_flag = CVodeSetStopTime( _cv_mem, _dT[istg+1] );
+    if( _check_cv_flag( &_cv_flag, "CVodeSetStopTime", 1 ) )
+      { if( Nr ) N_VDestroy( Nr );  _END_STA(); return STATUS::FATAL; }
+  }
   for( unsigned k=0; k<NSTEP; k++, TSTOP+=TSTEP ){
 
     if( k+1 == NSTEP ) TSTOP = _dT[istg+1];
+    if( interp ){
+      while( !at_end && ( k+1 == NSTEP || tn < TSTOP ) ){
+        if( !store )
+          _cv_flag = CVode( _cv_mem, _dT[istg+1], Nx, &tn, CV_ONE_STEP );
+        else
+          _cv_flag = CVodeF( _cv_mem, _dT[istg+1], Nx, &tn, CV_ONE_STEP, &_nchk );
+        if( _check_cv_flag( &_cv_flag, store?"CVodeF":"CVode", 1 ) )
+          { if( Nr ) N_VDestroy( Nr );  throw Exceptions( Exceptions::INTERN ); }
+        at_end = ( _cv_flag == CV_TSTOP_RETURN );
+      }
+      if( k+1 == NSTEP ) t = tn;
+      else if( record ){
+        _cv_flag = CVodeGetDky( _cv_mem, TSTOP, 0, Nr );
+        if( _check_cv_flag( &_cv_flag, "CVodeGetDky", 1 ) )
+          { N_VDestroy( Nr );  _END_STA(); return STATUS::FATAL; }
+      }
+    }
+    else{
     _cv_flag = CVodeSetStopTime( _cv_mem, TSTOP );
     if( _check_cv_flag( &_cv_flag, "CVodeSetStopTime", 1 ) )
       { _END_STA(); return STATUS::FATAL; }
@@ -1260,6 +1303,7 @@ ODESLV_CVODES::_states_stage
     if( _check_cv_flag( &_cv_flag, store?"CVodeF":"CVode", 1 ) )
      //|| (options.SOLVE.NMAX && stats_solve.numSteps > options.SOLVE.NMAX) )
       throw Exceptions( Exceptions::INTERN );
+    }
 
     // intermediate record
     if( record ){
@@ -1269,9 +1313,10 @@ ODESLV_CVODES::_states_stage
         //_cv_flag = CVodeGetQuad( _cv_mem, &t, Nq );
         _cv_flag = CVodeGetQuadDky( _cv_mem, TSTOP, 0, Nq );
         if( _check_cv_flag(&_cv_flag, "CVodeGetQuad", 1) )
-          { _END_STA(); return STATUS::FATAL; }
+          { if( Nr ) N_VDestroy( Nr );  _END_STA(); return STATUS::FATAL; }
       }
-      results_solve.push_back( Results( TSTOP, _nx, NV_DATA_S(Nx), _nq, _nq? NV_DATA_S(Nq): nullptr ) );
+      N_Vector const Nrec = ( interp && k+1 < NSTEP )? Nr: Nx;      // the state at TSTOP
+      results_solve.push_back( Results( TSTOP, _nx, NV_DATA_S(Nrec), _nq, _nq? NV_DATA_S(Nq): nullptr ) );
 
       // Display / return stage results
       //_GET_D_STA( NV_DATA_S(Nx), _nq && Nq? NV_DATA_S(Nq): nullptr );
@@ -1281,6 +1326,7 @@ ODESLV_CVODES::_states_stage
       //}
     }
   }
+  if( Nr ) N_VDestroy( Nr );
 
   { long int nstp = 0;   // this stage's steps, so a mid-solve restart cannot lose the earlier ones
     if( !CVodeGetNumSteps( _cv_mem, &nstp ) ){ stats_solve.numSteps += nstp - _nstpPrev; _nstpPrev = nstp; } }
@@ -2494,31 +2540,55 @@ ODESLV_CVODES::_states_FSA
       if( _check_cv_flag(&_cv_flag, "CVodeSetStopTime", 1) )
         { _END_STA(); _END_SEN( stats_fsens ); return STATUS::FATAL; }
 
+      // The stop time was always the stage end here; the records are reached in NORMAL mode (interpolated, but the
+      // first step is sized from the first of them).  OUTPUT.RECORDING = INTERPOLATED: a step at a time to the stage
+      // end, as with no record, each record read from the step that passes it (see _states_stage).
+      bool const interp = NSTEP > 1 && _record_interpolated( options.OUTPUT.RECORDING == Options::t_Output::INTERPOLATED );
+      double tn = _t;  bool at_end = false;
+      N_Vector Nr = interp? N_VClone( _Nx ): nullptr;
       const double TSTEP = ( _dT[_istg+1] - _t ) / NSTEP;
       double TSTOP = _t+TSTEP;
       for( unsigned k=0; k<NSTEP; k++, TSTOP+=TSTEP ){
         if( k+1 == NSTEP ) TSTOP = _dT[_istg+1];
+        bool const inner = interp && k+1 < NSTEP;        // an interior record of the interpolated kind
+        if( interp ){
+          while( !at_end && ( k+1 == NSTEP || tn < TSTOP ) ){
+            _cv_flag = CVode( _cv_mem, _dT[_istg+1], _Nx, &tn, CV_ONE_STEP );
+            if( _check_cv_flag( &_cv_flag, "CVode", 1 ) )
+              { N_VDestroy( Nr );  throw Exceptions( Exceptions::INTERN ); }
+            at_end = ( _cv_flag == CV_TSTOP_RETURN );
+          }
+          _t = inner? TSTOP: tn;
+          if( inner ){
+            _cv_flag = CVodeGetDky( _cv_mem, TSTOP, 0, Nr );
+            if( _check_cv_flag( &_cv_flag, "CVodeGetDky", 1 ) )
+              { N_VDestroy( Nr );  _END_STA(); _END_SEN( stats_fsens ); return STATUS::FATAL; }
+          }
+        }
+        else{
         _cv_flag = CVode( _cv_mem, TSTOP, _Nx, &_t, CV_NORMAL );
         if( _check_cv_flag( &_cv_flag, "CVode", 1 ) )
          //|| (options.SOLVE.NMAX && stats_fsens.numSteps > options.SOLVE.NMAX) )
           throw Exceptions( Exceptions::INTERN );
+        }
 
         // intermediate record
         if( options.OUTPUT.RESRECORD ){
           if( _nq ){
-            _cv_flag = CVodeGetQuad( _cv_mem, &_t, _Nq );
+            _cv_flag = inner? CVodeGetQuadDky( _cv_mem, TSTOP, 0, _Nq ): CVodeGetQuad( _cv_mem, &_t, _Nq );
             if( _check_cv_flag(&_cv_flag, "CVodeGetQuad", 1) )
-              { _END_STA(); _END_SEN( stats_fsens ); return STATUS::FATAL; }
+              { if( Nr ) N_VDestroy( Nr );  _END_STA(); _END_SEN( stats_fsens ); return STATUS::FATAL; }
           }
-          results_solve.push_back( Results( _t, _nx, NV_DATA_S(_Nx), _nq, _nq? NV_DATA_S(_Nq): nullptr ) );
+          N_Vector const Nrec = inner? Nr: _Nx;                     // the state at _t
+          results_solve.push_back( Results( _t, _nx, NV_DATA_S(Nrec), _nq, _nq? NV_DATA_S(_Nq): nullptr ) );
           for( _isen=0; _isen<_nsen; _isen++ ){
-            _cv_flag = CVodeGetSens1(_cv_mem, &_t, _isen, _Ny[_isen] );
+            _cv_flag = inner? CVodeGetSensDky1( _cv_mem, TSTOP, 0, _isen, _Ny[_isen] ): CVodeGetSens1(_cv_mem, &_t, _isen, _Ny[_isen] );
             if( _check_cv_flag( &_cv_flag, "CVodeGetSens", 1) )
-             { _END_STA(); _END_SEN( stats_fsens ); return STATUS::FATAL; }
+             { if( Nr ) N_VDestroy( Nr );  _END_STA(); _END_SEN( stats_fsens ); return STATUS::FATAL; }
             if( _nq ){
-              _cv_flag = CVodeGetQuadSens1(_cv_mem, &_t, _isen, _Nyq[_isen]);
+              _cv_flag = inner? CVodeGetQuadSensDky1( _cv_mem, TSTOP, 0, _isen, _Nyq[_isen] ): CVodeGetQuadSens1(_cv_mem, &_t, _isen, _Nyq[_isen]);
               if( _check_cv_flag( &_cv_flag, "CVodeGetQuadSens", 1) )
-                { _END_STA(); _END_SEN( stats_fsens ); return STATUS::FATAL; }
+                { if( Nr ) N_VDestroy( Nr );  _END_STA(); _END_SEN( stats_fsens ); return STATUS::FATAL; }
               //for( unsigned iq=0; iq<_nq; ++iq )
               //  std::cerr << "_Nyq[" << _isen << "][" << iq << "] = " << NV_DATA_S(_Nyq[_isen])[iq] << std::endl;
             }
@@ -2526,6 +2596,7 @@ ODESLV_CVODES::_states_FSA
           }
         }
       }
+      if( Nr ) N_VDestroy( Nr );
 
       // Intermediate states and quadratures
       if( _nq ){

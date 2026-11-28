@@ -6,6 +6,8 @@
 //
 //   x' = -k x , x(0) = a , on [0,1] in 4 stages;  f = int_0^1 x dt
 //   x(t) = a e^{-k t}, so every recorded row is checkable against the closed form.
+// 28 Nov 2026: (E) OUTPUT.RECORDING = INTERPOLATED -- the records read from the steps that pass them, the integration
+// that of no record to the bit (with an algebraic state, 0 = y - x^2, so that a record's place on an algebraic row shows).
 #include <cmath>
 #include <fstream>
 #include <iomanip>
@@ -82,6 +84,10 @@ int main()
     bool allok = true;
     for( auto const& r : R ) if( std::fabs( r.x[0] - A*std::exp(-K*r.t) ) > 1e-7 ) allok = false;
     check_bool( "EVERY row matches a e^{-k t}", allok );
+    // ... and its running quadrature, a (1 - e^{-k t})/k: the stage-END rows carried the previous stage time's (28 Nov 2026)
+    bool qok = true;
+    for( auto const& r : R ) if( std::fabs( r.x[1] - A*( 1. - std::exp(-K*r.t) )/K ) > 1e-7 ) qok = false;
+    check_bool( "EVERY row's quadrature matches too", qok );
 
     std::ofstream os( "DAESLV_record_sta.dat" );
     M.record_solve( os );  os.close();
@@ -145,6 +151,72 @@ int main()
       check( "record_asens() wrote one line per row",
              (double)count_lines( "DAESLV_record_adj.dat" ), (double)A_[0].size(), 0. );
     } }
+
+  // ------------------------------------------------------------------ E: OUTPUT.RECORDING = INTERPOLATED
+  // AT_STOPS (the default) tells the integrator to stop at every record: the step is cut there and regrown, so the
+  // integration -- its cost and, within the tolerance, its results -- depends on how many records are asked for.
+  // INTERPOLATED runs the integrator to the stage end a step at a time, as with no record, and reads each record from
+  // the step that passes it: the same integration whatever RESRECORD is, to the bit.
+  //   x' = -k x,  0 = y - x^2,  x(0) = a;  f = int_0^1 x dt;  rtol = atol = 1e-9
+  { std::cout << "\n--- E. OUTPUT.RECORDING = INTERPOLATED: the records read from the steps, the integration that of no record\n";
+    double const TOL = 1e-9;
+    struct Run { bool ok = false;  unsigned steps = 0, fsteps = 0;  double f = 0., gf[2] = { 0., 0. }, ga[2] = { 0., 0. };
+                 decltype( M.results_solve ) R;  decltype( M.results_fsens ) S;  size_t nadj = 0; };
+    auto run = [&]( unsigned const nrec, bool const interpolated ){
+      Run O;
+      FFGraph G2;  DAESLV_IDAS D;  D.set_dag( &G2 );
+      FFVar t2 = G2.add_var("t"), x2 = G2.add_var("x(t)"), y2 = G2.add_var("y(t)"), k2 = G2.add_var("k"), a2 = G2.add_var("a");
+      D.add_domain( t2, FFDom( 0., 1., 4, FFDom::LGR, 4 ) );
+      D.add_state( x2, {t2} );  D.add_state( y2, {t2} );  D.add_input( k2 );  D.add_input( a2 );
+      D.set_evolution_domain( t2 );  D.update_ref( x2, 1. );  D.update_ref( y2, 1. );
+      D.add_equation( OpP( x2, t2 ) + k2*x2, {t2}, {TI}, io );
+      D.add_equation( y2 - x2*x2,            {t2}, {FFDom::ALL}, io );
+      D.add_equation( x2 - a2,               {t2}, {FFDom::LB}, ii );
+      D.add_output( OpI( std::vector<FFVar>{ x2 }, { t2 } )[0] );
+      D.options.SOLVE.RTOL  = D.options.SOLVE.ATOL  = TOL;
+      D.options.SOLVE.RTOLB = D.options.SOLVE.ATOLB = TOL;
+      D.options.OUTPUT.RESRECORD = nrec;  D.options.DISPLAY_LEVEL = 0;  D.options.SOLVE.VERBOSE = 0;
+      if( interpolated ) D.options.OUTPUT.RECORDING = BASE_IDAS::Options::t_Output::INTERPOLATED;
+      if( !D.setup() ) return O;
+      std::vector<double> Q( D.np(), 0. );  Q[ D.parameter_index( k2 )[0] ] = K;  Q[ D.parameter_index( a2 )[0] ] = A;
+      if( D.solve( Q ) != DAESLV_IDAS::NORMAL ) return O;
+      O.steps = D.stats_solve.numSteps;  O.f = D.val_function()[0];  O.R = D.results_solve;
+      if( D.solve_fsens( Q ) != DAESLV_IDAS::NORMAL ) return O;
+      O.fsteps = D.stats_fsens.numSteps;  O.S = D.results_fsens;
+      O.gf[0] = D.val_function_gradient()[ D.parameter_index( k2 )[0] ][0];  O.gf[1] = D.val_function_gradient()[ D.parameter_index( a2 )[0] ][0];
+      if( D.solve_asens( Q ) != DAESLV_IDAS::NORMAL ) return O;
+      O.ga[0] = D.val_function_gradient()[ D.parameter_index( k2 )[0] ][0];  O.ga[1] = D.val_function_gradient()[ D.parameter_index( a2 )[0] ][0];
+      O.nadj = D.results_asens.empty()? 0: D.results_asens[0].size();
+      O.ok = true;  return O; };
+    Run const N = run( 0, false ), St = run( 50, false ), In = run( 50, true ), I7 = run( 7, true );
+    check_bool( "the four runs complete", N.ok && St.ok && In.ok && I7.ok );
+    std::cout << "    steps of solve / solve_fsens:  no record " << N.steps << " / " << N.fsteps << ";  50 per stage AT_STOPS " << St.steps << " / " << St.fsteps
+              << ";  INTERPOLATED " << In.steps << " / " << In.fsteps << ";  7 per stage INTERPOLATED " << I7.steps << " / " << I7.fsteps << "\n";
+    check_bool( "INTERPOLATED: the steps of no record", In.steps == N.steps && I7.steps == N.steps && In.fsteps == N.fsteps && I7.fsteps == N.fsteps );
+    std::cout << "    f: no record " << std::scientific << std::setprecision(16) << N.f << ", AT_STOPS " << St.f << ", INTERPOLATED " << In.f << "\n";
+    check_bool( "... and its output TO THE BIT", In.f == N.f && I7.f == N.f );
+    check_bool( "... and its forward gradient", In.gf[0] == N.gf[0] && In.gf[1] == N.gf[1] && I7.gf[0] == N.gf[0] && I7.gf[1] == N.gf[1] );
+    bool grid = In.R.size() == St.R.size() && In.S.size() == St.S.size() && In.nadj == St.nadj;
+    for( size_t r = 0; grid && r < In.R.size(); ++r ) grid = ( In.R[r].t == St.R[r].t );
+    check_bool( "the records on the grid of AT_STOPS", grid );
+    // every record against the closed form: x, y, the running quadrature; the algebraic row; the sensitivities
+    auto worst = [&]( Run const& O, double& ex, double& ey, double& eq, double& ealg, double& es ){
+      ex = ey = eq = ealg = es = 0.;
+      for( auto const& r : O.R ){ double const e = std::exp( -K*r.t );
+        ex = std::max( ex, std::fabs( r.x[0] - A*e ) );  ey = std::max( ey, std::fabs( r.x[1] - A*A*e*e ) );
+        eq = std::max( eq, std::fabs( r.x[2] - A*( 1. - e )/K ) );  ealg = std::max( ealg, std::fabs( r.x[1] - r.x[0]*r.x[0] ) ); }
+      if( O.S.size() == 2 ) for( size_t r = 0; r < O.S[ja].size(); ++r ){ double const tt = O.S[ja][r].t, e = std::exp( -K*tt );
+        es = std::max( es, std::fabs( O.S[ja][r].x[0] - e ) );                     es = std::max( es, std::fabs( O.S[jk][r].x[0] + A*tt*e ) );
+        es = std::max( es, std::fabs( O.S[ja][r].x[1] - 2.*A*e*e ) );              es = std::max( es, std::fabs( O.S[jk][r].x[1] + 2.*A*A*tt*e*e ) );
+        es = std::max( es, std::fabs( O.S[ja][r].x[2] - ( 1. - e )/K ) );          es = std::max( es, std::fabs( O.S[jk][r].x[2] - A*( K*tt*e - ( 1. - e ) )/( K*K ) ) ); } };
+    double sx, sy, sq, sa, ss, ix, iy, iq, ia, is;  worst( St, sx, sy, sq, sa, ss );  worst( In, ix, iy, iq, ia, is );
+    std::cout << std::setprecision(1) << "    worst over the records, AT_STOPS | INTERPOLATED:  x " << sx << " | " << ix << ";  y " << sy << " | " << iy << ";  int x " << sq << " | " << iq
+              << ";  sensitivities " << ss << " | " << is << ";  the row 0 = y - x^2 " << sa << " | " << ia << "\n";
+    check_bool( "every interpolated record within 100 tol", ix < 100.*TOL && iy < 100.*TOL && iq < 100.*TOL );
+    check_bool( "... the sensitivity records too", is < 100.*TOL && In.S.size() == 2 );
+    check_bool( "... the algebraic row held to it", ia < 100.*TOL );
+    std::cout << std::setprecision(16) << "    adjoint d f/dk: no record " << N.ga[0] << ", INTERPOLATED " << In.ga[0] << "\n";
+    check_bool( "the adjoint gradient: that of no record", std::fabs( In.ga[0] - N.ga[0] ) < 100.*TOL && std::fabs( In.ga[1] - N.ga[1] ) < 100.*TOL ); }
 
   std::cout << "\n==========  DAESLV_record: " << n_pass << " passed, " << n_fail << " failed -- "
             << ( n_fail? "FAILURES": "ALL PASS" ) << "  ==========\n\n";

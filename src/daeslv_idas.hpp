@@ -2195,22 +2195,44 @@ DAESLV_IDAS::solve
       // CVodeSetStopTime, rather than being run to the boundary and interpolated back afterwards -- so a
       // recorded row is a point the integrator actually landed on.  The last stop is forced exactly onto
       // tb, as ODESLV forces its own, so no accumulation of TSTEP can drift off the boundary.
+      // OUTPUT.RECORDING = INTERPOLATED: ONE stop time, the stage end, and the integrator advanced a step at a time,
+      // exactly as it runs with no record; each record is read from the step that passes it (IDAGetDky and its
+      // quadrature and sensitivity counterparts).  The stops cost: a step cut at each record and regrown by at most 2x
+      // per step -- the vented reactor of DAESLV_reduction at rtol 1e-10 takes 187 steps with no record and 411 to 749
+      // with 50 per stage, the count and the error (1e-10 to 3.7e-9) decided by round-off (28 Nov 2026).
       sunrealtype tret = ta;
       if( ok && tret < tb ){
         unsigned const NSTEP = ( rec && options.OUTPUT.RESRECORD )? options.OUTPUT.RESRECORD: 1;
         double const TSTEP = ( tb - ta ) / (double)NSTEP;
         double TSTOP = ta + TSTEP;
+        bool const interp = NSTEP > 1 && _record_interpolated( options.OUTPUT.RECORDING == BASE_IDAS::Options::t_Output::INTERPOLATED );
+        sunrealtype tn = ta;  bool at_end = false;     // INTERPOLATED: the integrator's own time, and whether it has landed on tb
+        N_Vector yr = interp? N_VClone( yy ): nullptr;  // an interior record; yy and yp stay what the integrator returned
+        if( interp && IDASetStopTime( mem, tb ) != IDA_SUCCESS ){ ok = false; why = "IDASetStopTime"; }
         for( unsigned st = 0; st < NSTEP && ok; ++st, TSTOP += TSTEP ){
           if( st+1 == NSTEP ) TSTOP = tb;
-          if( IDASetStopTime( mem, TSTOP ) != IDA_SUCCESS ){ ok = false; why = "IDASetStopTime"; break; }
+          bool const inner = interp && st+1 < NSTEP;    // an interior record of the interpolated kind
           // IDA_TSTOP_RETURN, not IDA_SUCCESS, is what a solve that lands ON the stop time returns.
-          int ncheck = 0;
-          int const fl = _asa? IDASolveF( mem, TSTOP, &tret, yy, yp, IDA_NORMAL, &ncheck )
-                             : IDASolve ( mem, TSTOP, &tret, yy, yp, IDA_NORMAL );
+          int ncheck = 0, fl = IDA_SUCCESS;
+          if( interp ){
+            while( fl >= 0 && !at_end && ( !inner || tn < TSTOP ) ){
+              fl = _asa? IDASolveF( mem, tb, &tn, yy, yp, IDA_ONE_STEP, &ncheck )
+                       : IDASolve ( mem, tb, &tn, yy, yp, IDA_ONE_STEP );
+              at_end = ( fl == IDA_TSTOP_RETURN );
+            }
+            tret = ( inner && fl >= 0 )? TSTOP: tn;
+            if( inner && fl >= 0 && IDAGetDky( mem, TSTOP, 0, yr ) != IDA_SUCCESS ){ ok = false; why = "IDAGetDky"; break; }
+          }
+          else{
+            if( IDASetStopTime( mem, TSTOP ) != IDA_SUCCESS ){ ok = false; why = "IDASetStopTime"; break; }
+            fl = _asa? IDASolveF( mem, TSTOP, &tret, yy, yp, IDA_NORMAL, &ncheck )
+                     : IDASolve ( mem, TSTOP, &tret, yy, yp, IDA_NORMAL );
+          }
+          N_Vector const yrec = ( inner && fl >= 0 )? yr: yy;   // the state at tret
           if( fl != IDA_SUCCESS && fl != IDA_TSTOP_RETURN ){
             ok = false; why = "IDASolve to the stage boundary";
             if( !dummy_derivatives().empty() ){
-              double const det = _dummy_pivot_det( tret, N_VGetArrayPointer( yy ) ), ref = dummy_pivot_ref();
+              double const det = _dummy_pivot_det( tret, N_VGetArrayPointer( yrec ) ), ref = dummy_pivot_ref();
               std::ostringstream o;
               o << " -- the dummy-derivative pivot at t=" << tret << " is " << std::scientific << std::setprecision(2) << det
                 << " against " << ref << " at the reference (" << std::fixed << std::setprecision(1) << ( ref != 0.? 100.*std::fabs( det/ref ): 0. )
@@ -2227,7 +2249,7 @@ DAESLV_IDAS::solve
             // constraint held to 1e-12 throughout (2026-10-25).  The determinant 4y^2 touches zero
             // without changing sign, so a sign test cannot see it: the solve FAILS when it falls below
             // a thousandth of its reference, and says where.
-            double const det = _dummy_pivot_det( tret, N_VGetArrayPointer( yy ) ), ref = dummy_pivot_ref();
+            double const det = _dummy_pivot_det( tret, N_VGetArrayPointer( yrec ) ), ref = dummy_pivot_ref();
             if( options.DISPLAY_LEVEL >= 2 )
               std::cerr << "DAESLV_IDAS ** dummy-derivative pivot at t=" << tret << ": " << std::scientific << std::setprecision(2)
                         << det << " (reference " << ref << ")\n";
@@ -2244,31 +2266,25 @@ DAESLV_IDAS::solve
           }
           if( !rec || st+1 == NSTEP ) continue;        // the boundary row is pushed below, beside _xk
           if( _nq && IDAGetQuadDky( mem, TSTOP, 0, Nq ) != IDA_SUCCESS ){ ok = false; why = "IDAGetQuadDky"; break; }
-          results_solve.push_back( Results( TSTOP, _nx, N_VGetArrayPointer( yy ),
+          results_solve.push_back( Results( TSTOP, _nx, N_VGetArrayPointer( yrec ),
                                             _nq, _nq? N_VGetArrayPointer( Nq ): nullptr ) );
           if( _fsa && yS ){
+            // (IDAGetSens and IDAGetQuadSens give the values at the last RETURN time: the record's own where the
+            // integrator stopped at it, the end of the step that passed it where it did not)
             sunrealtype ts2 = TSTOP;
-            if( IDAGetSens( mem, &ts2, yS ) != IDA_SUCCESS ){ ok = false; why = "IDAGetSens"; break; }
+            if( ( inner? IDAGetSensDky( mem, TSTOP, 0, yS ): IDAGetSens( mem, &ts2, yS ) ) != IDA_SUCCESS ){ ok = false; why = "IDAGetSens"; break; }
             sunrealtype tq3 = TSTOP;
-            if( yQS && IDAGetQuadSens( mem, &tq3, yQS ) != IDA_SUCCESS ){ ok = false; why = "IDAGetQuadSens"; break; }
+            if( yQS && ( inner? IDAGetQuadSensDky( mem, TSTOP, 0, yQS ): IDAGetQuadSens( mem, &tq3, yQS ) ) != IDA_SUCCESS ){ ok = false; why = "IDAGetQuadSens"; break; }
             for( size_t j = 0; j < _np; ++j )
               results_fsens[j].push_back( Results( TSTOP, _nx, N_VGetArrayPointer( yS[j] ),
                                                    _nq, yQS? N_VGetArrayPointer( yQS[j] ): nullptr ) );
           }
         }
+        if( yr ) N_VDestroy( yr );
       }
-      if( ok ){
-        _xk.push_back( std::vector<double>( N_VGetArrayPointer( yy ), N_VGetArrayPointer( yy ) + _nx ) );
-        _xpk.push_back( std::vector<double>( N_VGetArrayPointer( yp ), N_VGetArrayPointer( yp ) + _nx ) );
-        // the recorded row, beside the vector it mirrors.  Hooking this to a neighbouring line
-        // instead is how the first attempt recorded only t0.
-        if( rec ) results_solve.push_back( Results( tret, _nx, N_VGetArrayPointer( yy ),
-                                                   _nq, _nq? _qk.back().data(): nullptr ) );
-        if( options.SOLVE.VERBOSE ){
-          _print_stage( tret, _nx, N_VGetArrayPointer( yy ), " x", os );
-          if( _nq ) _print_stage( tret, _nq, _qk.back().data(), " q", os );
-        }
-      }
+      // The quadrature at tret FIRST: the stage-end row and the stage print below read _qk.back().  (Until 28 Nov 2026
+      // they came before it and so carried the quadrature of the PREVIOUS stage time -- 0 at the end of the first
+      // stage; the stage-start row that follows, and val_function, were right.)
       if( ok && _nq ){
         // Dky rather than IDAGetQuad, as ODESLV uses CVodeGetQuadDky: with the stop time set the two
         // agree, but Dky asks for the value AT tret instead of at whatever the last internal step was,
@@ -2281,6 +2297,18 @@ DAESLV_IDAS::solve
         _qk.push_back( std::vector<double>( N_VGetArrayPointer( Nq ), N_VGetArrayPointer( Nq ) + _nq ) );
       }
       else if( ok ) _qk.push_back( std::vector<double>( _nq, 0. ) );
+      if( ok ){
+        _xk.push_back( std::vector<double>( N_VGetArrayPointer( yy ), N_VGetArrayPointer( yy ) + _nx ) );
+        _xpk.push_back( std::vector<double>( N_VGetArrayPointer( yp ), N_VGetArrayPointer( yp ) + _nx ) );
+        // the recorded row, beside the vector it mirrors.  Hooking this to a neighbouring line
+        // instead is how the first attempt recorded only t0.
+        if( rec ) results_solve.push_back( Results( tret, _nx, N_VGetArrayPointer( yy ),
+                                                   _nq, _nq? _qk.back().data(): nullptr ) );
+        if( options.SOLVE.VERBOSE ){
+          _print_stage( tret, _nx, N_VGetArrayPointer( yy ), " x", os );
+          if( _nq ) _print_stage( tret, _nq, _qk.back().data(), " q", os );
+        }
+      }
       if( ok && _fsa && yS ){
         if( IDAGetSens( mem, &tret, yS ) != IDA_SUCCESS ){ ok = false; why = "IDAGetSens"; break; }
         std::vector< std::vector<double> > sk( _np, std::vector<double>( _nx, 0. ) );
@@ -2598,9 +2626,11 @@ DAESLV_IDAS::solve
               ok = false; why = "IDAQuadReInitB"; break; }
           }
         }
-        // The backward sweep sub-samples by RESRECORD exactly as the forward one does, stopping at
-        // each recorded time rather than interpolating, and pushes the STAGE-END row first so the
-        // repeated t separates the blocks -- the same pair that shows a discontinuity forward.
+        // The backward sweep sub-samples by RESRECORD as the forward one does, and pushes the STAGE-END row first so
+        // the repeated t separates the blocks -- the same pair that shows a discontinuity forward.  Its records are
+        // INTERPOLATED whatever OUTPUT.RECORDING says: IDASolveB puts the backward problems' stop time at the check
+        // point, not at the time it is asked for (read in idaa.c and measured 28 Nov 2026: the backward step count
+        // does not move with RESRECORD on one forward run; this comment said "stopping at each recorded time").
         bool const brec = options.OUTPUT.RESRECORD && !results_asens.empty();
         if( brec ){
           // the STAGE-END row, for EVERY problem -- the first cut pushed it for problem 0 only, which

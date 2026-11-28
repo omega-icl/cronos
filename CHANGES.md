@@ -22,6 +22,47 @@
   SuiteSparse BTF is found and linked (`-lbtf` in `makeoptions.mk`). `ffblock.hpp` is installed, and `test/BLOCK`
   is built and registered with CTest under `ENABLE_EXAMPLES`.
 
+### Records read from the steps: OUTPUT.RECORDING (ODESLV, DAESLV)
+
+* **`OUTPUT.RECORDING = AT_STOPS | INTERPOLATED`** (default `AT_STOPS`: nothing changes), with
+  `CRONOS_RECORDING = INTERPOLATED | AT_STOPS` to override it over a corpus. `OUTPUT.RESRECORD` asks for that many
+  recorded points per stage. AT_STOPS, as before, tells the integrator to STOP at each: the step is cut to land on the
+  record and regrown after it (IDAS: by at most 2x per step). INTERPOLATED gives the integrator one stop time, the
+  stage end, advances it a step at a time and reads each record from the step that passes it (`IDAGetDky`,
+  `CVodeGetDky` and their quadrature, sensitivity and quadrature-sensitivity counterparts): the integration is the
+  one with NO record, to the bit, whatever `RESRECORD` is -- `solve`, `solve_fsens` and the forward pass of
+  `solve_asens`, in both solvers.
+* **Why.** An output option changed the solution. Measured on DAESLV_reduction's vented reactor (dummy derivatives,
+  rtol 1e-10; steps / Jacobians): no record 187 / 32; 10 per stage 250 / 102; 50 per stage 453 / 213 or 749 / 411;
+  200 per stage 924 / 141 -- and at 50 the integration is bistable: the record interval (5e-3) is about the natural
+  step, and a run either locks onto the record grid (411 to 476 steps, error 1e-10 to 5e-10) or keeps cutting and
+  regrowing its step (710 to 749 steps at order 3, error 3.2e-9 to 3.7e-9), round-off deciding which (the last bit
+  of y'(0); either `INITIAL.DECOMPOSITION` lands on either branch -- which is how it was found: 453 steps against 749
+  under `CRONOS_IC_DECOMPOSITION`). Under ODESLV the same reactor written as an ODE takes 161, 249, 325 and 852
+  steps for 0, 10, 50 and 200 records per stage. With INTERPOLATED: 187 (DAESLV) and 161 (ODESLV), always.
+* **What the records are then.** The interpolant of the method, of the order of the step: they carry the
+  integration's own error -- 7.1e-10 on the reactor at rtol 1e-10 where the landed ones have 9.2e-10 (50 per stage)
+  and 1.45e-9 (200). Where the stops force many more steps than the tolerance asks for, the landed records are the
+  more accurate (rtol 1e-6, 200 per stage: 10 to 38 times, for 12 times the steps). A state held by an algebraic row
+  is on that row to the integration's accuracy at an interpolated record, not to the corrector's (4e-12 against
+  3e-14 on the reactor's linear constraint under dummy derivatives; round-off under substitution).
+* **What does not change.** The backward sweep of `solve_asens` reaches its records by interpolation in EITHER mode
+  -- SUNDIALS puts the backward problems' stop time at the check point, not at the time asked for (the comment in
+  `DAESLV_IDAS` said otherwise) -- and it still takes the first record as its first output time, from which CVODES
+  sizes its first step: under ODESLV an adjoint gradient is that of no record to the tolerance, not to the bit
+  (rtol 1e-6: 4.6e-6 apart). ODESLV's `solve_fsens` never stopped at its records (stop time at the stage end, each
+  record reached in NORMAL mode: 204, 199, 192 steps for 0, 50, 200 records); under INTERPOLATED it too is the run
+  with no record. With no record, or one per stage, the two modes are the same code.
+* **Fixed on the way: the quadrature in DAESLV's stage-end rows.** The row of `results_solve` at the end of a stage,
+  and the stage print of `SOLVE.VERBOSE`, read the quadrature before it was fetched: they carried the value of the
+  PREVIOUS stage time (0 at the end of the first stage). `val_function`, the stage-start rows and the sensitivity
+  rows were right. Found by the gate below (0.45 against the closed form).
+* **Gates:** `DAESLV_record` (E) and `ODESLV_record` (E), 9 and 8 checks: the steps, the output and the forward
+  gradient of the solve with no record TO THE BIT, for 50 and for 7 records per stage; the records on the grid of
+  AT_STOPS; every state, quadrature and sensitivity record against the closed form; an algebraic row at the records
+  (DAESLV); the adjoint gradient. With the option overridden (`CRONOS_RECORDING = AT_STOPS`) three checks of each
+  fail. `DAESLV_record` (A) +1: the quadrature of every row. `check_daeslv`, `check_odeslv` +1 each.
+
 ### The consistent initialisation by its block lower-triangular form (ODESLV, DAESLV)
 
 * **`INITIAL.DECOMPOSITION`** (new, ODESLV and DAESLV): `MONOLITHIC` (the default: one Newton iteration on the whole
@@ -58,8 +99,9 @@
   builds nothing), DAESLV_test2 (the pendulum released horizontally is rank-deficient at its root BY CONSTRUCTION:
   the singular blocks start at their root and are not factorised, so the diagnosis the monolithic iteration makes on
   the way is not made -- the point is exact, not accurate to sqrt(FTOL) only), DAESLV_molsens (C) (a central
-  difference held to 1e-9 over solves whose consistent points differ by 1.7e-10 -- the corrector's polish -- with step
-  0.1; the forward and adjoint gradients are identical).
+  difference held to 1e-9 with step 0.1; the forward and adjoint gradients are identical and so are the consistent
+  points, to 2e-16 -- this entry said they differed by 1.7e-10, which was not measured: the gap is the integration
+  tolerance of the difference's two solves, see the sweep entry below).
 
 ### Scalar blocks without KINSOL; bounds of states and rates
 

@@ -213,11 +213,23 @@ bind_idas_options(PyOpt& c)
       c, "t_Output",
       "Output options, mirroring ODESLV_CVODES::Options::t_Output.");
   c_OUTPUT.def(py::init<>());
+  py::enum_<mc::BASE_IDAS::Options::t_Output::Recording>(
+      c_OUTPUT, "Recording", "How the points of RESRECORD are reached")
+      .value("AT_STOPS", mc::BASE_IDAS::Options::t_Output::AT_STOPS,
+             "the integrator is told to STOP at each (the default): a recorded "
+             "row is a point it landed")
+      .value("INTERPOLATED", mc::BASE_IDAS::Options::t_Output::INTERPOLATED,
+             "the integrator runs to the end of the stage one step at a time, "
+             "as with no record, and")
+      .export_values();
   c_OUTPUT.def_readwrite(
       "RESRECORD", &mc::BASE_IDAS::Options::t_Output::RESRECORD,
       "Whether or not to record results (default: 0). Recording costs a copy "
       "of the state at every recorded point, so it is OPT-IN in both solvers "
       "rather than always paid for.");
+  c_OUTPUT.def_readwrite("RECORDING",
+                         &mc::BASE_IDAS::Options::t_Output::RECORDING,
+                         "how the points of RESRECORD are reached (AT_STOPS)");
   c.def_readwrite(
       "OUTPUT", &mc::BASE_IDAS::Options::OUTPUT,
       "Output options, mirroring ODESLV_CVODES::Options::t_Output.");

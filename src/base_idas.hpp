@@ -213,6 +213,19 @@ public:
       //! @brief Whether or not to record results (default: 0).  Recording costs a copy of the state
       //! at every recorded point, so it is OPT-IN in both solvers rather than always paid for.
       unsigned RESRECORD = 0;
+      //! @brief How the points of RESRECORD are reached
+      enum Recording {
+        AT_STOPS = 0,       //!< the integrator is told to STOP at each (the default): a recorded row is a point it landed
+                            //!< on.  The step is cut at every record and regrown after it, so the integration itself --
+                            //!< its cost, and its results within the tolerance -- depends on RESRECORD
+        INTERPOLATED        //!< the integrator runs to the end of the stage one step at a time, as with no record, and
+                            //!< each record is read from the step that passes it (the interpolant of the method, of the
+                            //!< order of the step): the integration does not depend on RESRECORD.  The records carry the
+                            //!< integration's own error; a state held by an algebraic row is on that row to the same
+                            //!< accuracy, not to the corrector's.  CRONOS_RECORDING = INTERPOLATED | AT_STOPS overrides it
+      };
+      //! @brief how the points of RESRECORD are reached (AT_STOPS)
+      Recording RECORDING = AT_STOPS;
     } OUTPUT;
 
     //! @brief Assignment operator

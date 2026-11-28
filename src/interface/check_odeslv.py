@@ -161,6 +161,19 @@ check(ra.l.shape == (1, len(ra.t), 1) and ra.qp.shape == (1, len(ra.t), 1) and n
 check(abs(ra.qp[0, 0, 0] + math.exp(-0.7)) < 1e-7 and abs(ra.qp[0, -1, 0]) < 1e-12,
       "results_asens: qp(0) == gradient -exp(-0.7), qp(1) == 0")
 check(len(B.results_fsens.t) == len(rf.t), "results_fsens kept after solve_asens (separate records)")
+# OUTPUT.RECORDING = INTERPOLATED: the records are read from the steps that pass them and the integration is that of
+# no record, to the bit (AT_STOPS, the default, stops the integrator at every record)
+nrow = len(r.t)
+B.options.OUTPUT.RESRECORD = 0
+B.solve({p: [0.7]})
+f0 = B.val_function()[0]
+B.options.OUTPUT.RESRECORD = 10
+B.options.OUTPUT.RECORDING = B.options.OUTPUT.INTERPOLATED
+B.solve({p: [0.7]})
+ri = B.results_solve
+check(B.val_function()[0] == f0 and len(ri.t) == nrow and np.allclose(ri.x[:, 0], np.exp(-0.7 * ri.t), rtol=1e-7),
+      "OUTPUT.RECORDING = INTERPOLATED: the value of the solve with no record to the bit, the records on the same grid")
+B.options.OUTPUT.RECORDING = B.options.OUTPUT.AT_STOPS
 try:
     B.solve({})
     check(False, "an incomplete by-name dict is refused")

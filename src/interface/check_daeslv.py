@@ -343,12 +343,12 @@ check(R.distributed_in_space(), "the declared model is still the PDE after setup
 # %% [markdown]
 # ## The consistent initialisation by its block lower-triangular form
 #
-# `options.INITIAL.DECOMPOSITION = BLOCK_TRIANGULAR`: the initialisation, stop and transition systems are decomposed
-# at setup and solved level by level.  An index-1 DAE with a nonlinear algebraic pair, x' = -x + y,
+# `options.INITIAL.DECOMPOSITION = BLOCK_TRIANGULAR` (the default): the initialisation, stop and transition systems are
+# decomposed at setup and solved level by level; `MONOLITHIC` solves each as one system.  An index-1 DAE with a nonlinear algebraic pair, x' = -x + y,
 # 0 = y + z^3 - x, 0 = z - y/2 - 0.1, x(0) = 1: x, then (y, z), then dx/dt -- 3 blocks in 3 levels.
 
 # %%
-def icblocks(blocks):
+def icblocks(blocks=None):
     G = FFGraph()
     t, x, y, z = G.add_var("t"), G.add_var("x"), G.add_var("y"), G.add_var("z")
     S = DAESLV(G)
@@ -362,16 +362,19 @@ def icblocks(blocks):
     S.add_equation(x - 1., [t], [FFDom.LB], FFModel.EqnOptions(FFModel.EqnRole.INITIAL))
     S.options.SOLVE.RTOL = S.options.SOLVE.ATOL = 1e-10
     S.options.DISPLAY_LEVEL = 0
-    if blocks:
-        S.options.INITIAL.DECOMPOSITION = S.options.INITIAL.BLOCK_TRIANGULAR
+    if blocks is not None:
+        S.options.INITIAL.DECOMPOSITION = S.options.INITIAL.BLOCK_TRIANGULAR if blocks else S.options.INITIAL.MONOLITHIC
     ok = S.setup() and S.solve([]) == DAESLV.NORMAL
     return ok, S.ic_decomposition(), [list(r) for r in S.val_state()] if ok else []
 
 okm, Dm, Xm = icblocks(False)
 okb, Db, Xb = icblocks(True)
+okd, Dd, Xd = icblocks()
 check(okm and okb, "INITIAL.DECOMPOSITION: MONOLITHIC and BLOCK_TRIANGULAR both solve")
-check(Dm.blocks == 0 and (Db.unknowns, Db.blocks, Db.levels, Db.largest) == (4, 3, 3, 2),
-      "ic_decomposition(): none by default; 4 unknowns, 3 blocks in 3 levels (largest 2) when asked")
+check(Dm.blocks == 0 and (Db.unknowns, Db.blocks, Db.levels, Db.largest) == (4, 3, 3, 2)
+      and okd and (Dd.unknowns, Dd.blocks, Dd.levels, Dd.largest) == (4, 3, 3, 2) and Xd == Xb,
+      "ic_decomposition(): none under MONOLITHIC; 4 unknowns, 3 blocks in 3 levels (largest 2) under "
+      "BLOCK_TRIANGULAR, the default")
 d = max(abs(a - b) for ra, rb in zip(Xm, Xb) for a, b in zip(ra, rb)) if okm and okb else 9.
 check(d < 1e-8, "the states at the stage times: the monolithic solve's, to 1e-8 (%.1e)" % d)
 
@@ -402,8 +405,7 @@ def root(bounds=None, blocks=True, check_bounds=False, rate=None):
     S.options.SOLVE.RTOL = S.options.SOLVE.ATOL = 1e-10
     S.options.DISPLAY_LEVEL = 0
     S.options.INITIAL.CHECK_BOUNDS = check_bounds
-    if blocks:
-        S.options.INITIAL.DECOMPOSITION = S.options.INITIAL.BLOCK_TRIANGULAR
+    S.options.INITIAL.DECOMPOSITION = S.options.INITIAL.BLOCK_TRIANGULAR if blocks else S.options.INITIAL.MONOLITHIC
     ok = S.setup() and S.solve([]) == DAESLV.NORMAL
     return ok, S.ic_decomposition(), (S.val_state()[0][1] if ok else None), S.extract_error(), S.state_bounds(w), S.rate_bounds(x)
 

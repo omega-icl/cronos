@@ -60,11 +60,12 @@ bind_odeslv_options(PyOpt& c)
       "How the consistent-initialisation systems -- at the start, at a stop, "
       "at a transition -- are solved")
       .value("MONOLITHIC", mc::ODESLV_CVODES::Options::t_Initial::MONOLITHIC,
-             "as one system, by one Newton iteration (the default)")
+             "as one system, by one Newton iteration (the default until 28 Nov "
+             "2026)")
       .value("BLOCK_TRIANGULAR",
              mc::ODESLV_CVODES::Options::t_Initial::BLOCK_TRIANGULAR,
-             "by their block lower-triangular form, computed at setup: its "
-             "diagonal blocks grouped in")
+             "by their block lower-triangular form, computed at setup (the "
+             "default): its diagonal")
       .export_values();
   c_INITIAL.def_readwrite("KIN", &mc::ODESLV_CVODES::Options::t_Initial::KIN,
                           "the KINSOL corrector's own knobs, embedded rather "
@@ -77,8 +78,8 @@ bind_odeslv_options(PyOpt& c)
       "iteration buys nothing (default: true)");
   c_INITIAL.def_readwrite(
       "DECOMPOSITION", &mc::ODESLV_CVODES::Options::t_Initial::DECOMPOSITION,
-      "how the consistent-initialisation systems are solved (MONOLITHIC); read "
-      "at setup, where the decomposition is built");
+      "how the consistent-initialisation systems are solved "
+      "(BLOCK_TRIANGULAR); read at setup, where the decomposition is built");
   c_INITIAL.def_readwrite(
       "CHECK_BOUNDS", &mc::ODESLV_CVODES::Options::t_Initial::CHECK_BOUNDS,
       "whether a solution of an initialisation, stop or transition system "

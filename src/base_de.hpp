@@ -2415,7 +2415,7 @@ BASE_DE::_ic_solve
   // INITIAL.DECOMPOSITION = BLOCK_TRIANGULAR: the levels of the block lower-triangular form built at setup, in order,
   // each by its own Newton iteration with the levels before it fixed, then the whole system -- which polishes the
   // point to the integrator's error weights where asked, and is the acceptance test of either way.  A level that
-  // fails is reported by name; nothing is retried as one system.
+  // fails is reported by name, with the option that solves the system as one; nothing is retried as one system.
   long itLev = 0;
   BASE_KINSOL::Report RLworst;  RLworst.status = BASE_KINSOL::AT_ROOT;   // the worst outcome among the levels
   if( !S.lev.empty() && _ic_decompose() ){
@@ -2459,7 +2459,7 @@ BASE_DE::_ic_solve
           m << " (" << L.nblk - L.sunk.size() << " block(s), " << L.unk.size() << " unknown(s):";
           for( size_t i = 0; i < L.unk.size() && i < 8; ++i ) m << ( i? ", ": " " ) << _ic_unknown_name( S, L.unk[i] );
           if( L.unk.size() > 8 ) m << ", ...";
-          m << "): " << RL.message; }
+          m << "): " << RL.message << " (INITIAL.DECOMPOSITION = MONOLITHIC solves the system as one)"; }
         _icCur = nullptr;
         BASE_KINSOL::Report F = RL;  F.message = m.str();  F.iterations = itLev;
         x.assign( _nx, 0. ); dx.assign( _nx, 0. );

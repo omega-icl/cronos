@@ -228,17 +228,18 @@ public:
       bool BYPASS_EXPLICIT = true;
       //! @brief How the consistent-initialisation systems -- at the start, at a stop, at a transition -- are solved
       enum Decomposition {
-        MONOLITHIC = 0,     //!< as one system, by one Newton iteration (the default)
-        BLOCK_TRIANGULAR    //!< by their block lower-triangular form, computed at setup: its diagonal blocks grouped in
-                            //!< levels (a block's level one more than the highest level of a block it reads), each level
-                            //!< solved by its own Newton iteration with the levels before it fixed, then the whole system
-                            //!< (the polish to the integrator's weights, and the acceptance test).  A level that fails is
-                            //!< reported with its unknowns.  CRONOS_IC_DECOMPOSITION = BLOCK_TRIANGULAR | MONOLITHIC
-                            //!< overrides it
+        MONOLITHIC = 0,     //!< as one system, by one Newton iteration (the default until 28 Nov 2026)
+        BLOCK_TRIANGULAR    //!< by their block lower-triangular form, computed at setup (the default): its diagonal
+                            //!< blocks grouped in levels (a block's level one more than the highest level of a block it
+                            //!< reads), each level solved by its own Newton iteration with the levels before it fixed
+                            //!< -- a block of one unknown without KINSOL, within the bounds the model asserts for it --
+                            //!< then the whole system (the polish to the integrator's weights, and the acceptance
+                            //!< test).  A level that fails is reported with its unknowns; nothing is retried as one
+                            //!< system.  CRONOS_IC_DECOMPOSITION = BLOCK_TRIANGULAR | MONOLITHIC overrides it
       };
-      //! @brief how the consistent-initialisation systems are solved (MONOLITHIC); read at setup, where the
+      //! @brief how the consistent-initialisation systems are solved (BLOCK_TRIANGULAR); read at setup, where the
       //! decomposition is built
-      Decomposition DECOMPOSITION = MONOLITHIC;
+      Decomposition DECOMPOSITION = BLOCK_TRIANGULAR;
       //! @brief whether a solution of an initialisation, stop or transition system outside the bounds the model
       //! asserts (set_state_bounds, set_rate_bounds) is a failure, naming the state or the rate (default: false)
       bool CHECK_BOUNDS = false;

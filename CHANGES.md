@@ -22,6 +22,52 @@
   SuiteSparse BTF is found and linked (`-lbtf` in `makeoptions.mk`). `ffblock.hpp` is installed, and `test/BLOCK`
   is built and registered with CTest under `ENABLE_EXAMPLES`.
 
+### The block-triangular initialisation is the default (ODESLV, DAESLV)
+
+* **`INITIAL.DECOMPOSITION` defaults to `BLOCK_TRIANGULAR`** (was `MONOLITHIC`) in ODESLV and DAESLV: the systems at
+  the start, at a stop and at a transition are decomposed at setup and solved level by level, the blocks of one
+  unknown without KINSOL, then the whole system (the entries below). `INITIAL.DECOMPOSITION = MONOLITHIC`, or
+  `CRONOS_IC_DECOMPOSITION = MONOLITHIC` over a corpus, is the solve of before, unchanged.
+* **Results that change.** A run of DAESLV, or of ODESLV with implicit initial rows, whose start system is not solved
+  in closed form starts from a consistent point that agrees with the previous one to the corrector's tolerance, not
+  to the bit: its values move within the integration tolerance and its step counts by a few steps. ODESLV with
+  explicit initial conditions does not solve a start system (`INITIAL.BYPASS_EXPLICIT`) and OCFESLV has none: both
+  are unchanged. Beyond the tolerance, four things differ. (1) *The bounds a model asserts are read*
+  (`set_state_bounds`, `set_rate_bounds`): a scalar block that is not affine in its unknown takes the root within
+  its bounds -- 0 = w^2 - x at x = 4 from the seed -1: +2 within [0, 10] where the whole-system iteration, which does
+  not read them, returns -2 -- and fails, naming the unknown, where they hold no root. (2) *A level that fails is the
+  failure*: it is reported with its place and its unknowns, and nothing is retried as one system; the message of a
+  level's Newton iteration now names the option that does ("... (INITIAL.DECOMPOSITION = MONOLITHIC solves the
+  system as one)"). (3) *What converges*: the corpus's one stall under the line search (DAESLV_molburger_move (F): a
+  mesh started off uniform at tau = 1e-2, refused by name as one system) is solved; no run of the corpus that started
+  as one system fails by levels. (4) *What is diagnosed*: a start point where every row is at its root and a scalar's
+  derivative vanishes is reported rank-deficient (as one system, nothing is factorised there and nothing is said).
+* **Cost** (the two DAESLV corpus sweeps of 27 Nov 2026, 45 drivers, single runs timed to the second): 537 s either
+  way. By a cancellation: DAESLV_scaling 37 -> 16 s (the dense DAE solve at N = 800: 28.0 -> 8.1 s; not
+  instrumented), the 44 other drivers 500 -> 521 s -- the large method-of-lines ones 2 to 6% slower
+  (DAESLV_molburger_elem 198 -> 205 s, DAESLV_molnatural 136 -> 141, DAESLV_molmove 64 -> 68). Setup carries the
+  decomposition of each system: +4% (dense) and +13% (sparse) of the DAE setup at N = 800. Which part of the 2 to 6%
+  is setup, the level solves or the few steps more was not measured.
+* **DAESLV_reduction records `INTERPOLATED`.** Its table is the cost of two index reductions, and with 200 records
+  stopped at, the step count was the records' (453 or 749 steps under dummy derivatives at rtol 1e-10 as the last
+  bit of the consistent point fell; 749 under this default, the error at 74% of the driver's bound): read from the
+  steps, 225 (substitution) and 187 (dummy derivatives) under either decomposition.
+* **Gates:** `DAESLV_icblocks` (27 checks; was 25) -- every run sets the form it tests; (E), new: with the option
+  not set the decompositions of (A) and (C) are built at setup and the run is BLOCK_TRIANGULAR's to the bit; (D) also
+  holds the failure to naming the option. `DAESLV_molburger_move` (F): the stall is the run set to `MONOLITHIC`, the
+  runs by levels set nothing. `check_daeslv`: the decomposition under each value and under the default. Without the
+  change of default `DAESLV_icblocks` fails 3 ((E)'s two and (D)'s message), `DAESLV_molburger_move` 1 (the run
+  that sets nothing stalls), `check_daeslv` 1.
+* **Sandbox sweep, ODESLV (34) and DAESLV (45 drivers), with and without `CRONOS_IC_DECOMPOSITION = MONOLITHIC`:**
+  without it all 79 exit 0; every ODESLV output is the previous one, and the DAESLV outputs are those the previous
+  tree gave under `CRONOS_IC_DECOMPOSITION = BLOCK_TRIANGULAR` (the gates' rewritten sections, DAESLV_reduction and
+  wall times apart). Against the previous default they move as said above: step counts (DAESLV_molpde 496 -> 516 and
+  646 -> 639), one iteration count (DAESLV_inputs), values in the digits the tolerance leaves (DAESLV_molpde
+  1.974472e-03 -> 1.974474e-03), and DAESLV_test2 (B)'s diagnosis, which now names the scalar. With it every output
+  is the previous default's (the same exceptions), and the gates of the block form fail, by design -- the variable
+  overrides the form a run sets: `DAESLV_icblocks` 11 of 27, `DAESLV_molburger_move` (F) 1 of 20 (the run that sets
+  nothing stalls), `check_daeslv` 3 of 61.
+
 ### Records read from the steps: OUTPUT.RECORDING (ODESLV, DAESLV)
 
 * **`OUTPUT.RECORDING = AT_STOPS | INTERPOLATED`** (default `AT_STOPS`: nothing changes), with
@@ -65,8 +111,8 @@
 
 ### The consistent initialisation by its block lower-triangular form (ODESLV, DAESLV)
 
-* **`INITIAL.DECOMPOSITION`** (new, ODESLV and DAESLV): `MONOLITHIC` (the default: one Newton iteration on the whole
-  system, as before) or `BLOCK_TRIANGULAR`. The systems the integrators solve at the start, at a stop and at a
+* **`INITIAL.DECOMPOSITION`** (new, ODESLV and DAESLV): `MONOLITHIC` (one Newton iteration on the whole system, as
+  before; the default until 28 Nov 2026, see the entry above) or `BLOCK_TRIANGULAR`. The systems the integrators solve at the start, at a stop and at a
   transition (`BASE_DE::_icStart`, `_icStop`, one per transition time; the method of lines' included) are decomposed
   AT SETUP, where they are built: the block lower-triangular form of their Jacobian's pattern (`FFBLOCK::block_triangular`,
   `ffblock.hpp`: HSL MC21+MC13 or SuiteSparse BTF), its diagonal blocks grouped in LEVELS -- a block's level is one

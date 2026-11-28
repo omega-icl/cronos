@@ -1,5 +1,5 @@
 // DAESLV_icblocks -- the consistent-initialisation systems solved by their BLOCK LOWER-TRIANGULAR form
-// (INITIAL.DECOMPOSITION = BLOCK_TRIANGULAR, ODESLV and DAESLV; 26 Nov 2026).
+// (INITIAL.DECOMPOSITION = BLOCK_TRIANGULAR, ODESLV and DAESLV; 26 Nov 2026 -- the default since 28 Nov 2026).
 // =====================================================================================================
 // The system at the start, at a stop and at a transition is decomposed at SETUP (FFBLOCK::block_triangular: HSL
 // MC21+MC13, or SuiteSparse BTF): its diagonal blocks are grouped in LEVELS -- a block's level is one more than the
@@ -16,7 +16,8 @@
 //   (C) an ODE with IMPLICIT initial rows, x0 + x1^3 = 2, x0 = x1 (ODESLV): 3 blocks in 2 levels, the exact solution;
 //   (D) a level that fails (the corrector allowed one iteration from a seed far from the algebraic pair): the failure
 //       names the level and its unknowns;
-//   (E) the default is MONOLITHIC: no decomposition is built at setup.
+//   (E) the default is BLOCK_TRIANGULAR (since 28 Nov 2026; every run of this driver sets the form it tests): with
+//       the option not set, (A)'s and (C)'s decompositions are built at setup; MONOLITHIC builds none.
 // THE SCALAR BLOCKS (26 Nov 2026) are solved without KINSOL: a row affine in its unknown -- FFInv, at setup: linear, or
 // linear with a coefficient that reads other unknowns -- by one Newton step; any other by a safeguarded Newton iteration
 // within its BOUNDS (FFModel::set_state_bounds, set_rate_bounds; none by default).  Measured first: 51 515 of the 51 517
@@ -58,8 +59,9 @@ static void check( std::string const& w, bool ok, double v = -1. )
 struct DaeRes { bool setup = false, ok = false;  std::string why;  std::vector< std::vector<double> > X;  std::vector<double> F, Gf, Ga;
                 BASE_DE::ICDecomposition D; };
 
-// (A), (B), (D): jump 1 adds the transition; far 1 seeds y at 50 and allows the corrector one iteration
-static DaeRes dae( bool blocks, bool jump, bool far = false )
+// (A), (B), (D), (E): jump 1 adds the transition; far 1 seeds y at 50 and allows the corrector one iteration; set 0
+// leaves INITIAL.DECOMPOSITION as the options declare it
+static DaeRes dae( bool blocks, bool jump, bool far = false, bool set = true )
 {
   DaeRes R;
   FFGraph G;  DAESLV_IDAS M;  M.set_dag( &G );
@@ -80,7 +82,7 @@ static DaeRes dae( bool blocks, bool jump, bool far = false )
   M.options.SOLVE.RTOLS = M.options.SOLVE.ATOLS = M.options.SOLVE.RTOLB = M.options.SOLVE.ATOLB = 1e-10;
   M.options.DISPLAY_LEVEL = 0;  M.options.SOLVE.VERBOSE = 0;
   if( far ){ M.update_ref( y, 50. );  M.options.INITIAL.KIN.MAXIT = 1; }
-  if( blocks ) M.options.INITIAL.DECOMPOSITION = BASE_IDAS::Options::t_Initial::BLOCK_TRIANGULAR;
+  if( set ) M.options.INITIAL.DECOMPOSITION = blocks? BASE_IDAS::Options::t_Initial::BLOCK_TRIANGULAR: BASE_IDAS::Options::t_Initial::MONOLITHIC;
   R.setup = M.setup();
   if( !R.setup ){ R.why = M.extract_error();  return R; }
   R.D = M.ic_decomposition();
@@ -122,7 +124,9 @@ int main()
     check( "across the stop that carries the transition: the monolithic solve's values and gradients, to 1e-8", diff( M, B ) < 1e-8, diff( M, B ) ); }
 
   std::cout << "(C) ODESLV, implicit initial rows x0 + x1^3 = 2, x0 = x1;  x0' = -x0, x1' = -2 x1\n";
-  for( bool blocks : { false, true } ){
+  BASE_DE::ICDecomposition Cdef;                                   // (E): the option not set
+  for( int form : { 0, 1, 2 } ){
+    bool const blocks = form == 1;
     FFGraph G;  ODESLV_CVODES I;  I.set_dag( &G );
     FFPartial OpP;  FFEval OpE;
     FFVar t = G.add_var( "t" ), x0 = G.add_var( "x0" ), x1 = G.add_var( "x1" );
@@ -136,26 +140,36 @@ int main()
     I.add_equation( x0 - x1,               { t }, { FFDom::LB }, ii );
     I.add_output( OpE( x0, t, 1. ) );  I.add_output( OpE( x1, t, 1. ) );
     I.options.SOLVE.RTOL = I.options.SOLVE.ATOL = 1e-11;  I.options.DISPLAY_LEVEL = 0;  I.options.SOLVE.VERBOSE = 0;
-    if( blocks ) I.options.INITIAL.DECOMPOSITION = ODESLV_CVODES::Options::t_Initial::BLOCK_TRIANGULAR;
+    if( form < 2 ) I.options.INITIAL.DECOMPOSITION = blocks? ODESLV_CVODES::Options::t_Initial::BLOCK_TRIANGULAR: ODESLV_CVODES::Options::t_Initial::MONOLITHIC;
     bool const ok = I.setup() && I.solve( std::vector<double>{} ) == ODESLV_CVODES::NORMAL;
     auto const D = I.ic_decomposition();
+    if( form == 2 ){ Cdef = D;  continue; }
     double const e = ok? std::max( std::fabs( I.val_function().at( 0 ) - std::exp( -1. ) ), std::fabs( I.val_function().at( 1 ) - std::exp( -2. ) ) ): 9.;
     std::cout << "    " << ( blocks? "BLOCK_TRIANGULAR": "MONOLITHIC      " ) << ": " << D.blocks << " blocks in " << D.levels << " levels (largest " << D.largest
               << ");  max error at t = 1: " << std::scientific << std::setprecision( 2 ) << e << ( ok? "": "  " + I.extract_error() ) << "\n";
     if( blocks ){
       check( "ODESLV: (x0, x1) one block, then dx0/dt and dx1/dt in one level -- 3 blocks, 2 levels, the largest 2", D.blocks == 3 && D.levels == 2 && D.largest == 2 );
       check( "... and the exact solution, to 1e-9", e < 1e-9, e ); }
-    else check( "the default (MONOLITHIC) builds no decomposition at setup", D.blocks == 0 && D.levels == 0 && ok && e < 1e-9 );
+    else check( "MONOLITHIC builds no decomposition at setup", D.blocks == 0 && D.levels == 0 && ok && e < 1e-9 );
   }
 
   std::cout << "(D) the algebraic pair seeded at y = 50, the corrector allowed one iteration\n";
   { DaeRes const B = dae( true, false, true ), M = dae( false, false, true );
     std::cout << "    BLOCK_TRIANGULAR: " << B.why.substr( 0, 260 ) << "\n    MONOLITHIC:       " << M.why.substr( 0, 160 ) << "\n";
-    check( "the failure names the level of the block-triangular form and its unknowns", !B.ok && B.why.find( "level 2 of 3" ) != std::string::npos
-           && B.why.find( "2 unknown(s):" ) != std::string::npos && B.why.find( " y" ) != std::string::npos && B.why.find( " z" ) != std::string::npos ); }
+    check( "the failure names the level of the block-triangular form, its unknowns, and the option that solves the system as one", !B.ok && B.why.find( "level 2 of 3" ) != std::string::npos
+           && B.why.find( "2 unknown(s):" ) != std::string::npos && B.why.find( " y" ) != std::string::npos && B.why.find( " z" ) != std::string::npos
+           && B.why.find( "INITIAL.DECOMPOSITION = MONOLITHIC" ) != std::string::npos ); }
+
+  std::cout << "(E) the default: INITIAL.DECOMPOSITION not set\n";
+  { DaeRes const N = dae( true, false, false, false ), B = dae( true, false );
+    std::cout << "    DAESLV, (A): " << N.D.blocks << " blocks in " << N.D.levels << " levels (largest " << N.D.largest << ");  ODESLV, (C): " << Cdef.blocks << " blocks in "
+              << Cdef.levels << " levels (largest " << Cdef.largest << ")\n";
+    check( "DAESLV: the decomposition of (A) is built at setup, and the run is BLOCK_TRIANGULAR's to the bit",
+           N.setup && N.D.blocks == 3 && N.D.levels == 3 && N.D.largest == 2 && diff( N, B ) == 0., diff( N, B ) );
+    check( "ODESLV: the decomposition of (C) is built at setup", Cdef.blocks == 3 && Cdef.levels == 2 && Cdef.largest == 2 ); }
 
   double const INF = std::numeric_limits<double>::infinity();
-  // x' = -x, 0 = w^2 - x, x(0) = 4: w(0) from the seed, within [lo, up] if given; mode 1 monolithic, 2 CHECK_BOUNDS too
+  // x' = -x, 0 = w^2 - x, x(0) = 4: w(0) from the seed, within [lo, up] if given; mode 0 by blocks, 1 monolithic, 2 CHECK_BOUNDS too
   struct Root { bool setup = false, ok = false;  std::string why;  double w0 = 0.;  BASE_DE::ICDecomposition D; };
   auto root = [&]( double seed, bool bounded, double lo, double up, int mode = 0, bool rate = false ){
     Root R;
@@ -172,7 +186,7 @@ int main()
     if( bounded ) M.set_state_bounds( w, lo, up );
     if( rate ) M.set_rate_bounds( x, 0., INF );
     M.options.SOLVE.RTOL = M.options.SOLVE.ATOL = 1e-10;  M.options.DISPLAY_LEVEL = 0;  M.options.SOLVE.VERBOSE = 0;
-    if( mode == 0 ) M.options.INITIAL.DECOMPOSITION = BASE_IDAS::Options::t_Initial::BLOCK_TRIANGULAR;
+    M.options.INITIAL.DECOMPOSITION = mode == 0? BASE_IDAS::Options::t_Initial::BLOCK_TRIANGULAR: BASE_IDAS::Options::t_Initial::MONOLITHIC;
     if( mode == 2 ) M.options.INITIAL.CHECK_BOUNDS = true;
     R.setup = M.setup();
     if( !R.setup ){ R.why = M.extract_error();  return R; }
@@ -199,7 +213,7 @@ int main()
   { Root const off = root( -1., true, 0., 10., 1 ), on = root( -1., true, 0., 10., 2 ), rt = root( 1., false, 0., 0., 2, true );
     std::cout << "    monolithic, w within [0, 10], seed -1: CHECK_BOUNDS off: w = " << off.w0 << ";  on: " << on.why.substr( 0, 160 )
               << "\n    the rate of x within [0, inf): " << rt.why.substr( 0, 160 ) << "\n";
-    check( "off (the default): the monolithic solve does not read the bounds, w = -2", off.ok && std::fabs( off.w0 + 2. ) < 1e-9 );
+    check( "off (CHECK_BOUNDS's default): the monolithic solve does not read the bounds, w = -2", off.ok && std::fabs( off.w0 + 2. ) < 1e-9 );
     check( "on: the failure names the state, its value and its bounds", !on.ok && on.why.find( "the state w = -2" ) != std::string::npos
            && on.why.find( "outside its bounds [0, 10]" ) != std::string::npos && on.why.find( "CHECK_BOUNDS" ) != std::string::npos );
     check( "... and a rate outside its bounds: dx/dt(0) = -4 against [0, inf)", !rt.ok && rt.why.find( "the rate of x = -4" ) != std::string::npos );

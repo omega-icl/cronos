@@ -44,6 +44,11 @@ static R run( bool dummy, double rtol ){
   // the adjoint at the same tolerance (its default 1e-7 is what the |S-D| checks at rtol 1e-10 were measuring)
   M.options.SOLVE.RTOLB = M.options.SOLVE.ATOLB = rtol;
   M.options.DISPLAY_LEVEL = 0; M.options.SOLVE.VERBOSE = 0; M.options.OUTPUT.RESRECORD = 50;
+  // the records (the path the constraint residual is read on) INTERPOLATED from the steps that pass them, so that the
+  // step and Jacobian counts tabulated here are the reduction's and not the records': stopped at, 200 records 5e-3
+  // apart are about the natural step at rtol 1e-10, and a run either locks onto them or regrows its step after each
+  // (453 or 749 steps under dummy derivatives, on the last bit of the consistent point; 187 with none -- 28 Nov 2026)
+  M.options.OUTPUT.RECORDING = BASE_IDAS::Options::t_Output::INTERPOLATED;
   M.options.REDUCE.DUMMY_DERIV = dummy;
   if( !M.setup() ) return r;
   r.nx = M.nx(); std::vector<double> P{ 1.5, 0.8 };

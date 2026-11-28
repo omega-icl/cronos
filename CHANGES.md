@@ -104,6 +104,24 @@
   nonlinear); `FFInv` through the operation sees 8 104 of 8 326 = 97.3% (99.6% over all runs), none wrongly; the 222
   left are in the three moving-mesh runs.
 * **Gates:** `DAESLV_icblocks` (F)-(I), 14 checks; `check_daeslv` (8).
+* **From the corpus sweep under `CRONOS_IC_DECOMPOSITION = BLOCK_TRIANGULAR`** (four drivers failed; none in the
+  sensitivities). (1) *A level's Newton step is bounded as the whole system's would be.* With the line search off
+  KINSOL bounds a step by 1000 times the norm of the vector it is given: for a level, its own unknowns, often seeded
+  at zero. DAESLV_molburger_move (F): level 4 of 8, 18 values at zero that move by 18.7 -- a bound of 1 (the whole
+  iterate's: 4.1e4), five clipped steps, refused, where the whole system converges under plain Newton. The bound is
+  now 1000 times the norm of the whole iterate at the start (1 at least): one iteration at that level, the monolithic
+  values. (2) *A scalar at its root where its row's derivative vanishes is a rank-deficient root*, reported as the
+  whole-system iteration reports it (`RANK_DEFICIENT`, "... the initial-condition Jacobian is SINGULAR at this
+  configuration"), from the derivative the evaluation gives anyway: a block at its root is never factorised, so the
+  pendulum released horizontally (DAESLV_test2 (B): y a double root, v with a zero coefficient) was returned as
+  converged. (Where every row of the system is at its root the whole-system solve factorises nothing either and says
+  nothing: there the block form now says more than the default does -- `DAESLV_icblocks` (K) prints both.) (3) DAESLV_molsens (C) holds a gradient to a central difference of two value solves to 1e-9 with a step
+  of 0.1: those two solves are now integrated to 1e-12. Measured: the gradients are bit-identical under either
+  decomposition and the initial states agree to 2e-16; the gap follows the integration tolerance (1.4e-9 at 1e-8,
+  1.1e-10 or 1.8e-9 at 1e-10 as the step sequences coincide or not, 4e-13 and 1.5e-12 at 1e-12). Gates:
+  `DAESLV_icblocks` (J), (K), `DAESLV_molburger_move` (F) +1. Under the variable the corpus now fails only where a
+  driver asserts the DEFAULT (DAESLV_icblocks, 3 checks) or the stall the block form removes (DAESLV_molburger_move
+  (F), 1 check).
 * Gates: **DAESLV_icblocks** (new; 7 checks): the form of an index-1 DAE's start system (3 blocks in 3 levels),
   the states, an output and its forward and adjoint gradients against the monolithic solve's across 3 stops and across
   a transition; ODESLV with implicit initial rows; the default builds nothing; a failing level named. DAESLV_molburger_move

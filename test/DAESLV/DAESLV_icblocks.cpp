@@ -30,6 +30,12 @@
 //   (H) the declarations: one state, several with the same bounds, several with their own; the accessors; the resets;
 //       a variable that is no state refused;
 //   (I) the method of lines: a field's bounds hold at each of its nodes, and a violation names the field and the node.
+// 28 Nov 2026, from the corpus sweep under CRONOS_IC_DECOMPOSITION:
+//   (J) plain Newton (INITIAL.KIN.LINESEARCH off): a level's step is bounded as the whole system's would be, not by the
+//       norm of its own unknowns -- a pair seeded at zero that moves by 70 was refused (KINSOL's bound: 1);
+//   (K) a scalar at its root where its row's derivative vanishes (0 = w^2 - x at x = 0) is a rank-deficient root: said,
+//       as the whole-system iteration says it when it factorises there (DAESLV_test2 (B)).  Where EVERY row is at its
+//       root the whole-system solve factorises nothing and says nothing: printed, not asserted.
 #include <cmath>
 #include <iomanip>
 #include <iostream>
@@ -258,6 +264,50 @@ int main()
     std::cout << "    CHECK_BOUNDS on: " << why[1].substr( 0, 200 ) << "\n";
     check( "a field's bounds hold at each of its nodes: integrated when the check is off, refused when on", ok[0] && !ok[1] );
     check( "... and the violation names the field and the node", why[1].find( "the state u(z = " ) != std::string::npos && why[1].find( "outside its bounds [0, 1]" ) != std::string::npos ); }
+
+  // x' = -x, x(0) = x0;  mode 0: 0 = y + z - 100, 0 = y - z (a pair, seeded at zero);  mode 1: 0 = w^2 - x (a scalar)
+  struct Ic { bool setup = false;  BASE_KINSOL::Report R;  std::vector<double> y; };
+  auto ic = [&]( int mode, bool blocks, bool linesearch, double x0, double wseed = 0. ){
+    Ic O;
+    FFGraph G;  DAESLV_IDAS M;  M.set_dag( &G );
+    FFPartial OpP;
+    FFVar t = G.add_var( "t" ), x = G.add_var( "x" ), y = G.add_var( "y" ), z = G.add_var( "z" ), w = G.add_var( "w" );
+    int const TI = FFDom::ALL - FFDom::LB;
+    auto io = FFModel::EqnOptions( FFModel::EqnRole::INTERIOR, 0 ), ii = FFModel::EqnOptions( FFModel::EqnRole::INITIAL, 0 );
+    M.add_domain( t, FFDom( 0., 1., 1, FFDom::LGR, 3 ) );  M.set_evolution_domain( t );
+    M.add_state( x, { t } );  M.update_ref( x, x0 );
+    M.add_equation( OpP( x, t ) + x, { t }, { TI }, io );
+    M.add_equation( x - x0,          { t }, { FFDom::LB }, ii );
+    if( mode == 0 ){
+      M.add_state( y, { t } );  M.add_state( z, { t } );  M.update_ref( y, 0. );  M.update_ref( z, 0. );
+      M.add_equation( y + z - 100., { t }, { FFDom::ALL }, io );
+      M.add_equation( y - z,        { t }, { FFDom::ALL }, io ); }
+    else{
+      M.add_state( w, { t } );  M.update_ref( w, wseed );
+      M.add_equation( w*w - x, { t }, { FFDom::ALL }, io ); }
+    M.options.DISPLAY_LEVEL = 0;  M.options.SOLVE.VERBOSE = 0;  M.options.INITIAL.KIN.LINESEARCH = linesearch;
+    M.options.INITIAL.DECOMPOSITION = blocks? BASE_IDAS::Options::t_Initial::BLOCK_TRIANGULAR: BASE_IDAS::Options::t_Initial::MONOLITHIC;
+    O.setup = M.setup();
+    if( !O.setup ) return O;
+    std::vector<double> yp;
+    O.R = M.solve_ic( O.y, yp );
+    return O; };
+
+  std::cout << "(J) plain Newton: x(0) = 1, 0 = y + z - 100, 0 = y - z, the pair seeded at zero\n";
+  { Ic const B = ic( 0, true, false, 1. ), M = ic( 0, false, false, 1. );
+    std::cout << "    BLOCK_TRIANGULAR: " << B.R.message.substr( 0, 150 ) << ( B.y.size() > 2? ";  y = " + std::to_string( B.y[1] ): std::string() )
+              << "\n    MONOLITHIC:       " << M.R.message.substr( 0, 150 ) << "\n";
+    check( "the whole system converges under plain Newton (its step bound: 1000 times the norm of the iterate)", M.setup && M.R.status == BASE_KINSOL::OK );
+    check( "... and so does the level of the pair: y = z = 50 (its bound was 1, the norm of its own unknowns being zero: refused)",
+           B.setup && B.R.status == BASE_KINSOL::OK && B.y.size() == 3 && std::fabs( B.y[1] - 50. ) < 1e-9 && std::fabs( B.y[2] - 50. ) < 1e-9 ); }
+
+  std::cout << "(K) a rank-deficient root: x(0) = 0, 0 = w^2 - x, w seeded at zero\n";
+  { Ic const B = ic( 1, true, true, 0. ), R = ic( 1, true, true, 4., 1. ), W = ic( 1, false, true, 0. );
+    std::cout << "    x(0) = 0: " << B.R.message.substr( 0, 200 ) << "\n    x(0) = 4, w seeded at 1: " << R.R.message.substr( 0, 80 )
+              << "\n    (MONOLITHIC at x(0) = 0, every row at its root, nothing factorised: " << W.R.message.substr( 0, 80 ) << ")\n";
+    check( "w at its root with a zero derivative: reported RANK_DEFICIENT, naming w", B.setup && B.R.status == BASE_KINSOL::RANK_DEFICIENT
+           && B.R.message.find( "w = 0" ) != std::string::npos && B.R.message.find( "SINGULAR" ) != std::string::npos );
+    check( "... and not where the root is simple (x(0) = 4, w = 2): converged", R.setup && R.R.status == BASE_KINSOL::OK ); }
 
   std::cout << "\n  DAESLV_icblocks: " << n_pass << " passed, " << n_fail << " failed -- " << ( n_fail? "FAILURES": "ALL PASS" ) << "\n";
   return n_fail? 1: 0;

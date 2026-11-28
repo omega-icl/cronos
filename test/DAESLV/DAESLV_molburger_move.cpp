@@ -291,7 +291,12 @@ int main( int argc, char** argv )
     // the line search on, it converges -- the rate rows are solved after the states they multiply
     P3.nols = false;  P3.blocks = true;  Res const R5 = run( P3 );  line( "... by its block-triangular form (INITIAL.DECOMPOSITION), the line search on:", R5 );
     double d5 = 9.;  if( R4.ok && R5.ok && R4.u.size() == R5.u.size() ){ d5 = 0.;  for( size_t k = 0; k < R4.u.size(); ++k ) d5 = std::max( d5, std::max( std::fabs( R4.u[k] - R5.u[k] ), std::fabs( R4.x[k] - R5.x[k] ) ) ); }
-    check( R5.ok && !R5.back && R5.err < 1e-5 && d5 < 1e-7, "... and level by level with the line search on: it converges, plain Newton's values to 1e-7", d5 ); }
+    check( R5.ok && !R5.back && R5.err < 1e-5 && d5 < 1e-7, "... and level by level with the line search on: it converges, plain Newton's values to 1e-7", d5 );
+    // ... and with the line search OFF (28 Nov 2026): a level's Newton step is bounded as the whole system's is.  It was
+    // bounded by its own unknowns' norm -- level 4, 18 values of q seeded at zero: a bound of 1, five clipped steps, refused
+    P3.nols = true;  Res const R6 = run( P3 );  line( "... by its block-triangular form, the line search off:", R6 );
+    double d6 = 9.;  if( R4.ok && R6.ok && R4.u.size() == R6.u.size() ){ d6 = 0.;  for( size_t k = 0; k < R4.u.size(); ++k ) d6 = std::max( d6, std::max( std::fabs( R4.u[k] - R6.u[k] ), std::fabs( R4.x[k] - R6.x[k] ) ) ); }
+    check( R6.ok && !R6.back && R6.err < 1e-5 && d6 < 1e-7, "... and level by level with the line search off: the same (a level's step was bounded by its own unknowns: refused at level 4)", d6 ); }
 
   std::printf( "\n(G) the model declared in the physical coordinate, the map given (FFModel::set_coordinate_map): the library writes the rows of u\n" );
   { auto diff = []( Res const& a, Res const& b ){ double d = 9.;

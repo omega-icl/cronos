@@ -164,7 +164,7 @@ static bool rod_daeslv( int mode, double& J, double& dJdp, double& dJdp2, std::s
 }
 
 // (C) the Dirichlet rod
-static bool dirichlet_daeslv( int mode, double P, double A, double& J, double& gp, double& gA, std::string& why )
+static bool dirichlet_daeslv( int mode, double P, double A, double& J, double& gp, double& gA, std::string& why, double const tol = 0. )
 {
   double const ALPHA = 0.1, TEND = 1.;
   FFGraph G;  DAESLV_IDAS S( &G );
@@ -183,6 +183,7 @@ static bool dirichlet_daeslv( int mode, double P, double A, double& J, double& g
   S.add_equation( u - ( p + a*sin( 0.5*M_PI*z ) ),     {t,z}, {FFDom::LB, FFDom::ALL}, ii );
   S.add_output( OpI( u, z ), {t}, {TEND} );
   tight( S );
+  if( tol > 0. ){ S.options.SOLVE.RTOL = tol;  S.options.SOLVE.ATOL = 1e-2*tol; }
   if( !S.setup() ){ why = "setup: " + S.extract_error(); return false; }
   std::vector<FFModel::InputVal> const in{ { p, { P } }, { a, { A } } };
   auto const st = mode == 0? S.solve( in ): mode == 1? S.solve_fsens( in ): S.solve_asens( in );
@@ -272,8 +273,12 @@ int main()
   std::cout << "(C) an input in a Dirichlet condition: an algebraic node at t0 depends on it\n";
   { double const PC = 0.4, AC = 1.2, HC = 0.1;
     double Jc = 0., Jp = 0., Jm = 0., gpF = 0., gAF = 0., gpA = 0., gAA = 0., d = 0.;
-    bool const okv = dirichlet_daeslv( 0, PC, AC, Jc, d, d, why ) && dirichlet_daeslv( 0, PC, AC + HC, Jp, d, d, why )
-                  && dirichlet_daeslv( 0, PC, AC - HC, Jm, d, d, why );
+    // The two solves of the central difference are integrated to 1e-12: the difference is held to 1e-9 with a step of
+    // 0.1, so they are to be good to 1e-10, which a tolerance of 1e-10 gives only while their step sequences happen
+    // to coincide (measured 28 Nov 2026: the gap between gradient and difference follows the tolerance -- 1.4e-9 at
+    // 1e-8, 1.1e-10 or 1.8e-9 at 1e-10 depending on how the consistent point was reached, 4e-13 and 1.5e-12 at 1e-12).
+    bool const okv = dirichlet_daeslv( 0, PC, AC, Jc, d, d, why ) && dirichlet_daeslv( 0, PC, AC + HC, Jp, d, d, why, 1e-12 )
+                  && dirichlet_daeslv( 0, PC, AC - HC, Jm, d, d, why, 1e-12 );
     bool const okf = okv && dirichlet_daeslv( 1, PC, AC, Jc, gpF, gAF, why );
     bool const oka = okv && dirichlet_daeslv( 2, PC, AC, Jc, gpA, gAA, why );
     check( "(C) value, forward and adjoint solves" + ( okv && okf && oka? std::string(): " -- " + why ), okv && okf && oka );

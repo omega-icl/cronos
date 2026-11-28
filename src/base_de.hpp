@@ -2406,6 +2406,14 @@ BASE_DE::_ic_solve
   BASE_KINSOL::Report RLworst;  RLworst.status = BASE_KINSOL::AT_ROOT;   // the worst outcome among the levels
   if( !S.lev.empty() && _ic_decompose() ){
     BASE_KINSOL::Knobs kl = k;  kl.RTOL = kl.ATOL = 0.;          // the polish is the whole system's
+    // The Newton step of a level is bounded as the whole system's would be.  With the line search off KINSOL bounds a
+    // step by 1000 times the norm of the vector it is GIVEN (1 at least): for a level that is its own unknowns, which
+    // are often seeded at zero while the rest of the iterate is not -- a bound of 1 where the whole solve has
+    // thousands (DAESLV_molburger_move (F), 28 Nov 2026: level 4 of 8, 18 unknowns at zero that move by 18.7, five
+    // steps of length 1 and KIN_MXNEWT_5X_EXCEEDED, where the whole system converges under plain Newton).
+    if( !kl.LINESEARCH && kl.MAXNEWTONSTEP <= 0. ){
+      double zn = 0.;  for( double const v : z ) zn += v*v;
+      kl.MAXNEWTONSTEP = std::max( 1., 1e3*std::sqrt( zn ) ); }
     for( size_t l = 0; l < S.lev.size(); ++l ){
       auto& L = S.lev[l];
       _ic_scatter( this, (int)z.size(), z.data() );                  // the levels before this one, as they were solved
@@ -2531,9 +2539,15 @@ BASE_DE::_ic_scalars
   eval( y, f, J );
   // 0: done; 1: iterating
   std::vector<char> act( m, 0 );  size_t nact = 0;  bool moved = false, slow = false;
+  // A scalar AT ITS ROOT where its row's derivative vanishes is not determined by its row there -- a multiple root, or
+  // a coefficient that is zero: the Jacobian of the whole system is rank-deficient at this point.  The whole-system
+  // iteration says so when it factorises on the way; a block at its root is never factorised, so it is said here,
+  // from the derivative the evaluation gives anyway (DAESLV_test2 (B), the pendulum released horizontally).
+  size_t nsing = 0, ising = 0;
+  auto singular = [&]( size_t const i ){ if( !nsing++ ) ising = i; };
   for( size_t i = 0; i < m; ++i ){
     if( !std::isfinite( f[i] ) ){ fail( i, "its row is not finite here" );  break; }
-    if( std::fabs( f[i] ) <= k.FTOL ) continue;
+    if( std::fabs( f[i] ) <= k.FTOL ){ if( J[i] == 0. || !std::isfinite( J[i] ) ) singular( i );  continue; }
     moved = true;
     if( L.saff[i] ){                                               // affine in its unknown: one step, exact
       if( J[i] == 0. || !std::isfinite( J[i] ) ){ fail( i, "its row is affine in it with a zero coefficient here: singular" );  break; }
@@ -2601,7 +2615,8 @@ BASE_DE::_ic_scalars
           y[i] = yt[i];  f[i] = ft[i];  J[i] = Jt[i];  lam[i] = brk[i] && std::fabs( ft[i] ) > 0.5*fprev? 0.5: 1.;
           step[i] = J[i] != 0. && std::isfinite( J[i] )? -f[i]/J[i]: 0.; }
         else lam[i] *= 0.5;
-        if( std::fabs( f[i] ) <= k.FTOL ){ act[i] = 0;  --nact;  if( its[i] > k.SLOW_ITERS && !brk[i] ) slow = true;  continue; }
+        if( std::fabs( f[i] ) <= k.FTOL ){ act[i] = 0;  --nact;  if( its[i] > k.SLOW_ITERS && !brk[i] ) slow = true;
+                                           if( J[i] == 0. || !std::isfinite( J[i] ) ) singular( i );  continue; }
         // a bracket narrowed to the step tolerance: the root is located as well as it can be; whether the residual
         // there is small enough is the whole system's acceptance test
         if( brk[i] && b[i] - a[i] <= k.STEPTOL*( 1. + std::fabs( y[i] ) ) ){ act[i] = 0;  --nact; }
@@ -2614,6 +2629,10 @@ BASE_DE::_ic_scalars
   for( size_t i = 0; i < m; ++i ) S.dVar[ slot( L.sunk[i] ) ] = y[i];
   R.iterations = sweeps + ( moved && !sweeps? 1: 0 );
   if( R.status == BASE_KINSOL::FAILED ) return R;
+  if( nsing ){ std::ostringstream os;
+    os << name( ising ) << " = " << y[ising] << " is at a root of its row where the row's derivative vanishes";  if( nsing > 1 ) os << " (and " << nsing - 1 << " more)";
+    os << ": the initial-condition Jacobian is SINGULAR at this configuration -- the free initial data is degenerate here";
+    R.status = BASE_KINSOL::RANK_DEFICIENT;  R.message = os.str();  return R; }
   if( moved ){ R.status = slow? BASE_KINSOL::RANK_DEFICIENT: BASE_KINSOL::OK;
     R.message = slow? "converged slowly: a root where the row's derivative vanishes": "converged"; }
   return R;

@@ -42,12 +42,18 @@
   mesh started off uniform at tau = 1e-2, refused by name as one system) is solved; no run of the corpus that started
   as one system fails by levels. (4) *What is diagnosed*: a start point where every row is at its root and a scalar's
   derivative vanishes is reported rank-deficient (as one system, nothing is factorised there and nothing is said).
-* **Cost** (the two DAESLV corpus sweeps of 27 Nov 2026, 45 drivers, single runs timed to the second): 537 s either
-  way. By a cancellation: DAESLV_scaling 37 -> 16 s (the dense DAE solve at N = 800: 28.0 -> 8.1 s; not
-  instrumented), the 44 other drivers 500 -> 521 s -- the large method-of-lines ones 2 to 6% slower
-  (DAESLV_molburger_elem 198 -> 205 s, DAESLV_molnatural 136 -> 141, DAESLV_molmove 64 -> 68). Setup carries the
-  decomposition of each system: +4% (dense) and +13% (sparse) of the DAE setup at N = 800. Which part of the 2 to 6%
-  is setup, the level solves or the few steps more was not measured.
+* **Cost** (four DAESLV corpus sweeps on one machine, 45 drivers, single runs timed to the second: as one system and
+  by levels on 27 Nov 2026, by levels under the variable, and again on 28 Nov, by levels as the default). Between the
+  two days the times of ONE form differ by 5 to 11% on the long drivers, so the forms are compared within a day; the
+  totals are 537 s either way on 27 Nov, and 506 s by levels on 28 Nov (the sweep as one system that day, 561 s, ran
+  its first minutes on a slower machine: the columns no start system enters are a third to a half slower there).
+  DAESLV_scaling is faster by levels: 37 -> 16 s on 27 Nov, the dense DAE solve at N = 800 28.0 -> 8.1 s; 8.0 s on
+  28 Nov; not instrumented. DAESLV_molburger_elem is slower by levels on both days, 198 -> 205 s and 179 -> 187 s
+  (+4%), and so are its own timed runs (3.03 -> 3.14 s for the longest); DAESLV_molnatural 136 -> 141 and
+  129 -> 130 s; DAESLV_molmove 64 -> 68 and 65 -> 65 s; the runs of DAESLV_molburger_move on 560 unknowns take
+  0.93 s either way. Setup carries the decomposition of each system: the DAE setup at N = 800 took 0.676 s (dense)
+  and 0.647 s (sparse) as one system, 0.703 / 0.731 and 0.714 / 0.686 by levels. Where the 4% of
+  DAESLV_molburger_elem goes was not measured.
 * **DAESLV_reduction records `INTERPOLATED`.** Its table is the cost of two index reductions, and with 200 records
   stopped at, the step count was the records' (453 or 749 steps under dummy derivatives at rtol 1e-10 as the last
   bit of the consistent point fell; 749 under this default, the error at 74% of the driver's bound): read from the

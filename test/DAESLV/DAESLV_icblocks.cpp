@@ -41,6 +41,10 @@
 //   (L) the method of lines: the derivative of a level's scalar blocks is ONE tangent sweep of the residual
 //       (OCFEMOL::tangent_residual through FFTanMOLRES) -- it was entries of the system's Jacobian, each evaluation of a
 //       level's scalars a sweep of the residual's whole Jacobian.
+// 29 Nov 2026, from the whole-system solve that ends an initialisation (three of its five residuals were repeats):
+//   (M) BASE_KINSOL::solve evaluates a residual once at a point: its own test at the start, KINSOL's first evaluation and
+//       the polish's restart ask at the same point, KINSOL and the acceptance test at the polished one.
+#include <algorithm>
 #include <cmath>
 #include <iomanip>
 #include <iostream>
@@ -367,6 +371,22 @@ int main()
            B.ok && B.R.status == BASE_KINSOL::OK && ( nel == 1? B.scalars == B.unknowns: B.scalars < B.unknowns )
            && B.sw.tangent > 0 && B.sw.jacobian <= W.sw.jacobian );
     check( "... and the point is the whole-system solve's, which sweeps the Jacobian", W.ok && W.R.status == BASE_KINSOL::OK && W.sw.jacobian > 0 && d < 1e-9 ); } }
+
+  std::cout << "(M) the Newton solver: 0 = y1^2 - 4, 0 = y2 - y1 from (3, 0), polished to the integrator's tolerances\n";
+  { struct Ctx { long calls = 0, repeats = 0;  std::vector<double> last; } C;
+    auto res = []( int n, double const* y, double* f, void* u )->int{
+      Ctx& c = *static_cast<Ctx*>( u );  ++c.calls;
+      if( (int)c.last.size() == n && std::equal( y, y + n, c.last.begin() ) ) ++c.repeats;
+      c.last.assign( y, y + n );
+      f[0] = y[0]*y[0] - 4.;  f[1] = y[1] - y[0];  return 0; };
+    auto jac = []( int, double const* y, double* J, void* )->int{ J[0] = 2.*y[0];  J[1] = -1.;  J[2] = 0.;  J[3] = 1.;  return 0; };
+    std::vector<double> y{ 3., 0. };
+    BASE_KINSOL::Knobs k;  k.RTOL = 1e-8;  k.ATOL = 1e-10;
+    BASE_KINSOL::Report const R = BASE_KINSOL::solve( 2, res, jac, &C, y, k );
+    std::cout << "    " << R.message << ": " << R.iterations << " iterations, " << C.calls << " residual evaluations, " << C.repeats
+              << " of them at the point of the one before\n";
+    check( "converged to (2, 2), polished", R.status == BASE_KINSOL::OK && std::fabs( y[0] - 2. ) < 1e-12 && std::fabs( y[1] - 2. ) < 1e-12 );
+    check( "no residual is evaluated twice in a row at one point (three were: the start twice more, the polished point once more)", C.repeats == 0 ); }
 
   std::cout << "\n  DAESLV_icblocks: " << n_pass << " passed, " << n_fail << " failed -- " << ( n_fail? "FAILURES": "ALL PASS" ) << "\n";
   return n_fail? 1: 0;

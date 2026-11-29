@@ -11,6 +11,7 @@
 #include <string>
 #include <limits>
 #include <vector>
+#include <cstring>
 
 #include <kinsol/kinsol.h>
 #include <kinsol/kinsol_ls.h>
@@ -45,6 +46,11 @@ namespace mc
 //!
 //! Also handled explicitly: starting AT a root.  KINSOL's linear-solver setup fails (-11) on a zero
 //! residual, and a reinitialisation after a discontinuity frequently starts at or near consistency.
+//!
+//! A RESIDUAL IS EVALUATED ONCE AT A POINT.  A solve asks for the residual at its starting point three times -- the
+//! test above, KINSOL's first evaluation, and again KINSOL's when the polish restarts it where the first iteration
+//! ended -- and twice at the polished point (KINSOL's, then the acceptance test): the last evaluation is kept, and
+//! returned when the residual is asked again at the same point, bit for bit.
 ////////////////////////////////////////////////////////////////////////
 class BASE_KINSOL
 : public virtual BASE_SUNDIALS
@@ -173,11 +179,22 @@ protected:
   virtual ~BASE_KINSOL() {}
 
 private:
+  //! @brief The last residual evaluation of a solve: its point and its values (see the class: once at a point)
+  struct Last { std::vector<double> y, f;  bool set = false; };
+  //! @brief The residual at @p y: the last evaluation's values where @p y is its point bit for bit, the callback's
+  //! otherwise -- kept if it succeeded
+  static int _eval( ResFn res, void* user, int const n, double const* y, double* f, Last& last )
+    { if( last.set && !std::memcmp( y, last.y.data(), (size_t)n*sizeof( double ) ) ){
+        std::copy( last.f.begin(), last.f.end(), f );  return 0; }
+      int const rc = res( n, y, f, user );
+      last.set = !rc;
+      if( !rc ){ last.y.assign( y, y + n );  last.f.assign( f, f + n ); }
+      return rc; }
   struct Shim { ResFn res; JacFn jac; SpJacFn spjac; void* user; int n; std::vector<double> Jbuf;
-                std::vector<sunindextype> colptr, rowidx; };
+                std::vector<sunindextype> colptr, rowidx; Last* last; };
   static int _res( N_Vector uu, N_Vector ff, void* p )
     { Shim* s = static_cast<Shim*>( p );
-      return s->res( s->n, N_VGetArrayPointer( uu ), N_VGetArrayPointer( ff ), s->user ); }
+      return _eval( s->res, s->user, s->n, N_VGetArrayPointer( uu ), N_VGetArrayPointer( ff ), *s->last ); }
   static int _spjac( N_Vector uu, N_Vector, SUNMatrix J, void* p, N_Vector, N_Vector )
     { Shim* s = static_cast<Shim*>( p );
       // the PATTERN has to be rewritten every call: KINSOL zeroes the matrix first, which clears the
@@ -204,8 +221,9 @@ BASE_KINSOL::solve
   // AT the root already?  KINSOL's setup fails (-11) on a zero residual, and a reinitialisation after a
   // discontinuity often starts consistent; this is the common case, not the odd one.  (With a polish requested,
   // residual consistency is not the criterion: only an exactly zero residual is at the root.)
+  Last last;
   { std::vector<double> f( n );
-    if( res( n, y.data(), f.data(), user ) == 0 ){
+    if( _eval( res, user, n, y.data(), f.data(), last ) == 0 ){
       double nrm = 0.; for( double const v : f ) nrm = std::max( nrm, std::fabs( v ) );
       if( nrm <= ( polish? 0.: k.FTOL ) ){ R.status = AT_ROOT; R.fnorm = nrm; R.message = "already consistent"; return R; }
     } }
@@ -221,9 +239,10 @@ BASE_KINSOL::solve
   N_VConst( 1., sc );
   for( int i = 0; i < n; ++i ) N_VGetArrayPointer( uu )[i] = y[i];
   bool const sparse = ( k.SPARSE && sp && sp->jac && !sp->colptr.empty() );
-  Shim shim{ res, jac, sparse? sp->jac: nullptr, user, n, std::vector<double>( (size_t)n * n ),
+  // (the dense Jacobian's buffer for a dense solve only: n x n zeros were allocated for a sparse one too)
+  Shim shim{ res, jac, sparse? sp->jac: nullptr, user, n, std::vector<double>( sparse? 0: (size_t)n * n ),
              sparse? sp->colptr: std::vector<sunindextype>(),
-             sparse? sp->rowidx: std::vector<sunindextype>() };
+             sparse? sp->rowidx: std::vector<sunindextype>(), &last };
 
   void* mem = KINCreate( ctx );
   KINInit( mem, _res, uu );
@@ -337,7 +356,7 @@ BASE_KINSOL::solve
     std::vector<double> f( n ), y2( n );
     for( int i = 0; i < n; ++i ) y2[i] = N_VGetArrayPointer( uu )[i];
     double nrm = std::numeric_limits<double>::infinity();
-    if( res( n, y2.data(), f.data(), user ) == 0 ){ nrm = 0.; for( double const v : f ) nrm = std::max( nrm, std::fabs( v ) ); }
+    if( _eval( res, user, n, y2.data(), f.data(), last ) == 0 ){ nrm = 0.; for( double const v : f ) nrm = std::max( nrm, std::fabs( v ) ); }
     double w2 = 0.;                                    // (a root accepted at the round-off of its rows stays one under the polish)
     bool const polished = ( flag2 == KIN_SUCCESS || flag2 == KIN_INITIAL_GUESS_OK || flag2 == KIN_STEP_LT_STPTOL )
                        && ( nrm <= k.FTOL || ( !converged && at_roundoff( n, res, jac, user, y2, sp, k.FTOL, w2 ) ) );

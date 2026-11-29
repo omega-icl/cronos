@@ -22,6 +22,52 @@
   SuiteSparse BTF is found and linked (`-lbtf` in `makeoptions.mk`). `ffblock.hpp` is installed, and `test/BLOCK`
   is built and registered with CTest under `ENABLE_EXAMPLES`.
 
+### The Newton solver of the initialisations evaluates a residual once at a point (ODESLV, DAESLV; OCFESLV under KINSOL)
+
+* **The whole-system solve that ends an initialisation.** After the levels (`INITIAL.DECOMPOSITION =
+  BLOCK_TRIANGULAR`), and as the whole of the solve under `MONOLITHIC`, `BASE_DE::_ic_solve` calls
+  `BASE_KINSOL::solve` on the whole system. That call is three things in a row: the residual at the starting point
+  (already at the root?); KINSOL to `FTOL`, which from the levels' point returns at once in 120 of 135 initialisations
+  of DAESLV_molburger_elem (in the other 15 KINSOL, which accepts a starting point only at 0.01 `FTOL`, takes one
+  step); and THE POLISH, where the integrator's tolerances are passed (DAESLV passes them): a second KINSOL iteration
+  stopped by the Newton correction in the integrator's error weights (`WSTEPTOL`; IDACalcIC's test), then the residual
+  at the polished point for acceptance. The polish is one Newton step in every one of the 135 initialisations, by
+  levels and as one system alike -- one Jacobian, the "one Jacobian sweep per initialisation" of the entry below --
+  and moves the point by at most 0.03 of a tolerance unit: it confirms. It is the test itself (a Newton correction
+  needs the Jacobian), and it is not a cost of the decomposition: Jacobians per initialisation 2.68 by levels (1.57 in
+  the levels' own iterations, 1.11 in this solve), 2.84 as one system. What by levels costs over one system is the
+  evaluations of its scalar blocks.
+* **A residual is evaluated once at a point.** Counted in that solve: the starting point is evaluated three times (the
+  test, KINSOL's first evaluation, KINSOL's again when the polish restarts it there) and the polished point twice
+  (KINSOL's, the acceptance); a level's own KINSOL solve evaluates its start twice. In DAESLV_molburger_elem 564 of
+  the 1271 residual sweeps of the initialisations by levels were at the point of the sweep before (3.0 per whole
+  solve, 1.0 per level solve), and 405 of 923 as one system. `BASE_KINSOL::solve` now keeps its last residual
+  evaluation and returns it when the residual is asked again at the same point, bit for bit; a failed evaluation is
+  not kept. Measured side by side on pinned cores: the 135 initialisations 10.51 -> 9.06 s by levels (-14%) and 7.53
+  -> 6.63 s as one system (-12%), every printed line and IDAS counter unchanged. The caller's callback is called less
+  often: OCFESLV under `SOLVE.NLSOLVER = KINSOL` counts one residual fewer per solve in its `[solve-cost]` line.
+* **The dense Jacobian's buffer for a dense solve only**: n x n zeros were allocated for every solve, sparse ones
+  included (327 MB at the 6398 unknowns of DAESLV_scaling's largest start system). With the change above, the sparse
+  DAE solve as one system at N = 800 takes 0.92 / 0.88 s for 0.97 / 0.96 s.
+* **Tried and not kept** (a switch in a scratch tree): with a polish asked, a start that already meets `FTOL` sent
+  straight to the polish. Of the 15 extra Jacobians it saves 8 (seven polishes then take two iterations), the
+  initialisations take as long (9.13 for 9.06 s), and results move (one printed step count, 422 -> 417).
+* **DAESLV_scaling instrumented** (its dense DAE solve at N = 800 as one system 28 s on his machine, 8 s by levels).
+  As one system the driver's 12 initialisations take 15.7 s of its 23.7 s of solves, of which 15.3 s inside KINSOL and
+  outside CRONOS's callbacks (82 residuals and 34 Jacobians: 0.29 s): the dense LU of the start systems, three per
+  dense solve (two iterations to `FTOL`, the polish). By levels every block is a scalar whose row is affine: each is
+  solved by one division, the whole system's residual is then EXACTLY zero, the solve returns at its first test -- no
+  Jacobian, no factorisation, no polish: 0.16 s for the 12. What is left of the dense DAE solve (5.7 s in the sandbox)
+  is the integration.
+* **Gate:** `DAESLV_icblocks` (M) (33 checks; was 31): 0 = y1^2 - 4, 0 = y2 - y1 from (3, 0) with the polish -- 6
+  residual evaluations for 5 iterations, none at the point of the one before; without the change 9, three of them
+  repeats, and the check fails. (L)'s residual sweeps: 7 and 10 by levels (were 10 and 13), 5 as one system (was 8).
+* **Sandbox sweep, ODESLV (34) and DAESLV (45 drivers), with and without `CRONOS_IC_DECOMPOSITION = MONOLITHIC`:** the
+  same exits; 64 and 65 of 79 outputs byte-identical to the previous tree's, the others wall-time lines,
+  DAESLV_icblocks' sections and DAESLV_molsens' count of sweeps (1080 -> 1077 in double); no step count and no other
+  printed digit moves. `check` passes. OCFESLV under `CRONOS_SOLVE_NLSOLVER = KINSOL`: OCFE_PDE1, OCFE_Burger_fixed
+  and OCFE_PDE3 give the same output with and without the change, byte for byte -- three drivers of 192.
+
 ### The method of lines' residual propagates its tangents (DAESLV)
 
 * **Why.** Under the method of lines the residual is one operation of the integrator's DAG (`FFMOLRES`), and its
@@ -92,7 +138,7 @@
   drivers swept again both ways with the joint differentiation (ODESLV does not read that header): the same exits, 36
   of 45 byte-identical to the first sweep, the others wall-time lines and DAESLV_molsens' new lines.
 * **Left as found:** by levels the whole-system solve at the end still sweeps one Jacobian per initialisation (some 18
-  ms of the 80); DAESLV_scaling's gain by levels is still not instrumented. **Considered and
+  ms of the 80); DAESLV_scaling's gain by levels is still not instrumented (both: the entry above). **Considered and
   not added: a tangent operation for the outputs** (`FFMOLRES` of kind OUTPUTS). Nothing in the solvers takes a
   directional derivative through it; at setup its Jacobian is gathered about once per system that needs it (counted: 1
   for the residual's 6 on one case of DAESLV_molburger_elem, 28 for 55 over DAESLV_molsens), so there is nothing to

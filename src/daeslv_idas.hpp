@@ -1288,7 +1288,28 @@ _blap( "stage: assemble F" );
       // dF/dy by SFAD, which since MC++ 5.1 sweeps each column's cone only, O(nnz x depth).  (CRONOS carried
       // its own per-row loop, BASE_DE::_sfad_by_row, while SFAD swept the whole subgraph once per
       // independent; retired 2026-10-26 once the two measured the same.)
-      Jy = _dag->SFAD( (unsigned)P.F.size(), P.F.data(), (unsigned)_pX.size(), _pX.data() );
+      // ... and dF/dp with it, by ONE differentiation over [y | p]: the plan evaluates the two together (the sensitivity
+      // residual, the adjoint's quadratures), and an operation that propagates tangents itself (FFOp::has_tangent: the
+      // method of lines' residual) decides by what goes through it as a whole.  Differentiated apart, dF/dp in ONE
+      // parameter would be its tangent operation -- a sweep ADDED at every evaluation to the Jacobian it gives dF/dy
+      // from, whose entries hold dF/dp already (DAESLV_molsens (A), 29 Nov 2026: 2210 tangent sweeps for 47).
+      if( _np ){
+        std::vector<FFVar> yp( _pX.begin(), _pX.end() );  yp.insert( yp.end(), _pP.begin(), _pP.begin() + _np );
+        auto const J = _dag->SFAD( (unsigned)P.F.size(), P.F.data(), (unsigned)yp.size(), yp.data() );
+        unsigned const n = std::get<0>(J), nx = (unsigned)_pX.size();
+        unsigned ny = 0;  for( unsigned e = 0; e < n; ++e ) if( std::get<2>(J)[e] < nx ) ++ny;
+        auto split = [&]( bool const states, unsigned const m ){
+          unsigned* rr = new unsigned[ m ];  unsigned* cc = new unsigned[ m ];  FFVar* vv = new FFVar[ m ];
+          for( unsigned e = 0, i = 0; e < n; ++e ){
+            unsigned const c = std::get<2>(J)[e];
+            if( ( c < nx ) != states ) continue;
+            rr[i] = std::get<1>(J)[e];  cc[i] = states? c: c - nx;  vv[i++] = std::get<3>(J)[e]; }
+          return std::make_tuple( m, rr, cc, vv ); };
+        Jy = split( true, ny );  Fp = split( false, n - ny );  haveFp = true;
+        delete[] std::get<1>(J);  delete[] std::get<2>(J);  delete[] std::get<3>(J);
+      }
+      else
+        Jy = _dag->SFAD( (unsigned)P.F.size(), P.F.data(), (unsigned)_pX.size(), _pX.data() );
       // dF/dy' needs NO differentiation: F = R + sum_c M_c y'_{at[c].second} with R free of y', so
       // the Jacobian w.r.t. y' is exactly the mass coefficients M, each at its (row, state) -- the
       // pairs _extract_from_model already peeled off the rows.  Assembled here in the triplet form
@@ -1298,11 +1319,10 @@ _blap( "stage: assemble F" );
         for( unsigned c = 0; c < nnz; ++c ){ rr[c] = (unsigned)at[c].first;  cc[c] = (unsigned)at[c].second;  vv[c] = M[c]; }
         Jyp = std::make_tuple( nnz, rr, cc, vv ); }
 _blap( "stage: SFAD Jy, Jyp" );
-      // dF/dp, the inhomogeneous term of the sensitivity residual
+      // dF/dp (above, with dF/dy) is the inhomogeneous term of the sensitivity residual
       //     F_s,j = dF/dy . s_j + dF/dy' . s'_j + dF/dp_j
-      // SFAD like the other two: a parameter touches few rows, and the dense form would build
+      // sparse like the other two: a parameter touches few rows, and the dense form would build
       // rows x np expressions to find that out.
-      if( _np ){ Fp = _dag->SFAD( P.F.size(), P.F.data(), _np, _pP.data() ); haveFp = true; }
     }
     catch( ... ){ _extractError = "SFAD failed on the DAE residual"; return false; }
 

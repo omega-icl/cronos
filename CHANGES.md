@@ -46,6 +46,18 @@
   propagates tangents, their derivatives are ONE directional derivative of the rows, along the direction that is 1 on
   each of the level's scalar unknowns (a row reads its own only among them). Elsewhere they are the Jacobian's entries
   as before: a model without the method of lines is initialised as it was, to the bit.
+* **A stage's dF/dy and dF/dp by one differentiation** (`DAESLV_IDAS::_build_plans`: one `SFAD` over `[y | p]`, split
+  afterwards). MC++'s forward modes cannot tell an operation whether a derivative in one independent will be evaluated
+  alone or beside its Jacobian: with one independent among its ancestors, or none, they call `tangent`. A stage's plan
+  evaluates dF/dy and dF/dp together, and the entries of the Jacobian the residual gives dF/dy from hold dF/dp
+  already. Differentiated apart, as they were, dF/dp in ONE parameter became the tangent operation -- a sweep ADDED to
+  every evaluation: on DAESLV_molsens (A) (one input) the value solve took 38 tangent sweeps beside its 35 Jacobian
+  sweeps and the forward sensitivities 780 beside 777 (the form of this change first delivered, on 28 Nov; found by
+  counting, not by a result). Together: 4 and 5 -- the start's. Over that driver the tangent sweeps are 47, each in
+  place of a Jacobian sweep (4320 without the hook, 4273 with), and the Jacobian's pattern is gathered 55 times at
+  setup where it was 1443. The derivatives of a start system in its parameters, input placeholders and left states are
+  each evaluated on their own: there one independent reaching the residual is a tangent sweep in place of a
+  Jacobian's.
 * **What it buys** (sandbox, DAESLV_molburger_elem, the two builds side by side on two pinned cores, cores swapped).
   By levels: an evaluation of a level's scalars 8.1 -> 3.2 ms (a residual sweep and a tangent sweep; a residual is 2.0
   ms), an initialisation 111 -> 80 ms (as one system: 58), the decomposition at setup 0.87 -> 1.75 s for 272 systems
@@ -70,15 +82,22 @@
   Jacobian sweep, the whole system's at the end) and with a block of six among 49 scalars (4 and 1): no more Jacobian
   sweeps than as one system (2), the same point (4e-16, 9e-16). Without `has_tangent` the first fails 3 and the second
   2 (by levels 4 and 5 Jacobian sweeps); with it but the levels' derivatives from the Jacobian's entries, the second
-  fails 2.
+  fails 2. `DAESLV_molsens` (A) (one check more): the forward sensitivities in one input take the value solve's
+  tangent sweeps and one (5 for 4; 777 Jacobian sweeps); with dF/dp differentiated apart it fails (780).
 * **Sandbox sweep, ODESLV (34) and DAESLV (45 drivers), with and without `CRONOS_IC_DECOMPOSITION = MONOLITHIC`:**
   without it all 79 exit 0 and every output is the previous tree's -- 64 of 79 byte-identical, the others wall-time
   lines and the two gates' new sections; no step count and no printed digit moves. With it likewise (64 of 79), and
   the gates of the block form fail by design as before: `DAESLV_icblocks` 13 of 31 (it was 11 of 27: (L)'s two runs by
-  levels are forced as one system), `DAESLV_molburger_move` (F) 1 of 20. `check` (no variable) passes.
+  levels are forced as one system), `DAESLV_molburger_move` (F) 1 of 20. `check` (no variable) passes. The 45 DAESLV
+  drivers swept again both ways with the joint differentiation (ODESLV does not read that header): the same exits, 36
+  of 45 byte-identical to the first sweep, the others wall-time lines and DAESLV_molsens' new lines.
 * **Left as found:** by levels the whole-system solve at the end still sweeps one Jacobian per initialisation (some 18
-  ms of the 80); the outputs' operation (`FFMOLRES` of kind OUTPUTS) has no tangent operation; DAESLV_scaling's gain by
-  levels is still not instrumented.
+  ms of the 80); DAESLV_scaling's gain by levels is still not instrumented. **Considered and
+  not added: a tangent operation for the outputs** (`FFMOLRES` of kind OUTPUTS). Nothing in the solvers takes a
+  directional derivative through it; at setup its Jacobian is gathered about once per system that needs it (counted: 1
+  for the residual's 6 on one case of DAESLV_molburger_elem, 28 for 55 over DAESLV_molsens), so there is nothing to
+  save; and its consumers evaluate dQ/dy and dQ/dp together, where a rule of one sweep would add a tangent sweep to
+  each evaluation exactly as above.
 
 ### The block-triangular initialisation is the default (ODESLV, DAESLV)
 

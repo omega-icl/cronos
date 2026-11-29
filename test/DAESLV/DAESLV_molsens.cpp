@@ -16,6 +16,8 @@
 //     operator's kernel, so dJ/dp = 1 exactly; J is linear in A, so a central difference with a LARGE step has no
 //     truncation error.  Whether D1 (the algebraic derivatives at t0) was needed for sensitivities: it is not (measured
 //     4 Nov 2026, here and in A, whose Danckwerts inlet is algebraic and time-varying at t0).
+// 29 Nov 2026: (A) also counts the sweeps of the collocated residual -- with ONE input, dF/dp is read from the Jacobian
+//     sweep that gives dF/dy, not from the residual's tangent operation at every evaluation of the sensitivity residual.
 #include <iostream>
 #include <iomanip>
 #include <cmath>
@@ -94,14 +96,18 @@ static void tight( DAESLV_IDAS& S )
 }
 
 // DAESLV on the PSA column at b01: mode 0 value, 1 forward, 2 adjoint; f = (Inv1, Eff1), g = their d/db01
-static bool psa_daeslv( double b01v, int mode, std::vector<double>& f, std::vector<double>& g, std::string& why )
+// sw, if given: the sweeps of the collocated residual the solve took (in double, for its Jacobian, along a direction)
+static bool psa_daeslv( double b01v, int mode, std::vector<double>& f, std::vector<double>& g, std::string& why,
+                        OCFEMOL::t_Sweeps* sw = nullptr )
 {
   FFGraph G;  DAESLV_IDAS S( &G );  Fields F;
   declare_psa( S, G, F, 3, 5, 5, 3 );
   tight( S );
   if( !S.setup() ){ why = "setup: " + S.extract_error(); return false; }
   std::vector<FFModel::InputVal> const in{ { F.b01, { b01v } } };
+  if( S.semidiscrete_model() ) S.semidiscrete_model()->reset_sweeps();
   auto const st = mode == 0? S.solve( in ): mode == 1? S.solve_fsens( in ): S.solve_asens( in );
+  if( sw && S.semidiscrete_model() ) *sw = S.semidiscrete_model()->sweeps();
   if( st != DAESLV_IDAS::NORMAL ){ why = "solve: " + S.extract_error(); return false; }
   f = S.val_function();
   if( mode ){ auto const& Gr = S.val_function_gradient();            // [ parameter ][ function ]
@@ -202,10 +208,17 @@ int main()
   std::cout << "(A) PSA column, b01 an input; outputs Inv1(T), Eff1(z = 1)\n";
   double const B = 3.0, H = 1e-4;
   std::vector<double> f0, gF, gA, fp, fm, dummy, fo, go;  std::string why;
-  bool const v  = psa_daeslv( B, 0, f0, dummy, why );
+  OCFEMOL::t_Sweeps sv, sf;
+  bool const v  = psa_daeslv( B, 0, f0, dummy, why, &sv );
   check( "(A) DAESLV: the PDE model with an input and two outputs, solved by name" + ( v? std::string(): " -- " + why ), v );
-  bool const fw = psa_daeslv( B, 1, fp, gF, why );
+  bool const fw = psa_daeslv( B, 1, fp, gF, why, &sf );
   check( "(A) DAESLV forward sensitivities by name" + ( fw? std::string(): " -- " + why ), fw );
+  std::cout << "    sweeps of the collocated residual (in double / Jacobian / tangent): value solve " << sv.residual << " / " << sv.jacobian << " / "
+            << sv.tangent << ", forward sensitivities " << sf.residual << " / " << sf.jacobian << " / " << sf.tangent << "\n";
+  // dF/db01 is read from the Jacobian sweep that gives dF/dy: the residual's tangent operation (one input reaches it) is
+  // not swept at every evaluation of the sensitivity residual -- its sweeps are the start's (the levels' scalar blocks,
+  // and one for the start's own sensitivity)
+  check( "(A) forward sensitivities in ONE input: no tangent sweep added to the Jacobian's", v && fw && sf.jacobian > 100 && sf.tangent <= sv.tangent + 1 );
   bool const ad = psa_daeslv( B, 2, fp, gA, why );
   check( "(A) DAESLV adjoint sensitivities by name" + ( ad? std::string(): " -- " + why ), ad );
   bool const fd = psa_daeslv( B + H, 0, fp, dummy, why ) && psa_daeslv( B - H, 0, fm, dummy, why );

@@ -22,6 +22,55 @@
   SuiteSparse BTF is found and linked (`-lbtf` in `makeoptions.mk`). `ffblock.hpp` is installed, and `test/BLOCK`
   is built and registered with CTest under `ENABLE_EXAMPLES`.
 
+### The solution read at a point: eval_solution on DAESLV, the physical coordinate on a moving mesh
+
+* **`DAESLV_IDAS::eval_solution( state, pt [, side, reference_frame] )`**, the call `OCFESLV` has. `pt` holds the time
+  -- one the solve kept: a stage time, or a record (`OUTPUT.RESRECORD`) -- and, for a state distributed in space
+  (the method of lines), its spatial coordinates: the field is interpolated on its element, as the collocation
+  defines it there. A lumped state (an element boundary of a moving mesh, from `moving_mesh( x )`) takes the time
+  alone. `side`, per direction: along the evolution direction the state before (`FFDom::MINUS`, the default) or
+  after a stop -- a transition, a restart; in space the element at an element boundary. A pointwise model is read
+  the same way. Until now a solution under the method of lines was read from `val_state()` through
+  `semidiscrete_nodes()` / `OCFEMOL::field_columns()`, at the nodes only.
+* **Along a direction that has a map** (`set_moving_mesh`, `set_coordinate_map`) **the coordinate is the physical
+  one**, on both solvers: the point is where the solution is asked, as on a fixed mesh. The reference coordinate is
+  found by inverting the map at that time (`OCFEBASE::_map_invert`): the element by bisection over the images of the
+  element boundaries, the point inside it by a bracketed secant -- exact in one step for a moving mesh's map, which is
+  affine in an element; a map that is an expression or a field is evaluated through the solution it reads.
+  `reference_frame = true` reads the coordinate as the reference one instead: the declared one, where the nodes stay.
+  **`OCFESLV::eval_solution` read the coordinate as the reference one, silently**: on Burgers at `eps = 1e-2` with a
+  moving mesh that is 0.5 to 0.9 away from the solution at a given `x`. No driver or check read a mapped direction
+  through it (they use `eval_colloc`, which stays the collocation's own read, in its own coordinates).
+* **`eval_coordinate_map( x, pt )`** (both solvers): where the reference point `pt` of the moving direction `x` is --
+  the position of a node declared at `pt[x]`. **`val_time()`** (DAESLV, ODESLV): the stage times as `setup()` made them from
+  the model, one per row of `val_state()` after a solve that reached the end (a solve that stopped early has fewer
+  rows; `eval_solution` at a stage time it did not reach is refused by name). The records between them
+  (`OUTPUT.RESRECORD`) keep their place: `results_solve`, with their times.
+* **Refused by name** (`std::invalid_argument`; `ValueError` in Python): a time the solve did not keep -- the message
+  gives the two nearest; the solution between them is the integrator's and is not stored: record it --, a variable
+  that is not a state, a point outside the direction or outside its image by the map. Under the method of lines an
+  input is not read (its values are the solve's), so a map that reads an input is not inverted by DAESLV; OCFESLV
+  reads inputs as before.
+* **Python:** `DAESLV.eval_solution`, `eval_coordinate_map`, `val_time`; `OCFESLV.eval_solution( ...,
+  reference_frame )`, `eval_coordinate_map`; `ODESLV.val_time`. The retrieval of the `MovingMesh_tutorial` notebook
+  (`val_state`, `semidiscrete_nodes`, `moving_mesh`, the nodes placed by hand from the boundaries) becomes
+  `S.eval_solution( u, { t: tk, x: xv } )` on any grid of `x`, and `S.eval_solution( s, { t: tk } )` for a boundary.
+  **`OCFESLV.march_grid` and `OCFESLV.march_trajectory` are bound**: the docstring of `eval_solution` was closed with
+  `")` for `)doc")` and ran over their two definitions, so neither existed in the module.
+* **One implementation of the interpolation:** `OCFEBASE::_lagrange_collapse` (a tensor block of nodal values
+  collapsed one direction at a time), shared by `OCFESLV::eval_colloc` -- the same operations as before -- and
+  `OCFEMOL::eval_state`, the semi-discretisation's read.
+* **Measured** (Burgers, 10 x 8 Lobatto nodes, `CLOSURE_GALERKIN`): at the image of each node the read is the nodal
+  value to 1e-14 (moving mesh, an analytic map `x = xi + a t xi (1 - xi)`, a map that is a field); the analytic map
+  and its inverse against their closed forms to 3e-14; on 201 uniform `x` at `eps = 5e-2` the error is 3.3e-8 (fixed
+  mesh), 1.8e-8 (analytic map), 1.1e-8 (moving mesh) -- the element's interpolant: the nodal values are 15 to 40
+  times closer --, and at `eps = 1e-2` on the moving mesh 4e-6 for a nodal error of 9e-7; OCFESLV (10 x 6 Radau nodes
+  in `t`) against the method of lines at the same physical points: 2.7e-6 and 8.9e-8, its time error. A call costs
+  0.7 microsecond on a fixed mesh, 25 on the 10-element moving mesh (the map's expression is evaluated about ten
+  times), 5 on the analytic map; OCFESLV 65 and 5.
+* **Gates:** `DAESLV_molmove` (F) (33 checks; was 18), `DAESLV_trans` A (the two sides of a stop; 25, was 22),
+  `DAESLV_molburger_move` (G) (a map that is a field; 21, was 20), `check_daeslv_mol` (J) (80, was 66).
+
 ### The Newton solver of the initialisations evaluates a residual once at a point (ODESLV, DAESLV; OCFESLV under KINSOL)
 
 * **The whole-system solve that ends an initialisation.** After the levels (`INITIAL.DECOMPOSITION =

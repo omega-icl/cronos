@@ -1305,6 +1305,60 @@ protected:
     ( FFDom const& dom, double const& val, int const side = -1 )   // -1: legacy (internal callers); else FFDom::SIDE
     const;
 
+  //! @brief The value at a point of a tensor block of nodal values: one direction collapsed at a time by the
+  //! element's Lagrange interpolant, the first direction varying fastest (the order of pos_state(), node_colloc()
+  //! and the OCVar flattening).  @p dims: per direction, its domain and the element's reference coordinate in
+  //! [-1, 1].  What OCFESLV::eval_colloc and OCFEMOL::eval_state share.
+  template <typename U>
+  U _lagrange_collapse
+    ( std::vector< std::pair<FFDom const*,double> > const& dims, std::vector<U> buf )
+    const
+    {
+      std::vector<size_t> cur( dims.size() );
+      for( size_t k = 0; k < dims.size(); ++k ) cur[k] = dims[k].first->n_node;
+      for( size_t idim = 0; idim < dims.size(); ++idim ){
+        size_t stride = 1;  for( size_t k = 0; k < idim; ++k ) stride *= cur[k];
+        size_t outer = 1;   for( size_t k = idim+1; k < dims.size(); ++k ) outer *= cur[k];
+        std::vector<U> newbuf;
+        if( !dims[idim].first->eval_lagrange( newbuf, dims[idim].second, 0, buf, stride, outer ) )
+          throw Exceptions( Exceptions::INTERNAL );
+        buf = std::move( newbuf );
+        cur[idim] = 1;
+      }
+      if( buf.size() != 1 ) throw Exceptions( Exceptions::INTERNAL );
+      return buf[0];
+    }
+
+  //! @brief Reads one variable of the model -- a state, an input, a constant, a coordinate -- at a point given in
+  //! the collocation's own coordinates: the REFERENCE one along a direction that has a map (set_coordinate_map(),
+  //! set_moving_mesh()).  Each solver gives its own, over the solution it holds.
+  typedef std::function< double( FFVar const&, t_Coord const&, t_Side const* ) > t_ReadAt;
+
+  //! @brief The moving direction (one with a map) that @p x is, by variable index; _mMove.end() if @p x has no map.
+  t_Moves::const_iterator _move_of
+    ( FFVar const& x )
+    const
+    { for( auto it = _mMove.begin(); it != _mMove.end(); ++it ) if( it->first.id().second == x.id().second ) return it;
+      return _mMove.end(); }
+
+  //! @brief The image X of the reference point @p ref by the map of the moving direction @p mv: the map's expression
+  //! evaluated with every variable it reads taken at that point through @p read.
+  //! @p sg: the subgraph of the map's expression, where the caller keeps one over several points (_map_invert).
+  double _map_image
+    ( t_Moves::const_iterator mv, t_Coord const& ref, t_Side const* side, t_ReadAt const& read, FFSubgraph* sg = nullptr )
+    const;
+
+  //! @brief Along each moving direction @p pt holds, replace the PHYSICAL coordinate given by the reference one: the
+  //! point of the direction whose image by the map, with the other coordinates of @p pt, is that coordinate.  The
+  //! map is taken monotone along its direction (its derivative J is the metric of the rows): the element is found by
+  //! bisection over the images of the element boundaries, the point inside it by a bracketed secant (exact in one
+  //! step for a map affine in the element -- a moving mesh's).  A coordinate at the image of an element boundary gives
+  //! that boundary exactly, so that a side selects the element as on a fixed mesh.  Throws std::invalid_argument,
+  //! naming @p who, the coordinate and the image of the direction, for a coordinate outside that image.
+  void _map_invert
+    ( t_Coord& pt, t_Side const* side, t_ReadAt const& read, char const* who )
+    const;
+
   //! @brief Generate collocation nodes for domain dom in selected element
   std::vector<double> _node_block
     ( FFDom const& dom, size_t const iel )
@@ -17803,6 +17857,76 @@ const
   if( xi < -1. && xi > -1. - 128.*DBL_EPSILON ) xi = -1.;
   if( xi >  1. && xi <  1. + 128.*DBL_EPSILON ) xi =  1.;
   return { iel, xi };
+}
+
+inline double
+OCFEBASE::_map_image
+( t_Moves::const_iterator mv, t_Coord const& ref, t_Side const* side, t_ReadAt const& read, FFSubgraph* psg )
+const
+{
+  FFVar const& X = mv->second.X;
+  if( !X.dag() ) return X.num().val();                              // a map that is a number: nothing to read
+  FFSubgraph own;
+  if( !psg ){ own = _dag->subgraph( 1, &X );  psg = &own; }
+  FFSubgraph& sg = *psg;
+  std::vector<FFVar> lv;  std::vector<double> val;
+  lv.reserve( sg.v_indep.size() );  val.reserve( sg.v_indep.size() );
+  for( FFVar const* l : sg.v_indep ) if( l ){ lv.push_back( *l );  val.push_back( read( *l, ref, side ) ); }
+  std::vector<double> wk;  double out = 0.;
+  _dag->eval( sg, wk, (size_t)1, &X, &out, lv.size(), lv.data(), val.data() );
+  return out;
+}
+
+inline void
+OCFEBASE::_map_invert
+( t_Coord& pt, t_Side const* side, t_ReadAt const& read, char const* who )
+const
+{
+  for( auto mv = _mMove.begin(); mv != _mMove.end(); ++mv ){
+    auto const itp = _coord_of( pt, mv->first );
+    if( itp == pt.end() ) continue;                                 // the point has no coordinate along it (a lumped state)
+    auto const itd = _mDom.find( mv->first );
+    if( itd == _mDom.end() ) continue;
+    FFDom const& D = itd->second;
+    FFVar const key = itp->first;  double const target = itp->second;
+    int const sd = side && _coord_of_side( *side, key ) == (int)FFDom::PLUS? (int)FFDom::PLUS: (int)FFDom::MINUS;
+    // the image of a point of the direction, read on the side given (an element boundary: from inside the element)
+    t_Coord ref = pt;  t_Side sref;  if( side ) sref = *side;
+    FFSubgraph sg;  if( mv->second.X.dag() ) sg = _dag->subgraph( 1, &mv->second.X );
+    auto image = [&]( double const xi, int const s ){ ref[key] = xi;  sref[key] = s;  return _map_image( mv, ref, &sref, read, &sg ); };
+    size_t const N = D.n_elem;
+    double const a = image( D.lo_dom, FFDom::PLUS ), b = image( D.up_dom, FFDom::MINUS );
+    double const tol = 64.*DBL_EPSILON*std::max( 1., std::max( std::fabs( a ), std::fabs( b ) ) );
+    bool const inc = b >= a;
+    if( target < std::min( a, b ) - tol || target > std::max( a, b ) + tol ){
+      std::ostringstream os;  os << std::setprecision( 12 ) << who << " ** " << key.name() << " = " << target
+        << " is outside the image [" << std::min( a, b ) << ", " << std::max( a, b ) << "] of the direction by its map at this point\n";
+      throw std::invalid_argument( os.str() ); }
+    // the element: the first one whose upper boundary's image is not before the coordinate
+    size_t lo = 0, hi = N? N - 1: 0;
+    while( lo < hi ){
+      size_t const mid = ( lo + hi )/2;
+      double const fu = image( D.elem_up( mid ), FFDom::MINUS ) - target;
+      if( ( inc? fu: -fu ) >= -tol ) hi = mid; else lo = mid + 1; }
+    double xa = D.elem_lo( lo ), xb = D.elem_up( lo );
+    double fa = image( xa, FFDom::PLUS ) - target, fb = image( xb, FFDom::MINUS ) - target;
+    double xi;
+    if( std::fabs( fb ) <= tol )      xi = ( sd == (int)FFDom::PLUS && lo + 1 < N )? D.elem_lo( lo + 1 ): xb;   // an element boundary, exactly
+    else if( std::fabs( fa ) <= tol ) xi = xa;
+    else{
+      // inside the element: a bracketed secant (Illinois), the bracket halved where the secant does not shrink it
+      xi = xa;  int last = 0;
+      for( int it = 0; it < 200; ++it ){
+        xi = ( fa*fb < 0. )? ( xa*fb - xb*fa )/( fb - fa ): 0.5*( xa + xb );
+        if( !( xi > std::min( xa, xb ) && xi < std::max( xa, xb ) ) ) xi = 0.5*( xa + xb );
+        double const f = image( xi, FFDom::MINUS ) - target;
+        if( std::fabs( f ) <= tol || std::fabs( xb - xa ) <= 4.*DBL_EPSILON*std::max( 1., std::fabs( xi ) ) ) break;
+        if( ( f < 0. ) == ( fa < 0. ) ){ xa = xi;  fa = f;  if( last == -1 ) fb *= 0.5;  last = -1; }
+        else                           { xb = xi;  fb = f;  if( last == +1 ) fa *= 0.5;  last = +1; }
+      }
+    }
+    pt[key] = xi;
+  }
 }
 
 inline std::vector<double>

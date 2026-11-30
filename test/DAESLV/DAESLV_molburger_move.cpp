@@ -95,7 +95,7 @@ struct Par { double eps = 5e-2, tf = 0.5, tau = 1e-2, smooth = 0.05, tol = 1e-8,
                   mono = false,       // the consistent initialisation as ONE system (INITIAL.DECOMPOSITION = MONOLITHIC)
                   dump = false,
                   log = false; };      // the solver's own account of the run, after it
-struct Res { bool setup = false, ok = false; std::string why; double err = 1., dxmin = 0., dxmax = 0., sec = 0.; size_t n = 0, steps = 0, back = 0;
+struct Res { bool setup = false, ok = false; std::string why; double err = 1., dxmin = 0., dxmax = 0., sec = 0., rdmap = -1., rdu = -1.; size_t n = 0, steps = 0, back = 0;
              std::vector<double> u, x;  std::vector<double> J; std::vector< std::vector<double> > G; };
 
 static Res run( Par const& P )
@@ -185,6 +185,12 @@ static Res run( Par const& P )
              R.err = std::max( R.err, std::fabs( X[cu[k]] - ( P.stat? u0( xk[k] ): exact( P.eps, P.tf, xk[k] ) ) ) );
              if( k && k % P.nnd ){ double const dx = xk[k] - xk[k-1];  R.dxmin = std::min( R.dxmin, dx );  R.dxmax = std::max( R.dxmax, dx );  if( dx <= 0. ) ++R.back; }
              if( P.dump ) std::printf( "      %3zu  x %.6f  u % .8f  exact % .8f\n", k, xk[k], X[cu[k]], P.stat? u0( xk[k] ): exact( P.eps, P.tf, xk[k] ) ); }
+           if( P.phys ){                                              // the reads at a point (30 Nov 2026), the map a field
+             R.rdmap = R.rdu = 0.;
+             for( size_t k = 0; k < cu.size(); ++k ){ double z = 0.;  for( auto const& [dv, zz] : nod[k] ) if( dv.id() == xi.id() ) z = zz;
+               FFModel::t_Side const sd{ { xi, k && k % P.nnd == 0? (int)FFDom::PLUS: (int)FFDom::MINUS } };
+               R.rdmap = std::max( R.rdmap, std::fabs( S.eval_coordinate_map( xi, { { t, P.tf }, { xi, z } }, &sd ) - xk[k] ) );
+               R.rdu   = std::max( R.rdu,   std::fabs( S.eval_solution( u, { { t, P.tf }, { xi, xk[k] } }, &sd ) - X[cu[k]] ) ); } }
            R.steps = S.stats_solve.numSteps;  R.ok = true; }
          else R.why = "solve: " + S.extract_error(); }
     catch( std::exception const& e ){ R.why = std::string( "solve threw: " ) + e.what(); } }
@@ -311,6 +317,8 @@ int main( int argc, char** argv )
     std::printf( "    max difference at the nodes (u and x), declared in x - by hand times x_xi: %.1e;  - as declared: %.1e\n", diff( A, B ), diff( C, B ) );
     check( diff( A, B ) < 1e-9, "declared in x = the rows written by hand times x_xi, the map a field with its own equations, to 1e-9", diff( A, B ) );
     check( B.ok && C.ok && diff( C, B ) < 1e-5 && B.err < 2.*C.err, "the rows as declared (not times x_xi) are within 1e-5 of them, and no more accurate than half their error", diff( C, B ) );
+    std::printf( "    read at a point, the map a field: eval_coordinate_map at a node - the map's nodal value %.1e;  eval_solution at that image - the nodal value of u %.1e\n", B.rdmap, B.rdu );
+    check( B.ok && B.rdmap >= 0. && B.rdmap < 1e-13 && B.rdu < 1e-10, "eval_solution on a map that is a field: inverted through the element's interpolant of the map -- the nodal values at the nodes' images, to 1e-10", B.rdu );
     // (a tolerance below 1e-8 is not asked here: at 1e-10 IDAS fails at t = 0 on this case, the hand rows included)
     Par Pp;  Pp.prescribed = 0.5;  Par Hp = Pp;  Hp.weighted = true;  Par Qp = Pp;  Qp.phys = true;
     Res const Ap = run( Hp ), Bp = run( Qp );

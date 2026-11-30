@@ -168,7 +168,7 @@ S.options.SOLVE.RTOL = S.options.SOLVE.ATOL = 1e-10
 S.setup()
 status = S.solve({q: lambda c: heater(c[t])})
 print(S.val_function())
-nodes = S.semidiscrete_nodes(u)              # where u's nodes sit among the DAE's states
+print(S.eval_solution(u, {t: S.val_time()[-1], z: 0.5}))   # u at the end, at a point
 @endcode
 
 
@@ -193,6 +193,31 @@ rows to its algebraic unknowns (<tt>semi_discrete().n_alg_rank</tt> reports it):
 declared model of structural index above 1 along <tt>t</tt> is refused, unless
 <tt>options.MOL.REDUCE_HIGH_INDEX</tt> asks for FFModel's index reduction first; a declared initial condition already
 implied by the hidden constraints that reduction materialises is then set aside rather than imposed twice.
+
+
+\section sec_MOL_read Reading the solution
+
+mc::DAESLV_IDAS::eval_solution gives the value of a state at a point, <tt>S.eval_solution( u, { { t, tk }, { z, zv } } )</tt>
+-- the call mc::OCFESLV has.  The time is one the solve kept: a stage time (mc::DAESLV_IDAS::val_time, one per row of
+<tt>val_state()</tt>) or a record (<tt>options.OUTPUT.RESRECORD</tt>; their times are in <tt>results_solve</tt>);
+between two of them the solution is the integrator's and is not stored, and the call is refused by name.  In space the field is interpolated on its element,
+as the collocation defines it there; a side (<tt>{ { z, FFDom::PLUS } }</tt>) picks the element at an element
+boundary, and along <tt>t</tt> the state before or after a stop.  A lumped state takes the time alone.
+
+On a <b>moving mesh</b> (mc::FFModel::set_moving_mesh) or a mapped direction (mc::FFModel::set_coordinate_map) the
+coordinate is the <b>physical</b> one, as on a fixed mesh -- the point is where the solution is asked --, on both
+solvers: the map is inverted at that time.  <tt>reference_frame = true</tt> reads the coordinate as the reference
+one instead, the declared one, where the nodes stay; <tt>eval_coordinate_map( z, { { t, tk }, { z, zeta } } )</tt>
+says where such a point is, and <tt>eval_solution( s, { { t, tk } } )</tt> where an element boundary <tt>s</tt> of
+<tt>moving_mesh( z )</tt> is.
+
+@code{.py}
+xs = np.linspace(0., 1., 401)
+U  = {tk: [S.eval_solution(u, {t: tk, z: zv}) for zv in xs] for tk in S.val_time()}       # the field, on any grid
+mesh = [[b if isinstance(b, float) else S.eval_solution(b, {t: tk}) for b in S.moving_mesh(z)] for tk in S.val_time()]
+@endcode
+
+The nodal unknowns themselves stay available: <tt>val_state()</tt>, with <tt>semidiscrete_nodes</tt> (see below).
 
 
 \section sec_MOL_interface Interface conditions

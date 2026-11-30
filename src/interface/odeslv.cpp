@@ -400,6 +400,11 @@ control).
       .def(
           "val_state", [](S const& self) { return self.val_state(); },
           "State values at the stage times after the last solve.")
+      .def(
+          "val_time", [](S const& self) { return self.val_time(); },
+          "The stage times, as ``setup()`` made them from the model: the initial time, then the end of each stage. One "
+          "per row of ``val_state()`` after a solve that reached the end; a solve that stopped early has fewer rows. "
+          "(The records between stage times, ``options.OUTPUT.RESRECORD``, are in ``results_solve``, with their times.)")
       // sizes
       .def(
           "np", [](S const& self) { return self.np(); },

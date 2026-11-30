@@ -653,6 +653,16 @@ private:
     const
     { return _xk; }
 
+  //! @brief The stage times, as setup() made them from the model: the initial time, then the end of each stage -- the
+  //! ends of the elements of the evolution direction, and any stop between them (an output or a transition at a
+  //! time off the elements).  One per row of val_state() after a solve that reached the end; a solve that stopped
+  //! early has fewer rows than there are stage times.  (The records between stage times, OUTPUT.RESRECORD, are in
+  //! results_solve, with their times.)
+  std::vector<double> const& val_time
+    ()
+    const
+    { return _dT; }
+
   //! @brief The initial state the solve started from.
   std::vector<double> const& val_state_init
     ()

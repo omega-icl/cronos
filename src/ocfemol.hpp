@@ -310,6 +310,42 @@ public:
     { static std::vector< std::vector< std::pair<FFVar,double> > > const none; auto it = _fieldNodes.find( field );
       return it == _fieldNodes.end()? none: it->second; }
 
+  //! @brief The value of @p v -- a state of the model, a constant, a coordinate -- at the time @p t and the spatial
+  //! point @p pt, from the semi-discrete unknowns @p xc there (semi_discrete().n_states of them, the integrator's
+  //! state): a field is interpolated on its element, a lumped state is its unknown.  @p pt is in the collocation's own
+  //! coordinates -- the REFERENCE one along a direction that has a map -- unless @p reference_frame is false, where
+  //! the coordinate along such a direction is the PHYSICAL one and the map is inverted (OCFEBASE::_map_invert).
+  //! @p side picks the element at an element boundary, as OCFESLV::eval_colloc.  Throws std::invalid_argument, by
+  //! name, for a variable that is no state of the semi-discretisation (an input: its values are the solve's, not the
+  //! state's), and OCFEBASE::Exceptions (INDEX) for a point outside a direction.  What DAESLV::eval_solution reads.
+  double eval_state
+    ( FFVar const& v, t_Coord const& pt, double t, double const* xc, t_Side const* side = nullptr,
+      bool reference_frame = true )
+    const
+    {
+      if( !_shape.ran || !xc ) throw Exceptions( Exceptions::SETUP );
+      t_ReadAt const read = [this, t, xc]( FFVar const& w, t_Coord const& q, t_Side const* sd ){ return _read_at( w, q, t, xc, sd ); };
+      if( reference_frame || _mMove.empty() ) return read( v, pt, side );
+      t_Coord ref = pt;
+      _map_invert( ref, side, read, "DAESLV::eval_solution" );
+      return read( v, ref, side );
+    }
+
+  //! @brief The physical coordinate of the reference point @p pt of the moving direction @p x at the time @p t: its
+  //! image by the map of @p x (set_moving_mesh(), set_coordinate_map()), read from @p xc.  pt[x] where @p x has no map.
+  double eval_coordinate_map
+    ( FFVar const& x, t_Coord const& pt, double t, double const* xc, t_Side const* side = nullptr )
+    const
+    {
+      if( !_shape.ran || !xc ) throw Exceptions( Exceptions::SETUP );
+      auto const mv = _move_of( x );
+      if( mv == _mMove.end() ){
+        auto const it = _coord_of( pt, x );
+        if( it == pt.end() ) throw std::invalid_argument( "DAESLV::eval_coordinate_map ** the point has no coordinate along " + x.name() + "\n" );
+        return it->second; }
+      return _map_image( mv, pt, side, [this, t, xc]( FFVar const& w, t_Coord const& q, t_Side const* sd ){ return _read_at( w, q, t, xc, sd ); } );
+    }
+
   //! @brief The field that owns unknown @p col and its reference value; false for an explicit tau multiplier.
   bool column_field
     ( size_t col, FFVar& field, double& ref )
@@ -649,6 +685,56 @@ protected:
   std::map<FFVar,std::vector<size_t>,lt_FFVar> _fieldCols;  //!< per field: its columns in mesh order
   std::map<FFVar,std::vector< std::vector< std::pair<FFVar,double> > >,lt_FFVar> _fieldNodes;  //!< ... and their coordinates
   std::vector<size_t>      _colOwner;    //!< per column: the field's index into _peel.states (npos for a tau)
+
+  //! @brief One variable of the model at the time @p t and the point @p pt of the collocation's coordinates, from the
+  //! semi-discrete unknowns @p xc (eval_state): the evolution variable is @p t, a direction its coordinate, a constant
+  //! its value, a state its unknown or its element's interpolant.
+  double _read_at
+    ( FFVar const& v, t_Coord const& pt, double t, double const* xc, t_Side const* side )
+    const
+    {
+      if( _evolution_dom_set && v.id().second == _evolution_dom_var.id().second ) return t;
+      auto const itdep = _mDep.find( v.id().second );
+      int const typ = itdep == _mDep.end()? -1: itdep->second.first;
+      size_t const pos = itdep == _mDep.end()? 0: itdep->second.second;
+      if( typ == DOMAIN ){
+        auto const it = _coord_of( pt, v );
+        if( it == pt.end() ) throw std::invalid_argument( "DAESLV::eval_solution ** the point has no coordinate along " + v.name() + "\n" );
+        return it->second; }
+      if( typ == CONSTANT ){
+        if( pos < _vCstVal.size() ) return _vCstVal[pos];
+        throw std::invalid_argument( "DAESLV::eval_solution ** the constant " + v.name() + " has no value in the semi-discretisation\n" ); }
+      if( typ != STATE )
+        throw std::invalid_argument( "DAESLV::eval_solution ** " + v.name() + ( typ == INPUT? " is an input of the model: its values are the solve's, and are not read from the solution"
+                                                                                           : " is not a state of the model" ) + "\n" );
+      FFVar const& x = _vVar.at( pos );
+      auto const itv = _mVar.find( x );  auto const itb = _blkVar.find( x );
+      if( itv == _mVar.end() || itb == _blkVar.end() ) throw std::invalid_argument( "DAESLV::eval_solution ** " + v.name() + " has no unknowns in the semi-discretisation\n" );
+      auto col = [&]( size_t const c ){
+        size_t const r = _nsActive? ( c < _nsCol.size()? _nsCol[c]: std::string::npos ): c;
+        if( r == std::string::npos ) throw Exceptions( Exceptions::INTERNAL );
+        return xc[r]; };
+      std::map<FFVar,size_t,lt_FFVar> ndx_el;
+      std::vector< std::pair<FFDom const*,double> > dims;
+      for( auto const& d : itv->second ){
+        auto const it = _coord_of( pt, d );
+        if( it == pt.end() ) throw std::invalid_argument( "DAESLV::eval_solution ** " + v.name() + " is distributed along " + d.name() + ", and the point has no coordinate along it\n" );
+        FFDom const& dom = _mDom.at( d );
+        if( double const tol = 64.*DBL_EPSILON*std::max( 1., std::max( std::fabs( dom.lo_dom ), std::fabs( dom.up_dom ) ) );
+            it->second < dom.lo_dom - tol || it->second > dom.up_dom + tol ){
+          std::ostringstream os;  os << std::setprecision( 12 ) << "DAESLV::eval_solution ** " << d.name() << " = " << it->second
+                                     << " is outside the direction [" << dom.lo_dom << ", " << dom.up_dom << "]\n";
+          throw std::invalid_argument( os.str() ); }
+        auto const pr = _point_in_domain( dom, it->second, side? _coord_of_side( *side, d ): -1 );
+        ndx_el[d] = pr.first;  dims.push_back( { &dom, pr.second } );
+      }
+      size_t const inc = pos_state( x, ndx_el );
+      if( dims.empty() ) return col( inc );                           // lumped: its one unknown
+      size_t const n = std::get<1>( itb->second );
+      std::vector<double> buf( n );
+      for( size_t j = 0; j < n; ++j ) buf[j] = col( inc + j );
+      return _lagrange_collapse<double>( dims, std::move( buf ) );
+    }
 
   //! @brief Fill _fieldCols and _colOwner by walking each field's (element, node) grid.
   void _build_column_map

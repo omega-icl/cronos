@@ -1535,8 +1535,24 @@ public:
   //! for a coordinate where the value differs on either side of an element boundary or a transition.  Under WEAK
   //! imposition the two element traces are genuinely different numbers; under the exact modes they agree to the
   //! solver tolerance and the side only picks which element's polynomial is evaluated.  Forwarded to eval_colloc().
+  //! @param reference_frame  30 Nov 2026.  Along a direction that has a MAP (set_moving_mesh(), set_coordinate_map())
+  //! the coordinate of @p pt is the PHYSICAL one, as on a fixed mesh: the point is where the solution is asked, not
+  //! where the node was declared -- the reference coordinate is found by inverting the map there (OCFEBASE::
+  //! _map_invert; a coordinate outside the image of the direction throws std::invalid_argument).  true reads @p pt in
+  //! the reference coordinate instead: the declared one, where the nodes stay.  No effect without a map.  (Until then
+  //! the coordinate was read as the reference one, silently; eval_colloc() still is the collocation's own read.)
   double eval_solution
-    ( FFVar const& state, t_Coord const& pt, t_Side const* side=nullptr ) const;
+    ( FFVar const& state, t_Coord const& pt, t_Side const* side=nullptr, bool reference_frame=false ) const;
+
+  //! @brief eval_solution()'s read of the stored result, @p pt in the collocation's own coordinates.
+  double _eval_stored
+    ( FFVar const& state, t_Coord const& pt, t_Side const* side ) const;
+
+  //! @brief The physical coordinate of a point given in the reference coordinate of the moving direction @p x: the
+  //! image of @p pt by the map of @p x (set_moving_mesh(), set_coordinate_map()) in the last solution -- where a node
+  //! declared at pt[x] is at pt[t].  pt[x] itself where @p x has no map.
+  double eval_coordinate_map
+    ( FFVar const& x, t_Coord const& pt, t_Side const* side=nullptr ) const;
 
   //! @brief The consistency of the declared INITIAL rows the high-index reduction SET ASIDE as implied by its
   //! materialised hidden constraints (FFModel::initial_set_aside): the largest |row| at the initial point of the last
@@ -6799,15 +6815,7 @@ const
     return data[inc];
   }
 
-  struct DimEval
-  {
-    FFVar const* pvar;
-    FFDom const* pdom;
-    double       xi;
-    size_t       cur_n;
-  };
-
-  std::vector<DimEval> dims;
+  std::vector< std::pair<FFDom const*,double> > dims;   // per direction: its domain, the reference coordinate in the element
   dims.reserve( dep.size() );
 
   for( auto const& dvar : dep ){
@@ -6825,7 +6833,7 @@ const
       iel = pr.first; xi = pr.second;
     }
     ndx_el[dvar] = iel;
-    dims.push_back( { &dvar, &dom, xi, dom.n_node } );
+    dims.push_back( { &dom, xi } );
   }
 
   size_t const inc = is_state ? pos_state( v, ndx_el )
@@ -6839,28 +6847,9 @@ const
   else
     buf.assign( data + inc, data + inc + blk_size );
 
-  // Collapse one tensor-product dimension at a time.  The dimension ordering
-  // matches dep, pos_state()/pos_input(), node_colloc(), and OCVar flattening:
-  // the first domain dimension varies fastest.
-  for( size_t idim = 0; idim < dims.size(); ++idim ){
-    auto& dim = dims[idim];
-
-    size_t stride = 1;
-    for( size_t k = 0; k < idim; ++k ) stride *= dims[k].cur_n;
-
-    size_t outer = 1;
-    for( size_t k = idim+1; k < dims.size(); ++k ) outer *= dims[k].cur_n;
-
-    std::vector<U> newbuf;
-    if( !dim.pdom->eval_lagrange( newbuf, dim.xi, 0, buf, stride, outer ) )
-      throw Exceptions( Exceptions::INTERNAL );
-
-    buf = std::move( newbuf );
-    dim.cur_n = 1;
-  }
-
-  if( buf.size() != 1 ) throw Exceptions( Exceptions::INTERNAL );
-  return buf[0];
+  // Collapse one tensor-product dimension at a time (OCFEBASE::_lagrange_collapse: the first direction fastest, the
+  // order of dep, pos_state()/pos_input(), node_colloc() and the OCVar flattening).
+  return _lagrange_collapse<U>( dims, std::move( buf ) );
 }
 
 
@@ -7703,7 +7692,7 @@ OCFESLV::_solve_marching( double* var, double const* inp, double const* cst )
 }
 
 inline double
-OCFESLV::eval_solution
+OCFESLV::_eval_stored
 ( FFVar const& state, t_Coord const& pt, t_Side const* side ) const
 {
   if( !_issetup ) throw Exceptions( Exceptions::SETUP );
@@ -7725,6 +7714,31 @@ OCFESLV::eval_solution
                                 _primalInp.empty() ? nullptr : _primalInp.data(), nullptr, side );
 
   throw Exceptions( Exceptions::NOSTORE );   // no cached solution: enable SOLVE.REUSE, or use eval_colloc() with a buffer
+}
+
+inline double
+OCFESLV::eval_solution
+( FFVar const& state, t_Coord const& pt, t_Side const* side, bool reference_frame ) const
+{
+  if( reference_frame || _mMove.empty() ) return _eval_stored( state, pt, side );
+  // a direction with a map: the coordinate given is the physical one
+  t_Coord ref = pt;
+  _map_invert( ref, side, [this]( FFVar const& v, t_Coord const& q, t_Side const* sd ){ return _eval_stored( v, q, sd ); },
+               "OCFESLV::eval_solution" );
+  return _eval_stored( state, ref, side );
+}
+
+inline double
+OCFESLV::eval_coordinate_map
+( FFVar const& x, t_Coord const& pt, t_Side const* side ) const
+{
+  if( !_issetup ) throw Exceptions( Exceptions::SETUP );
+  auto const mv = _move_of( x );
+  if( mv == _mMove.end() ){
+    auto const it = _coord_of( pt, x );
+    if( it == pt.end() ) throw std::invalid_argument( "OCFESLV::eval_coordinate_map ** the point has no coordinate along " + x.name() + "\n" );
+    return it->second; }
+  return _map_image( mv, pt, side, [this]( FFVar const& v, t_Coord const& q, t_Side const* sd ){ return _eval_stored( v, q, sd ); } );
 }
 
 

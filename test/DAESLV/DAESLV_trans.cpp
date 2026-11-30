@@ -62,6 +62,11 @@ int main()
       std::cout << "\n";
       check( "x(1-) = e^-1 (the LEFT limit is recorded)", X.at(1)[0], std::exp(-1.), 1e-8 );
       check( "x(2)  = 2 e^-2 (the jump was applied)",     X.back()[0], 2.*std::exp(-2.), 1e-7 );
+      // read at a point (eval_solution, 30 Nov 2026): the side along the evolution direction is the side of the stop
+      FFModel::t_Side const plus{ { t, (int)FFDom::PLUS } };
+      check( "eval_solution( x, {t: 1} ): the left limit",    M.eval_solution( x, { { t, 1. } } ), X.at(1)[0], 0. );
+      check( "... with side {t: PLUS}: x(1+) = 2 x(1-)",      M.eval_solution( x, { { t, 1. } }, &plus ), 2.*X.at(1)[0], 1e-12 );
+      check( "... at the end, and val_time() = {0, 1, 2}",    M.eval_solution( x, { { t, M.val_time().back() } } ) + (double)M.val_time().size(), X.back()[0] + 3., 0. );
     }
   }
 

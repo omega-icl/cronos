@@ -533,6 +533,56 @@ public:
     const
     { return _xk; }
 
+  //! @brief The stage times, as setup() made them from the model: the initial time, then the end of each stage -- the
+  //! ends of the elements of the evolution direction, and any stop between them (an output or a transition at a
+  //! time off the elements).  One per row of val_state() after a solve that reached the end; a solve that stopped
+  //! early has fewer rows than there are stage times.  (The records between stage times, OUTPUT.RESRECORD, are in
+  //! results_solve, with their times.)
+  std::vector<double> const& val_time
+    ()
+    const
+    { return _dT; }
+
+  //! @brief The value of @p state at the point @p pt in the last solve (30 Nov 2026) -- the name and the arguments of
+  //! OCFESLV::eval_solution.  @p pt is keyed by the model's directions: the evolution one, at a time the solve kept --
+  //! a stage time (val_time()) or a record (OUTPUT.RESRECORD; results_solve) --, and, for a state distributed in
+  //! space (the method of lines), its spatial ones: the state is interpolated on its element, as the collocation defines it there.
+  //! Along a direction that has a MAP (set_moving_mesh(), set_coordinate_map()) the coordinate is the PHYSICAL one, as
+  //! on a fixed mesh: the reference coordinate is found by inverting the map at that time; @p reference_frame = true
+  //! reads the coordinate as the reference one instead -- the declared one, where the nodes stay (eval_coordinate_map()
+  //! says where such a point is).  @p side: per direction, FFDom::MINUS (the default) or FFDom::PLUS -- along the
+  //! evolution direction the state before or after a stop (a transition, a restart), in space the element at an
+  //! element boundary.  A lumped state (an element boundary of a moving mesh: FFModel::moving_mesh()) takes the time
+  //! alone.  Throws std::invalid_argument, by name: a time the solve did not keep (the solution between two of them
+  //! is the integrator's, not stored: record it), a variable that is not a state, a point outside the direction.
+  double eval_solution
+    ( FFVar const& state, t_Coord const& pt, t_Side const* side = nullptr, bool reference_frame = false )
+    const
+    {
+      double t = 0.;  t_Coord sp;
+      std::vector<double> const& x = _solution_at( pt, side, t, sp, "DAESLV::eval_solution" );
+      if( _mol ) return _mol->eval_state( state, sp, t, x.data(), side, reference_frame );
+      // a pointwise model: the state's entry
+      for( size_t i = 0; i < _mX.size() && i < x.size(); ++i ) if( _mX[i].id().second == state.id().second ) return x[i];
+      for( size_t i = 0; i < _mX.size() && i < x.size(); ++i ) if( _mX[i].name() == state.name() ) return x[i];
+      throw std::invalid_argument( "DAESLV::eval_solution ** " + state.name() + " is not a state of the model\n" );
+    }
+
+  //! @brief Where the reference point @p pt of the moving direction @p x is, at the time pt holds: its image by the
+  //! map of @p x (set_moving_mesh(), set_coordinate_map()) in the last solve -- the position of a node declared at
+  //! pt[x].  pt[x] itself where @p x has no map.
+  double eval_coordinate_map
+    ( FFVar const& x, t_Coord const& pt, t_Side const* side = nullptr )
+    const
+    {
+      double t = 0.;  t_Coord sp;
+      std::vector<double> const& y = _solution_at( pt, side, t, sp, "DAESLV::eval_coordinate_map" );
+      if( _mol ) return _mol->eval_coordinate_map( x, sp, t, y.data(), side );
+      auto const it = _coord_of( sp, x );
+      if( it == sp.end() ) throw std::invalid_argument( "DAESLV::eval_coordinate_map ** the point has no coordinate along " + x.name() + "\n" );
+      return it->second;
+    }
+
   //! @brief The state vector right after consistent initialisation, before any step.
   std::vector<double> const& val_state_init
     ()
@@ -691,6 +741,41 @@ protected:
   std::vector< std::vector< std::vector<double> > > _lk;   //!< [stage][output][lambda], as ODESLV's
   std::vector< std::vector<double> > _xpk;   //!< state derivatives at every stage time (LEFT limit)
   std::vector< std::vector<double> > _xplus, _xpplus;   //!< the stop solutions (x+, dx+) at each stage start
+
+  //! @brief The state vector the last solve kept at the time @p pt holds along the evolution direction (eval_solution):
+  //! at a stage time the row of val_state() -- the state after the stop where @p side asks FFDom::PLUS along the
+  //! evolution direction and the stage starting there was restarted --, else the record at that time.  @p t the time,
+  //! @p sp the other coordinates of @p pt.  Throws std::invalid_argument naming @p who.
+  std::vector<double> const& _solution_at
+    ( t_Coord const& pt, t_Side const* side, double& t, t_Coord& sp, char const* who )
+    const
+    {
+      auto fail = [&]( std::string const& why ) -> std::vector<double> const& { throw std::invalid_argument( std::string( who ) + " ** " + why + "\n" ); };
+      if( !_evolution_dom_set ) return fail( "the model has no evolution direction" );
+      auto const itt = _coord_of( pt, _evolution_dom_var );
+      if( itt == pt.end() ) return fail( "the point has no time: a coordinate along " + _evolution_dom_var.name() + " is to be given" );
+      t = itt->second;  sp = pt;  sp.erase( itt->first );
+      if( _xk.empty() ) return fail( "no solve has been made" );
+      double const tol = 1e-12*( 1. + std::fabs( t ) );
+      bool const plus = side && _coord_of_side( *side, _evolution_dom_var ) == (int)FFDom::PLUS;
+      for( size_t k = 0; k < _dT.size(); ++k ){
+        if( std::fabs( _dT[k] - t ) > tol ) continue;
+        if( plus && k < _xplus.size() && !_xplus[k].empty() ) return _xplus[k];
+        if( k < _xk.size() ) return _xk[k];
+        return fail( "the last solve did not reach " + _evolution_dom_var.name() + " = " + std::to_string( t ) ); }
+      for( auto const& r : results_solve ) if( std::fabs( r.t - t ) <= tol && r.x.size() >= _nx ) return r.x;
+      // not kept: say between which
+      double lo = -std::numeric_limits<double>::infinity(), up = std::numeric_limits<double>::infinity();
+      auto note = [&]( double const s ){ if( s <= t && s > lo ) lo = s;  if( s >= t && s < up ) up = s; };
+      for( size_t k = 0; k < _dT.size() && k < _xk.size(); ++k ) note( _dT[k] );
+      for( auto const& r : results_solve ) note( r.t );
+      std::ostringstream os;  os << std::setprecision( 10 ) << _evolution_dom_var.name() << " = " << t << " is not a time the solve kept";
+      if( std::isfinite( lo ) && std::isfinite( up ) ) os << " (the nearest: " << lo << " and " << up << ")";
+      else if( std::isfinite( lo ) ) os << " (the last: " << lo << ")";
+      else if( std::isfinite( up ) ) os << " (the first: " << up << ")";
+      os << ": a stage time (val_time()) or a record (OUTPUT.RESRECORD; results_solve)";
+      return fail( os.str() );
+    }
   std::vector< std::vector<double> > _qk;    //!< quadratures at every stage time, val_quadrature() order
 
  public:

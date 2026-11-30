@@ -9,6 +9,7 @@
 #include <pybind11/functional.h>
 #include <pybind11/iostream.h>
 #include <pybind11/numpy.h>
+#include <optional>
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
@@ -429,6 +430,55 @@ control).
       .def(
           "val_state", [](S const& self) { return self.val_state(); },
           "State values at the stage times after the last solve.")
+      .def(
+          "val_time", [](S const& self) { return self.val_time(); },
+          "The stage times, as ``setup()`` made them from the model: the initial time, then the end of each stage. One "
+          "per row of ``val_state()`` after a solve that reached the end; a solve that stopped early has fewer rows. "
+          "(The records between stage times, ``options.OUTPUT.RESRECORD``, are in ``results_solve``, with their times.)")
+      .def(
+          "eval_solution",
+          [](S const& self, mc::FFVar const& state, M::t_Coord const& pt,
+             std::optional<M::t_Side> const& side, bool reference_frame)
+          {
+            return self.eval_solution( state, pt, side ? &*side : nullptr, reference_frame );
+          },
+          py::arg("state"), py::arg("point"), py::arg("side") = py::none(),
+          py::arg("reference_frame") = false, R"doc(
+Value of ``state`` at ``point`` (a dict ``{domain: coordinate}``) in the last
+solve -- the call of ``OCFESLV.eval_solution``.
+
+``point`` holds the time, which is to be one the solve kept -- a stage time
+(``val_time()``) or a record (``options.OUTPUT.RESRECORD``; ``results_solve.t``) -- and, for a state
+distributed in space (the method of lines), its spatial coordinates: the state
+is interpolated on its element. A lumped state (an element boundary of a moving
+mesh, from ``moving_mesh(dom)``) takes the time alone.
+
+Along a direction that has a map (``set_moving_mesh``, ``set_coordinate_map``)
+the coordinate is the PHYSICAL one, as on a fixed mesh: the point is where the
+solution is asked. ``reference_frame=True`` reads it as the reference coordinate
+instead -- the declared one, where the nodes stay; ``eval_coordinate_map`` says
+where such a point is.
+
+``side`` is an optional per-direction dict, e.g. ``side={t: FFDom.PLUS}``:
+along the evolution direction the state before (``FFDom.MINUS``, the default)
+or after a stop -- a transition, a restart --, in space the element at an
+element boundary.
+
+Raises ``ValueError``, by name: a time the solve did not keep, a variable that
+is not a state, a point outside the direction.
+)doc")
+      .def(
+          "eval_coordinate_map",
+          [](S const& self, mc::FFVar const& dom, M::t_Coord const& pt, std::optional<M::t_Side> const& side)
+          {
+            return self.eval_coordinate_map( dom, pt, side ? &*side : nullptr );
+          },
+          py::arg("dom"), py::arg("point"), py::arg("side") = py::none(), R"doc(
+Where the reference point ``point`` of the moving direction ``dom`` is, at the
+time ``point`` holds: its image by the map of ``dom`` (``set_moving_mesh``,
+``set_coordinate_map``) in the last solve -- the position of a node declared at
+``point[dom]``. ``point[dom]`` itself where ``dom`` has no map.
+)doc")
       // a model distributed in space (the method of lines, 7): the semi-discrete system's unknowns and their nodes
       .def(
           "semidiscrete_states", [](S const& self) { return self.semidiscrete_states(); },

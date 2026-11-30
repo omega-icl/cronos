@@ -1140,6 +1140,22 @@ public:
   typedef std::function<double(t_Coord const&)>                                                        t_Fun;
 
 protected:
+  //! @brief The entry of the point @p pt for the direction @p x, matched by variable index where the variable itself
+  //! is not a key (a point may be keyed by the user's variables while a model works on a copy of its DAG); pt.end()
+  //! if none.
+  static t_Coord::const_iterator _coord_of
+    ( t_Coord const& pt, FFVar const& x )
+    { auto it = pt.find( x );  if( it != pt.end() ) return it;
+      for( it = pt.begin(); it != pt.end(); ++it ) if( it->first.id().second == x.id().second ) return it;
+      return pt.end(); }
+
+  //! @brief The side asked along @p x (FFDom::MINUS or FFDom::PLUS), matched likewise; -1 if none is.
+  static int _coord_of_side
+    ( t_Side const& side, FFVar const& x )
+    { auto it = side.find( x );  if( it != side.end() ) return it->second;
+      for( auto const& [d, s] : side ) if( d.id().second == x.id().second ) return s;
+      return -1; }
+
   //! @brief The model's own reference value for @p var at @p coord: a declared reference function or scalar, a
   //! constant's value, or -- for an auxiliary minted by order reduction -- the derivative of its parent's value
   //! in the direction it differentiates, by central difference.  Zero when nothing is declared, which is the
@@ -1446,7 +1462,8 @@ public:
 
   //! @brief The element boundaries of the moving mesh along @p x, as the last setup() wrote them: one entry per
   //! declared boundary, the lower end first -- a state where the boundary moves (its values are in the solution, as
-  //! any lumped state's), a number where it is fixed.  Empty before setup(), or if @p x has no moving mesh.
+  //! any lumped state's: eval_solution( s, { t } ) of the solver), a number where it is fixed.  Empty before setup(),
+  //! or if @p x has no moving mesh.  The solution itself is read at a physical point by the solver's eval_solution().
   std::vector<FFVar> moving_mesh
     ( FFVar const& x )
     const

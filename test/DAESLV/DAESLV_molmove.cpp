@@ -22,6 +22,12 @@
 //       4.1e-6 on 20, 40, 80 elements in t; 4.1e-9 on 40 at TAU = 20).  TAU = 2 from the mesh at rest at the start
 //       (MovingMesh::INITIAL = EQUIDISTRIBUTED): the relaxation was the start-up one -- 10 / 20 / 40 elements in t give
 //       3.7e-4 / 2.9e-4 / 6.3e-5 from the declared mesh, 2.7e-6 / 4.8e-6 / 5.9e-7 from the mesh at rest.
+//   (F) the solution READ AT A POINT (30 Nov 2026): DAESLV::eval_solution( state, { t, x } ), the call OCFESLV has --
+//       a field interpolated on its element at a time the solve kept (a stage time: val_time(); a record) -- and, on
+//       both solvers, the coordinate along a direction with a map the PHYSICAL one: the map is inverted (it was read
+//       as the reference coordinate by OCFESLV, silently).  eval_coordinate_map( x, { t, xi } ): where a reference
+//       point is.  Against the nodal values, the closed form of the analytic map and its inverse, Cole-Hopf on a
+//       uniform grid of x, and one solver against the other; what is refused, by name.
 ////////////////////////////////////////////////////////////////////////
 #include <cstdio>
 #include <cstring>
@@ -195,6 +201,79 @@ static MeshRes mesh_ocfe( double tau, size_t net, bool equi = false )
   std::cerr.rdbuf( old );  std::cout.rdbuf( oldo );  return R;
 }
 
+// (F) the reads.  kind: -1 the fixed mesh;  2 the analytic map (J not given);  3 set_moving_mesh, TAU = 2, at rest at the start
+struct ReadRes { bool ok = false;  std::string why;  std::vector<double> times, stages, ugrid, sgrid;   // stages: the records' times
+                 double enod = 0., dref = 0., dphys = 0., dmap = 0., dinv = 0., egrid = 0., eref = 0., dbnd = 0., urec = 0.;  std::string r_time, r_out, r_var; };
+template <typename SLV> static void declare_read( SLV& S, FFGraph& G, FFVar& t, FFVar& xi, FFVar& u, int kind, size_t net, size_t nnt )
+{ if( kind == 3 ) declare_mesh( S, G, t, xi, u, net, nnt, 2., true ); else declare( S, G, t, xi, u, 2, kind, net, nnt ); }
+static double xinv( double t, double X ){ double const A = AM*t;  return ( ( 1. + A ) - std::sqrt( ( 1. + A )*( 1. + A ) - 4.*A*X ) )/( 2.*A ); }   // the root in [0,1] of X = xi + A xi (1 - xi)
+static ReadRes read_mol( int kind, size_t net, int nrec = 0 )
+{
+  ReadRes R;  std::ostringstream os;  auto* old = std::cerr.rdbuf( os.rdbuf() );  auto* oldo = std::cout.rdbuf( os.rdbuf() );
+  try{
+    FFGraph G;  DAESLV_IDAS S( &G );  FFVar t, xi, u;  declare_read( S, G, t, xi, u, kind, net, 2 );
+    S.options.INTERFACE.IMPOSITION = OCFEMOL::Options::IC_STRONG;  S.options.INTERFACE.CLOSURE = OCFEMOL::Options::CLOSURE_GALERKIN;
+    S.options.DISPLAY_LEVEL = 0;  S.options.SOLVE.VERBOSE = 0;  S.options.SOLVE.RTOL = S.options.SOLVE.ATOL = 1e-11;  S.options.SOLVE.NMAX = 100000;
+    S.options.OUTPUT.RESRECORD = nrec;
+    if( !S.setup() ) R.why = refusal( os.str() + " " + S.extract_error(), "setup failed" );
+    else if( S.solve( std::vector<FFModel::InputVal>{} ) != DAESLV_IDAS::NORMAL ) R.why = "solve: " + S.extract_error();
+    else{
+      R.times = S.val_time();  for( auto const& r : S.results_solve ) R.stages.push_back( r.t );   // (stages: here the records' times)
+      auto const& Y = S.val_state().back();  auto const* M = S.semidiscrete_model();  auto const& cu = M->field_columns( u );  auto const& nod = M->field_nodes( u );
+      for( size_t k = 0; k < cu.size(); ++k ){ double z = 0.;  for( auto const& [dv, zz] : nod[k] ) if( dv.id() == xi.id() ) z = zz;
+        FFModel::t_Side const sd{ { xi, k && k % 8 == 0? (int)FFDom::PLUS: (int)FFDom::MINUS } };    // the first node of an element: the element starting there
+        double const X = S.eval_coordinate_map( xi, { { t, TF }, { xi, z } }, &sd );
+        if( kind == 2 ) R.dmap = std::max( R.dmap, std::fabs( X - xmap( TF, z, 1 ) ) );
+        R.dref  = std::max( R.dref,  std::fabs( S.eval_solution( u, { { t, TF }, { xi, z } }, &sd, true ) - Y[cu[k]] ) );
+        R.dphys = std::max( R.dphys, std::fabs( S.eval_solution( u, { { t, TF }, { xi, X } }, &sd ) - Y[cu[k]] ) );
+        R.enod  = std::max( R.enod,  std::fabs( Y[cu[k]] - exact( EPS, TF, X ) ) ); }
+      for( int i = 0; i <= 200; ++i ){ double const x = i/200.;
+        double const v = S.eval_solution( u, { { t, TF }, { xi, x } } );  R.ugrid.push_back( v );
+        R.egrid = std::max( R.egrid, std::fabs( v - exact( EPS, TF, x ) ) );
+        R.eref  = std::max( R.eref,  std::fabs( S.eval_solution( u, { { t, TF }, { xi, x } }, nullptr, true ) - exact( EPS, TF, x ) ) );
+        if( kind == 2 ) R.dinv = std::max( R.dinv, std::fabs( v - S.eval_solution( u, { { t, TF }, { xi, xinv( TF, x ) } }, nullptr, true ) ) ); }
+      for( FFVar const& s : S.moving_mesh( xi ) ){
+        double const v = s.cst()? s.num().val(): S.eval_solution( s, { { t, TF } } );  R.sgrid.push_back( v );
+        if( !s.cst() ) R.dbnd = std::max( R.dbnd, std::fabs( v - Y[ M->field_columns( s ).at( 0 ) ] ) ); }
+      try{ R.urec = S.eval_solution( u, { { t, 0.2 }, { xi, 0.3 } } ); } catch( std::exception const& e ){ R.r_time = e.what(); }
+      try{ S.eval_solution( u, { { t, TF }, { xi, 1.5 } } ); } catch( std::exception const& e ){ R.r_out = e.what(); }
+      try{ S.eval_solution( t, { { t, TF }, { xi, 0.5 } } );  S.eval_solution( G.add_var( "v" ), { { t, TF }, { xi, 0.5 } } ); } catch( std::exception const& e ){ R.r_var = e.what(); }
+      R.ok = true; }
+  }
+  catch( std::exception const& e ){ R.why = std::string( "threw: " ) + e.what(); }
+  catch( ... ){ R.why = "threw"; }
+  std::cerr.rdbuf( old );  std::cout.rdbuf( oldo );  return R;
+}
+static ReadRes read_ocfe( int kind )
+{
+  ReadRes R;  std::ostringstream os;  auto* old = std::cerr.rdbuf( os.rdbuf() );  auto* oldo = std::cout.rdbuf( os.rdbuf() );
+  try{
+    FFGraph G;  OCFESLV S( &G );  FFVar t, xi, u;  declare_read( S, G, t, xi, u, kind, 10, 6 );
+    S.options.INTERFACE.IMPOSITION = OCFESLV::Options::IC_STRONG;  S.options.INTERFACE.CLOSURE = OCFESLV::Options::CLOSURE_GALERKIN;
+    S.options.DISPLAY_LEVEL = 0;  S.options.SOLVE.MARCHING = true;  S.options.SOLVE.RES_TOL = 1e-11;  S.options.SOLVE.MAX_ITER = 60;
+    if( !S.setup() ) R.why = refusal( os.str(), "setup failed" );
+    else{ std::vector<double> var, inp;  S.init( var, inp );
+      if( !S.solve( var.data(), nullptr, nullptr ).converged ) R.why = "not converged";
+      else{
+        for( int i = 0; i <= 200; ++i ){ double const x = i/200.;
+          double const v = S.eval_solution( u, { { t, TF }, { xi, x } } );  R.ugrid.push_back( v );
+          R.egrid = std::max( R.egrid, std::fabs( v - exact( EPS, TF, x ) ) );
+          R.eref  = std::max( R.eref,  std::fabs( S.eval_solution( u, { { t, TF }, { xi, x } }, nullptr, true ) - exact( EPS, TF, x ) ) );
+          R.dphys = std::max( R.dphys, std::fabs( S.eval_solution( u, { { t, TF }, { xi, S.eval_coordinate_map( xi, { { t, TF }, { xi, x } } ) } } )
+                                                  - S.eval_solution( u, { { t, TF }, { xi, x } }, nullptr, true ) ) ); }
+        for( FFVar const& s : S.moving_mesh( xi ) ) R.sgrid.push_back( s.cst()? s.num().val(): S.eval_solution( s, { { t, TF } } ) );
+        try{ S.eval_solution( u, { { t, TF }, { xi, 1.5 } } ); } catch( std::exception const& e ){ R.r_out = e.what(); } catch( ... ){ R.r_out = "(an exception with no text)"; }
+        R.ok = true; } }
+  }
+  catch( std::exception const& e ){ R.why = std::string( "threw: " ) + e.what(); }
+  catch( ... ){ R.why = "threw"; }
+  std::cerr.rdbuf( old );  std::cout.rdbuf( oldo );  return R;
+}
+static double gdiff( ReadRes const& a, ReadRes const& b ){ if( !a.ok || !b.ok || a.ugrid.size() != b.ugrid.size() || a.ugrid.empty() ) return 9.;
+  double d = 0.;  for( size_t k = 0; k < a.ugrid.size(); ++k ) d = std::max( d, std::fabs( a.ugrid[k] - b.ugrid[k] ) );  return d; }
+static std::string line1( std::string const& m ){ size_t const p = m.find( "**" );  std::string r = p == std::string::npos? m: m.substr( p + 3 );
+  while( !r.empty() && ( r.back() == '\n' || r.back() == ' ' ) ) r.pop_back();  return r.substr( 0, 190 ); }
+
 int main()
 {
   std::printf( "(A) the method of lines, 10 x 8, eps = 5e-2, x = xi + 0.5 t xi (1 - xi), CLOSURE_GALERKIN; max |u - exact| at the nodes, t = 0.5\n" );
@@ -245,6 +324,40 @@ int main()
     std::printf( "    the method of lines %.2e;  OCFESLV, 10 x 6 Radau nodes in t, %.2e;  the element boundaries at t = 0.5, max difference %.1e   (from the declared mesh: 3.7e-4 and 4.9e-5)%s\n",
                  M.err, O.err, ds, M.ok && O.ok? "": ( "  " + ( M.ok? O.why: M.why ).substr( 0, 200 ) ).c_str() );
     check( M.ok && O.ok && O.err < 1e-5 && ds < 1e-5, "TAU = 2 from the mesh at rest: OCFESLV on 10 elements in t within 1e-5 of the exact solution and of the method of lines' boundaries", O.err ); }
+
+  std::printf( "(F) the solution read at a point: eval_solution( u, { t, x } ), x the physical coordinate; eval_coordinate_map; val_time (t = 0.5, 201 uniform x)\n" );
+  { ReadRes const F = read_mol( -1, 1 ), A = read_mol( 2, 1, 5 ), A5 = read_mol( 2, 5 ), M = read_mol( 3, 1 ), O = read_ocfe( 3 ), OA = read_ocfe( 2 );
+    for( ReadRes const* r : { &F, &A, &A5, &M, &O, &OA } ) if( !r->ok ) std::printf( "    a run failed: %s\n", r->why.substr( 0, 200 ).c_str() );
+    std::printf( "    the method of lines, at the 80 nodes: |read in the reference coordinate - val_state|, |read at the node's image - val_state|, the nodal error\n" );
+    std::printf( "      the fixed mesh %.1e %.1e %.2e;   x = xi + a t xi (1 - xi) %.1e %.1e %.2e;   set_moving_mesh (TAU = 2, at rest at the start) %.1e %.1e %.2e\n",
+                 F.dref, F.dphys, F.enod, A.dref, A.dphys, A.enod, M.dref, M.dphys, M.enod );
+    check( F.ok && F.times.size() == 2 && F.times[0] == 0. && F.times[1] == TF && A5.ok && A5.times.size() == 6 && std::fabs( A5.times[2] - 0.2 ) < 1e-15
+           && A.ok && A.times.size() == 2 && A.times[1] == TF && A.stages.size() >= 6 && std::fabs( A.stages[2] - 0.2 ) < 1e-15,
+           "val_time(): the stage times, one per row of val_state() -- 2 for one stage, whatever the records (their times are in results_solve)" );
+    check( F.ok && F.dref < 1e-13 && F.dphys < 1e-13, "the fixed mesh: a field read at its nodes is val_state, to 1e-13", std::max( F.dref, F.dphys ) );
+    check( A.ok && M.ok && std::max( A.dref, M.dref ) < 1e-13, "a mapped direction, reference_frame = true: the nodes are where they were declared -- val_state, to 1e-13", std::max( A.dref, M.dref ) );
+    check( A.ok && M.ok && std::max( A.dphys, M.dphys ) < 1e-12, "... and the physical coordinate (the default): read at the image of each node, the nodal value, to 1e-12", std::max( A.dphys, M.dphys ) );
+    std::printf( "    the analytic map against its closed form: eval_coordinate_map %.1e;  the read at x against the read at the inverse xi( x ) %.1e\n", A.dmap, A.dinv );
+    check( A.ok && A.dmap < 1e-13 && A.dinv < 1e-12, "a map that is not affine in an element (a bracketed secant): the image to 1e-13, the inverse to 1e-12", std::max( A.dmap, A.dinv ) );
+    std::printf( "    max |u - exact| on the uniform grid: the fixed mesh %.2e;   the analytic map %.2e (read as the reference coordinate: %.2e);   set_moving_mesh %.2e (%.2e)\n",
+                 F.egrid, A.egrid, A.eref, M.egrid, M.eref );
+    check( F.ok && A.ok && M.ok && std::max( F.egrid, std::max( A.egrid, M.egrid ) ) < 1e-7,
+           "between the nodes: the element's interpolant, within 1e-7 on the three meshes (the nodal values are 15 to 40 times closer)", std::max( F.egrid, std::max( A.egrid, M.egrid ) ) );
+    check( A.ok && M.ok && A.eref > 1e3*A.egrid && M.eref > 1e3*M.egrid, "... where the coordinate read as the reference one (OCFESLV's reading until now) is more than 1000x off",
+           std::min( A.eref/A.egrid, M.eref/M.egrid ) );
+    check( M.ok && M.sgrid.size() == 11 && M.dbnd == 0., "a lumped state (an element boundary, FFModel::moving_mesh): its value at the time, the entry of val_state" );
+    std::printf( "    OCFESLV, marching, 10 x 6 Radau nodes in t: max |u - exact| %.2e (as the reference coordinate %.2e), the analytic map %.2e (%.2e);  OCFESLV - the method of lines %.1e, %.1e\n",
+                 O.egrid, O.eref, OA.egrid, OA.eref, gdiff( O, M ), gdiff( OA, A ) );
+    check( O.ok && OA.ok && O.egrid < 1e-5 && OA.egrid < 1e-6 && O.eref > 1e3*O.egrid, "OCFESLV::eval_solution reads the physical coordinate: within 1e-5 (moving mesh) and 1e-6 (analytic map) of the exact solution", O.egrid );
+    check( gdiff( O, M ) < 1e-5 && gdiff( OA, A ) < 1e-6, "... and the two solvers agree at the same physical points, to OCFESLV's time error", std::max( gdiff( O, M ), gdiff( OA, A ) ) );
+    check( O.ok && OA.ok && std::max( O.dphys, OA.dphys ) < 1e-12, "OCFESLV: eval_coordinate_map then eval_solution = the read in the reference coordinate, to 1e-12", std::max( O.dphys, OA.dphys ) );
+    std::printf( "    a record: u( 0.2, 0.3 ) = %.10f from 5 records over one stage, %.10f with 0.2 a stage time\n", A.urec, A5.urec );
+    check( A.ok && A5.ok && A.r_time.empty() && std::fabs( A.urec - A5.urec ) < 1e-8, "a time that is a record (OUTPUT.RESRECORD) is read as a stage time is, to 1e-8", std::fabs( A.urec - A5.urec ) );
+    std::printf( "    refused:  %s\n              %s\n              %s\n              OCFESLV: %s\n", line1( F.r_time ).c_str(), line1( M.r_out ).c_str(), line1( M.r_var ).c_str(), line1( O.r_out ).c_str() );
+    check( F.ok && F.r_time.find( "is not a time the solve kept" ) != std::string::npos, "refused by name: a time between two the solve kept" );
+    check( M.ok && O.ok && M.r_out.find( "outside the image" ) != std::string::npos && O.r_out.find( "outside the image" ) != std::string::npos && F.r_out.find( "outside the direction" ) != std::string::npos,
+           "refused by name: a point outside the direction, or outside its image by the map (both solvers)" );
+    check( M.ok && M.r_var.find( "is not a state of the model" ) != std::string::npos, "refused by name: a variable that is not a state (the evolution variable is read: its time)" ); }
 
   std::printf( "\n  DAESLV_molmove: %d passed, %d failed -- %s\n", npass, nfail, nfail? "FAILURES": "ALL PASS" );
   return nfail? 1: 0;

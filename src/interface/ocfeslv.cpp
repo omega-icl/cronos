@@ -407,12 +407,13 @@ assembled by one reverse sweep per output.
       .def(
           "eval_solution",
           [](O const& self, mc::FFVar const& state, M::t_Coord const& pt,
-             std::optional<M::t_Side> const& side)
+             std::optional<M::t_Side> const& side, bool reference_frame)
           {
-            return self.eval_solution( state, pt, side ? &*side : nullptr );
+            return self.eval_solution( state, pt, side ? &*side : nullptr, reference_frame );
           },
           py::arg("state"),
-          py::arg("point"), py::arg("side") = py::none(), R"doc(
+          py::arg("point"), py::arg("side") = py::none(),
+          py::arg("reference_frame") = false, R"doc(
 Value of ``state`` at ``point`` (a dict ``{domain: coordinate}``) in the last
 converged solution, in EITHER solve mode: the cached primal of a monolithic
 solve (``options.SOLVE.REUSE``) or the stored windows of a marching solve
@@ -427,7 +428,26 @@ differs on either side of an element boundary or a transition, e.g.
 Under WEAK imposition the two element traces are genuinely different numbers;
 under the exact modes they agree to the solver tolerance and the side only
 chooses which element's polynomial is evaluated.
-")
+
+Along a direction that has a map (``set_moving_mesh``, ``set_coordinate_map``)
+the coordinate is the PHYSICAL one, as on a fixed mesh: the point is where the
+solution is asked. ``reference_frame=True`` reads it as the reference coordinate
+instead -- the declared one, where the nodes stay; ``eval_coordinate_map`` says
+where such a point is. A coordinate outside the image of the direction raises
+``ValueError``.
+)doc")
+      .def(
+          "eval_coordinate_map",
+          [](O const& self, mc::FFVar const& dom, M::t_Coord const& pt, std::optional<M::t_Side> const& side)
+          {
+            return self.eval_coordinate_map( dom, pt, side ? &*side : nullptr );
+          },
+          py::arg("dom"), py::arg("point"), py::arg("side") = py::none(), R"doc(
+Where the reference point ``point`` of the moving direction ``dom`` is: its
+image by the map of ``dom`` (``set_moving_mesh``, ``set_coordinate_map``) in
+the last converged solution -- the position, at ``point``'s time, of a node
+declared at ``point[dom]``. ``point[dom]`` itself where ``dom`` has no map.
+)doc")
       .def(
           "march_grid", [](O const& self) { return self.march_grid(); },
           "The window boundaries of the march (empty for a monolithic setup).")

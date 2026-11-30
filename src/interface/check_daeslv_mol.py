@@ -11,6 +11,8 @@ mirror the C++ gates (DAESLV_molpde, DAESLV_moltime) with closed forms where one
   (E) nonlinear functions of horizon integrals; (F) a trajectory output; (G) a transition reading an input;
   (H) a moving mesh (set_moving_mesh, FFModel.MovingMesh, moving_mesh, reset_moving_mesh): Burgers against Cole-Hopf;
   (I) a map given (set_coordinate_map, reset_coordinate_map, EqnOptions.reference_frame): Burgers on an analytic map.
+  (J) the solution read at a point (eval_solution, eval_coordinate_map, val_time): x the physical coordinate on a
+      moving mesh and on a map; the same call on OCFESLV.
 """
 import math, os, sys
 for d in reversed(os.environ.get("CRONOS_PYPATH", "").split(":")):
@@ -289,6 +291,7 @@ def burger(moving, pinned=(), equi=False):
     S.options.INTERFACE.CLOSURE = CollocationOptions.CLOSURE_GALERKIN
     S.options.SOLVE.RTOL = S.options.SOLVE.ATOL = 1e-8
     S.options.SOLVE.NMAX = 20000; S.options.SOLVE.VERBOSE = 0; S.options.DISPLAY_LEVEL = 0
+    burger.t = t                                 # the evolution variable of the model just declared, for (J)
     return S, x, u
 def cole_hopf(t, x, eps=EPS):
     """u = int (x-y)/t K dy / int K dy, K = exp(-((x-y)^2/(2t) + U0(y))/(2 eps)): the midpoint rule over +-L"""
@@ -329,6 +332,7 @@ check(len(s) == NB + 1 and s[0] == 0. and s[-1] == 1. and all(isinstance(v, FFVa
       "moving_mesh(x): the ends 0. and 1., the %d interior boundaries states" % (NB - 1))
 check(S.solve({}) == DAESLV.NORMAL, "Burgers, moving mesh: solved")
 em, b = burger_error(S, x, u)
+Sm, xm, um, tm, bm = S, x, u, burger.t, b       # kept for (J)
 check(all(b[k] < b[k + 1] for k in range(NB)) and max(abs(b[k] - k / NB) for k in range(NB + 1)) > 0.05,
       "the boundaries at t = %g moved, in order  (%s)" % (TB, " ".join("%.3f" % v for v in b)))
 check(em < 1e-5 and ef > 1e2 * em, "max error at t = %g: moving %.1e < 1e-5, fixed %.1e (the same nodes)" % (TB, em, ef))
@@ -348,13 +352,13 @@ check(S.setup() and S.moving_mesh(x) == [] and S.nx() < nxp, "reset_moving_mesh:
 #      no unknown of the mesh; the error against Cole-Hopf at the node's place X(TI_END, xi). A state w with the row w - x = 0:
 #      written in the reference frame it is xi at every node, else X.  Measured: 1.3e-9 on the map, 2.6e-9 on the fixed mesh.
 EPS_I, TI_END, AM = 5e-2, 0.5, 0.5
-def burger_map(map, refw=None):
+def burger_map(map, refw=None, cls=DAESLV):
     """map: None the fixed mesh; 'id' the identity given as a map; 'X' the analytic map, J taken; 'XJ' the same, J given.
     refw: None no w; True / False w - x = 0 written in the reference frame or not.  Returns (S, x, u, w)"""
     G = FFGraph()
     t, x, u, w = G.add_var("t"), G.add_var("x"), G.add_var("u"), G.add_var("w")
-    S = DAESLV(G)
-    S.add_domain(t, FFDom(0., TI_END, 10, FFDom.LGR, 2))
+    S = cls(G)
+    S.add_domain(t, FFDom(0., TI_END, 10, FFDom.LGR, 2 if cls is DAESLV else 6))
     S.add_domain(x, FFDom(0., 1., 10, FFDom.LGL, 8))
     S.set_evolution_domain(t)
     S.add_state(u, [t, x])
@@ -373,8 +377,13 @@ def burger_map(map, refw=None):
     elif map == "XJ": S.set_coordinate_map(x, X, 1. + AM * t * (1. - 2. * x))
     S.options.INTERFACE.IMPOSITION = CollocationOptions.IC_STRONG
     S.options.INTERFACE.CLOSURE = CollocationOptions.CLOSURE_GALERKIN
-    S.options.SOLVE.RTOL = S.options.SOLVE.ATOL = 1e-10
-    S.options.SOLVE.NMAX = 20000; S.options.SOLVE.VERBOSE = 0; S.options.DISPLAY_LEVEL = 0
+    if cls is DAESLV:
+        S.options.SOLVE.RTOL = S.options.SOLVE.ATOL = 1e-10
+        S.options.SOLVE.NMAX = 20000; S.options.SOLVE.VERBOSE = 0
+    else:
+        S.options.SOLVE.MARCHING = True; S.options.SOLVE.RES_TOL = 1e-11; S.options.SOLVE.MAX_ITER = 60
+    S.options.DISPLAY_LEVEL = 0
+    burger_map.t = t                             # the evolution variable of the model just declared, for (J)
     return S, x, u, w
 def nodal(S, x, v):
     last = S.val_state()[-1]
@@ -404,6 +413,61 @@ S.reset_coordinate_map()
 check(S.setup() and S.solve({}) == DAESLV.NORMAL and max(abs(v - xi) for xi, v in nodal(S, x, w)) < 1e-10
       and max(abs(p[1] - q[1]) for p, q in zip(nodal(S, x, u), U[None])) < 1e-8,
       "reset_coordinate_map: the fixed mesh again (w = x = xi, u as on the fixed mesh)")
+
+# ---- (J) the solution read at a point: S.eval_solution(u, {t: .., x: ..}), x the PHYSICAL coordinate as on a fixed mesh
+#      (reference_frame=True: the declared one, where the nodes stay); S.eval_coordinate_map(x, {t: .., x: xi}): where a
+#      declared point is; S.val_time(): the stage times.  On the moving mesh of (H) (kept: Sm), then on the analytic map
+#      of (I), DAESLV against OCFESLV.  Measured: at the nodes' images 4e-15; on 101 uniform x at t = 0.25 5.2e-6
+#      (as the reference coordinate: 0.78); OCFESLV - DAESLV on the map 9e-8.
+def refused(call, key):
+    try:
+        call()
+    except ValueError as e:
+        return key in str(e)
+    return False
+S, x, u, t = Sm, xm, um, tm
+T = S.val_time()
+check(len(T) == len(S.val_state()) == 26 and T[0] == 0. and abs(T[-1] - TB) < 1e-15,
+      "val_time(): the %d stage times, one per row of val_state()" % len(T))
+last, dref, dphys = S.val_state()[-1], 0., 0.
+for k, (col, c) in enumerate(S.semidiscrete_nodes(u)):
+    sd = {x: FFDom.PLUS if k and k % 8 == 0 else FFDom.MINUS}     # the first node of an element: the element starting there
+    X = S.eval_coordinate_map(x, {t: TB, x: c[x]}, sd)
+    dref = max(dref, abs(S.eval_solution(u, {t: TB, x: c[x]}, sd, True) - last[col]))
+    dphys = max(dphys, abs(S.eval_solution(u, {t: TB, x: X}, side=sd) - last[col]))
+check(dref < 1e-13, "moving mesh, reference_frame=True: at the declared nodes, val_state (%.1e)" % dref)
+check(dphys < 1e-12, "... the physical coordinate (the default): at the image of each node, the nodal value (%.1e)" % dphys)
+s = [v if isinstance(v, float) else S.eval_solution(v, {t: TB}) for v in S.moving_mesh(x)]
+check(s == bm, "an element boundary (a lumped state): eval_solution(s_k, {t: T}) is its entry of val_state")
+grid = [i / 100. for i in range(101)]
+eg = max(abs(S.eval_solution(u, {t: TB, x: xx}) - cole_hopf(TB, xx)) for xx in grid)
+er = max(abs(S.eval_solution(u, {t: TB, x: xx}, reference_frame=True) - cole_hopf(TB, xx)) for xx in grid)
+check(eg < 5e-5 and er > 1e3 * eg, "on 101 uniform x at t = %g: max error %.1e < 5e-5; read as the reference coordinate %.1e" % (TB, eg, er))
+check(abs(S.eval_solution(u, {t: T[10], x: 0.4}) - cole_hopf(T[10], 0.4)) < 5e-5, "... at another stage time (t = %g)" % T[10])
+check(refused(lambda: S.eval_solution(u, {t: 0.123, x: 0.5}), "is not a time the solve kept"), "refused by name: a time the solve did not keep")
+check(refused(lambda: S.eval_solution(u, {t: TB, x: 1.5}), "outside the image"), "refused by name: a point outside the image of the direction")
+check(refused(lambda: S.eval_solution(u, {x: 0.5}), "has no time"), "refused by name: a point with no time")
+S, x, u, w = burger_map("X");  t = burger_map.t
+S.options.OUTPUT.RESRECORD = 3                   # three records per stage: two inside it, and its end
+O, xo, uo, wo = burger_map("X", cls=OCFESLV);  to = burger_map.t
+ok = S.setup() and S.solve({}) == DAESLV.NORMAL and O.setup() and O.solve({}) == OCFESLV.NORMAL
+T, Tr = (S.val_time(), list(S.results_solve.t)) if ok else ([], [])
+check(len(T) == 11 == len(S.val_state()) and len(Tr) > 30 and abs(Tr[1] - TI_END / 30.) < 1e-14
+      and abs(S.eval_solution(u, {t: Tr[1], x: 0.3}) - cole_hopf(Tr[1], 0.3, EPS_I)) < 1e-6,
+      "with records (OUTPUT.RESRECORD = 3): val_time() the %d stage times; eval_solution reads a record, at a time of results_solve.t" % len(T))
+dm = max(abs(S.eval_coordinate_map(x, {t: TI_END, x: xx}) - xmap(xx)) + abs(O.eval_coordinate_map(xo, {to: TI_END, xo: xx}) - xmap(xx))
+         for xx in grid) if ok else 1.
+check(ok and dm < 1e-13, "the analytic map, DAESLV and OCFESLV: eval_coordinate_map = xi + a t xi (1 - xi) (%.1e)" % dm)
+ed = max(abs(S.eval_solution(u, {t: TI_END, x: xx}) - cole_hopf(TI_END, xx, EPS_I)) for xx in grid) if ok else 1.
+eo = max(abs(O.eval_solution(uo, {to: TI_END, xo: xx}) - cole_hopf(TI_END, xx, EPS_I)) for xx in grid) if ok else 1.
+do = max(abs(O.eval_solution(uo, {to: TI_END, xo: xx}) - S.eval_solution(u, {t: TI_END, x: xx})) for xx in grid) if ok else 1.
+er = max(abs(O.eval_solution(uo, {to: TI_END, xo: xx}, reference_frame=True) - cole_hopf(TI_END, xx, EPS_I)) for xx in grid) if ok else 0.
+check(ed < 1e-6 and eo < 1e-6 and do < 1e-6 and er > 1e-2,
+      "... eval_solution at the physical x: DAESLV %.1e, OCFESLV %.1e, one against the other %.1e (as the reference coordinate %.1e)" % (ed, eo, do, er))
+check(ok and refused(lambda: O.eval_solution(uo, {to: TI_END, xo: -0.2}), "outside the image"), "OCFESLV refuses a point outside the image, by name")
+mg, mt = (O.march_grid(), O.march_trajectory()) if ok else ([], [])
+check(len(mg) == 11 and len(mt) == 10 and mt[0]["t0"] == 0. and abs(mt[-1]["t1"] - TI_END) < 1e-15,
+      "OCFESLV.march_grid, march_trajectory: the 10 windows of the march (not bound until 30 Nov 2026: a docstring ran over them)")
 
 print("\ncheck_daeslv_mol: %d passed, %d failed -- %s" % (npass, nfail, "FAILURES" if nfail else "ALL PASS"))
 sys.exit(1 if nfail else 0)

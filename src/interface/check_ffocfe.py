@@ -115,6 +115,7 @@ S3, (t3, x3, p3, q3) = model(G3)
 P3, Q3 = G3.add_var("P"), G3.add_var("Q")
 ya = FFOCFESLV()({p3: [P3], q3: [Q3]}, S3)
 yb = FFOCFESLV()({p3: [P3]}, {q3: [Q3]}, S3)
+check(len(FFOCFESLV.dag_options(G3)) == 1, "dag_options: one set of options for the solver embedded twice (SHALLOW) in the DAG")
 try:
     jacobian(G3, ya, [P3, Q3], [P0, Q0])
     check(False, "SHALLOW: a second embedding with other maps invalidates the first (clear error)")
@@ -126,10 +127,12 @@ try:
     check(False, "TRANSFER refused")
 except Exception as e:
     check("TRANSFER" in str(e), "TRANSFER refused: %s" % str(e)[:60])
-o = FFOCFESLV.options
+Op5 = FFOCFESLV()
+o = Op5.options
 o.NP2NF = 2.5
-check(FFOCFESLV.options.NP2NF == 2.5 and FFOCFESLV.options.GRADIENT == FFOCFESLV.AUTO,
-      "options are shared and writable (NP2NF, GRADIENT default AUTO)")
+check(Op5.options.NP2NF == 2.5 and Op5.options.GRADIENT == FFOCFESLV.AUTO,
+      "the options of the handle are writable, by reference (NP2NF, GRADIENT default AUTO)")
+check(FFOCFESLV().options.NP2NF == 3. and FFOCFERES().options.NP2NF == 3., "another handle has its own options")
 o.NP2NF = 3.
 
 # %% [markdown]

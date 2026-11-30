@@ -434,10 +434,10 @@ int main()
     std::vector<FFVar>    const& sd = std::get<2>( sJ );
     std::vector<double> vF( sd.size(), 0. ), vA( sd.size(), 0. );
 
-    int const save = FFBaseOCFE::options.GRADIENT;
-    FFBaseOCFE::options.GRADIENT = FFBaseOCFE::FORWARD; rdag.eval( sd, vF, pctrl, p0 );
-    FFBaseOCFE::options.GRADIENT = FFBaseOCFE::ADJOINT; rdag.eval( sd, vA, pctrl, p0 );
-    FFBaseOCFE::options.GRADIENT = save;
+    int const save = ffred.options.GRADIENT;
+    ffred.options.GRADIENT = FFBaseOCFE::FORWARD; rdag.eval( sd, vF, pctrl, p0 );
+    ffred.options.GRADIENT = FFBaseOCFE::ADJOINT; rdag.eval( sd, vA, pctrl, p0 );
+    ffred.options.GRADIENT = save;
 
     double emode = 0., eref = 0.;
     for( size_t k=0; k<sd.size(); ++k ){

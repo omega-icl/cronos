@@ -21,16 +21,18 @@
 //
 // and evaluates all copies concurrently.
 //
-// Important ownership convention checked here:
-//   - FFOp::data remains the canonical source identity pointer used by the
-//     generic external-operation comparator/deduplication logic;
-//   - FFOCFERES/FFGradOCFERES::_pOCFESLV is the executable environment and
-//     must be distinct in every deep-copied DAG, under COPY and under SHALLOW
-//     alike: since 2026-10-03 an operation re-inserted into ANOTHER DAG owns a
-//     deep copy of its solver whatever its policy (FFBaseOCFE::_into_other_dag),
-//     so that FFGraph::veval's per-thread DAG copies never share a solver.
-//     SHALLOW only governs the ORIGINAL operation's relation to the user's
-//     solver.  Both policies are therefore validated serially and in parallel.
+// Ownership convention checked here (the operations are built on mc::FFHOME):
+//   - the solver has ONE home per DAG: in the source DAG the residual operation
+//     and its Jacobian operation (FFGradOCFERES) execute on the SAME solver --
+//     the copy the DAG holds under COPY, the user's under SHALLOW;
+//   - every deep-copied DAG has a home of its own, with its OWN solver, under
+//     COPY and under SHALLOW alike: since 2026-10-03 an operation re-inserted
+//     into ANOTHER DAG never shares its solver with the source, so that
+//     FFGraph::veval's per-thread DAG copies never share a solver.  SHALLOW
+//     only governs the ORIGINAL operation's relation to the user's solver;
+//   - a copy holds the same CONTENT as its source: the same stamp
+//     (OCFESLV::uid), another object.  FFOp::data is the solver of the home.
+//   Both policies are validated serially and in parallel.
 //
 // Build example:
 //   g++ -std=c++17 -O0 -g -pthread -DMC__USE_THREAD -I/path/to/cronos/src \
@@ -107,6 +109,7 @@ struct SourceDAG
   std::vector<unsigned> dcol;  // sparse derivative col indices from SFAD(r,x)
   std::vector<FFVar> dr;       // sparse derivative values: FFGradOCFERES
   std::vector<double> drval;   // serial reference dr(x)
+  OCFESLV const* user = nullptr;   // the solver given at the insertion
 
   FFOCFERES const* residual_op() const
   { return find_external_op<FFOCFERES>( r ); }
@@ -243,10 +246,11 @@ static SourceDAG make_source_dag( int collPolicy, std::string const& opname )
 
   // Keep the user model alive deliberately.  The executable environment used
   // by the inserted FFOCFERES/FFGradOCFERES operations should nevertheless
-  // be their owned/deep-copied _pOCFESLV when COPY semantics are used.
+  // be the solver of their home in the DAG: a copy when COPY semantics are used.
   static std::vector<std::unique_ptr<FFGraph>> keep_model_dags;
   static std::vector<std::unique_ptr<OCFESLV>>   keep_ocfeslvs;
   keep_model_dags.push_back( std::move( model_dag ) );
+  src.user = oc.get();
   keep_ocfeslvs.push_back( std::move( oc ) );
 
   return src;
@@ -275,23 +279,24 @@ static bool print_identity_diagnostics
       return false;
     }
 
-    // every copy must execute on its OWN solver (a deep copy), whatever the source's policy
+    // every copy must execute on its OWN solver (a deep copy), whatever the source's policy, and hold the content
+    // of the source: the same stamp
     bool const unique_exec_oc = op->pSolver() && op->pSolver() != src_op->pSolver();
     bool const shared_exec_oc = op->pSolver() && op->pSolver() == src_op->pSolver();
-    bool const exec_policy_ok = unique_exec_oc;
-    bool const same_identity  = op->data == src_op->data;
-    bool const identity_not_exec = op->data != static_cast<void const*>( op->pSolver() );
+    bool const same_content   = op->pSolver() && src_op->pSolver() && op->pSolver()->uid()
+                             && op->pSolver()->uid() == src_op->pSolver()->uid();
+    bool const data_is_exec   = op->data == static_cast<void const*>( op->pSolver() );
 
     std::cout << "  copy[" << i << "] op=" << op
               << "  pSolver=" << op->pSolver()
               << "  FFOp::data=" << op->data
               << "  unique_exec_oc=" << ( unique_exec_oc ? "yes" : "NO" )
               << "  shared_exec_oc=" << ( shared_exec_oc ? "yes" : "NO" )
-              << "  same_identity=" << ( same_identity ? "yes" : "NO" )
-              << "  identity_not_exec=" << ( identity_not_exec ? "yes" : "NO" )
+              << "  same_content=" << ( same_content ? "yes" : "NO" )
+              << "  data_is_exec=" << ( data_is_exec ? "yes" : "NO" )
               << "\n";
 
-    ok = ok && exec_policy_ok && same_identity;
+    ok = ok && unique_exec_oc && same_content && data_is_exec;
   }
   return ok;
 }
@@ -384,6 +389,12 @@ int main( int argc, char** argv )
   bool const derivative_identity_ok = print_identity_diagnostics<FFGradOCFERES>(
     "FFGradOCFERES", source.derivative_op(), derivative_copies, &EvalDAG::derivative_op );
 
+  // in the SOURCE DAG the Jacobian operation executes on the solver of the residual operation: one home, one solver
+  auto one_home = []( SourceDAG const& src, OCFESLV const* user, bool const copy ){
+    auto const* r = src.residual_op();  auto const* d = src.derivative_op();
+    return r && d && r->pSolver() && r->pSolver() == d->pSolver() && ( copy? r->pSolver() != user: r->pSolver() == user ); };
+  bool const source_one_home_ok = one_home( source, source.user, true );
+
   bool const residual_serial_ok   = serial_check( residual_copies, tol );
   bool const derivative_serial_ok = serial_check( derivative_copies, tol );
 
@@ -409,6 +420,7 @@ int main( int argc, char** argv )
   bool const shallow_derivative_identity_ok = print_identity_diagnostics<FFGradOCFERES>(
     "FFGradOCFERES(SHALLOW primal)", shallow_source.derivative_op(),
     shallow_derivative_copies, &EvalDAG::derivative_op );
+  bool const shallow_one_home_ok = one_home( shallow_source, shallow_source.user, false );
   bool const shallow_residual_serial_ok     = serial_check( shallow_residual_copies, tol );
   bool const shallow_derivative_serial_ok   = serial_check( shallow_derivative_copies, tol );
   bool const shallow_residual_parallel_ok   = parallel_check( shallow_residual_copies,   nRepeat, tol );
@@ -417,12 +429,14 @@ int main( int argc, char** argv )
   std::cout << "\nInterpretation:\n";
   std::cout << "  residual identity check     : " << ( residual_identity_ok ? "PASS" : "FAIL" ) << "\n";
   std::cout << "  derivative identity check   : " << ( derivative_identity_ok ? "PASS" : "FAIL" ) << "\n";
+  std::cout << "  source: one solver, a copy  : " << ( source_one_home_ok ? "PASS" : "FAIL" ) << "\n";
   std::cout << "  residual serial values      : " << ( residual_serial_ok ? "PASS" : "FAIL" ) << "\n";
   std::cout << "  derivative serial values    : " << ( derivative_serial_ok ? "PASS" : "FAIL" ) << "\n";
   std::cout << "  residual parallel values    : " << ( residual_parallel_ok ? "PASS" : "FAIL" ) << "\n";
   std::cout << "  derivative parallel values  : " << ( derivative_parallel_ok ? "PASS" : "FAIL" ) << "\n";
   std::cout << "  shallow residual identity   : " << ( shallow_residual_identity_ok ? "PASS" : "FAIL" ) << "\n";
   std::cout << "  shallow derivative identity : " << ( shallow_derivative_identity_ok ? "PASS" : "FAIL" ) << "\n";
+  std::cout << "  shallow source: the user's  : " << ( shallow_one_home_ok ? "PASS" : "FAIL" ) << "\n";
   std::cout << "  shallow residual serial     : " << ( shallow_residual_serial_ok ? "PASS" : "FAIL" ) << "\n";
   std::cout << "  shallow derivative serial   : " << ( shallow_derivative_serial_ok ? "PASS" : "FAIL" ) << "\n";
   std::cout << "  shallow residual parallel   : " << ( shallow_residual_parallel_ok ? "PASS" : "FAIL" ) << "\n";
@@ -430,13 +444,13 @@ int main( int argc, char** argv )
 
   if( !derivative_identity_ok ){
     std::cout << "\nDIAGNOSIS: the derivative DAG contains an FFGradOCFERES operation whose "
-                 "deep-copied executable _pOCFESLV is not unique, or whose canonical "
-                 "FFOp::data identity was rebound.  For parallel derivative-DAG "
-                 "evaluation, FFGradOCFERES must own/deep-copy _pOCFESLV while "
-                 "leaving FFOp::data as the comparator identity.\n";
+                 "deep-copied executable solver is not unique, or does not hold the content "
+                 "of its source.  For parallel derivative-DAG evaluation, every copied DAG "
+                 "must have a home of its own for the solver.\n";
   }
 
   return ( residual_identity_ok && derivative_identity_ok
+        && source_one_home_ok && shallow_one_home_ok
         && residual_serial_ok && derivative_serial_ok
         && residual_parallel_ok && derivative_parallel_ok
         && shallow_residual_identity_ok && shallow_derivative_identity_ok

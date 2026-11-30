@@ -181,9 +181,9 @@ static Cell run_mode( bool marching )
   check_close( "V1 op value G1 == oracle", Fv[1], Fo[1], tolV );
 
   auto jac = [&]( std::vector<FFVar> const& sym ){
-    FFOCFESLV::options.SYMDIFF = sym;
+    op.options.SYMDIFF = sym;
     auto const dF = rdag.FAD( F, vX );  std::vector<double> v( dF.size() );  rdag.eval( dF, v, vX, vXv );
-    FFOCFESLV::options.SYMDIFF.clear();  return v; };                 // v[fct*nX + col]
+    op.options.SYMDIFF.clear();  return v; };                 // v[fct*nX + col]
   try{
     // ---- N1: numeric route (FFGradOCFESLV) --------------------------------------------------------------------
     auto const dN = jac( {} );

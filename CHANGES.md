@@ -55,6 +55,33 @@
   options of their own handles, set after the insertion; a library's DAG: options reached with `dag_options`, first
   derivative symbolic, second numeric), `check_ffodeslv.py`, `check_ffdaeslv.py` (G).
 
+### FFOCFESLV / FFOCFERES on mc::FFHOME: one solver per DAG, options per operation
+
+* **`FFOCFESLV`, `FFGradOCFESLV`, `FFOCFERES` and `FFGradOCFERES` derive from `mc::FFHOME<OCFESLV, FFOCFE_OPTIONS>`**,
+  as `FFODESLV` / `FFDAESLV` do: the solver has one home per DAG -- the copy made for that DAG (`COPY`) or the solver
+  given (`SHALLOW`, `TRANSFER`) -- shared by every operation on it there. The Jacobian operations join the home of
+  the operation they differentiate: they solve with the same solver, where under `COPY` each held a deep copy of its
+  own. The operation of a symbolic differentiation (`SYMDIFF`, `FFOCFESLV`) has a home derived from its parent's.
+* **Options per operation, not per class** (source change). `FFBaseOCFE::options` (`FFOCFESLV::options`,
+  `FFOCFERES::options`) was static; `options` is now a member of the handle: `FFOCFESLV Op; ... Op( maps, &OC );
+  Op.options.GRADIENT = ...;`, changed after the insertion too. In Python: `op.options` on the handle
+  (`op = FFOCFESLV()` or `FFOCFERES()`), no longer `FFOCFESLV.options`. `FFOCFESLV::dag_options( &DAG )` (`mc::FFHOME`'s;
+  Python `FFOCFESLV.dag_options(dag)`) gives the options of the collocation operations of a DAG without a handle.
+* **`pSolver()`** is the solver of the home, for the four operations. `FFOp::data` is that solver too -- under
+  `COPY` the DAG's copy, no longer the address of the solver given (source change for code that compared `data`
+  across DAGs: compare `pSolver()->uid()`).
+* **`OCFESLV::uid()`**: the stamp of the content of a solver -- its model as set up and its registered controls --
+  kept by `deep_copy_from`, by which a DAG that holds a copy finds it again: an embedding repeated with the same
+  solver and maps is the same operation on the same copy; another split of the maps, or `SHALLOW`, is another one.
+* **Another DAG** (`FFGraph::insert`, the per-thread copies of `veval`): each DAG has its own copy of the solver, one
+  for an operation and its Jacobian. A `SHALLOW` solver is copied there as before. A copy that fails (a solver that
+  is not set up) is refused with an error, where it gave an empty solver.
+* **Gates:** `OCFE_parallel` (in the source DAG the Jacobian operation's solver is the residual operation's, a copy
+  under `COPY`, the user's under `SHALLOW`; every copied DAG its own solver with the stamp of the source),
+  `OCFE_symdiff1` (4) (`FFOCFESLV`: the same for the reduced Jacobian; a second handle finds the same operation and
+  copy; two operations in one DAG, one differentiated symbolically and one numerically by the options of their own
+  handles; `dag_options`), `check_ffocfe.py`.
+
 ### The solution read at a point: eval_solution on DAESLV, the physical coordinate on a moving mesh
 
 * **`DAESLV_IDAS::eval_solution( state, pt [, side, reference_frame] )`**, the call `OCFESLV` has. `pt` holds the time

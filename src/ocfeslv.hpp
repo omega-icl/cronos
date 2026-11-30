@@ -23,6 +23,7 @@
 
 #include "ocbase.hpp"
 #include "ffmodel.hpp"   // rev195: the model layer (class FFModel)
+#include "ffhome.hpp"    // mc::ffhome_uid: the stamps of uid()
 #include "ocplan.hpp"
 #include "ocfebase.hpp"
 // KINSOL as OCFESLV's alternative nonlinear solver (SOLVE.NLSOLVER, 10 Nov 2026): taken where SUNDIALS' KINSOL headers
@@ -1365,7 +1366,30 @@ public:
   void _on_controls_changed
     ()
     override
-    { _reducedDepValid = false; }
+    { _reducedDepValid = false;  if( _issetup ) _uid_stamp(); }
+
+protected:
+  //! @brief Stamps of the content of the solver, for the DAG operations that hold a copy of it (mc::FFHOME, see
+  //! uid()): one per set of registered controls since the last setup.
+  std::map<std::vector<long>,size_t> _uidOfCtrl;
+  size_t _uid = 0;
+  //! @brief The stamp of the controls now registered: drawn on their first occurrence since the last setup.
+  void _uid_stamp
+    ()
+    { std::vector<long> key;
+      for( auto const& [u,spec] : controls() ) key.push_back( static_cast<long>( u.id().second ) );
+      auto it = _uidOfCtrl.find( key );
+      if( it == _uidOfCtrl.end() ) it = _uidOfCtrl.emplace( key, ffhome_uid() ).first;
+      _uid = it->second; }
+
+public:
+  //! @brief Stamp of the content of the solver -- the model as set up and its registered controls -- by which a DAG
+  //! that holds a COPY of the solver finds it again (mc::FFHOME, mc::ffhome_uid): drawn at setup for each set of
+  //! controls, found again when the registry returns to a set it had, and kept by a copy (deep_copy_from).  0 before
+  //! setup.
+  size_t uid
+    () const
+    { return _uid; }
 
 
   //! @brief Structural reduced-space dependency pattern: P[f][j] = true iff output function f can
@@ -4594,6 +4618,9 @@ OCFESLV::deep_copy_from
   _deferredValue   = src._deferredValue;
 
   _issetup = true;
+  // the same content: the stamp of the source (uid()), filed under this copy's own registered controls
+  _uidOfCtrl.clear();  _uid = 0;
+  if( src._uid ){ _uid_stamp();  for( auto& [key,stamp] : _uidOfCtrl ) stamp = src._uid;  _uid = src._uid; }
   return true;
 }
 
@@ -5008,6 +5035,7 @@ OCFESLV::_on_model_ready
   // Mark setup complete BEFORE the audit: _audit_reduced_dof() -> _ensure_deriv_cache()
   // requires _issetup (it builds the reduced jac-pattern on demand).
   _issetup = true;
+  _uidOfCtrl.clear();  _uid_stamp();   // another setup: another content for the DAG operations (uid())
 
   // Stage-4: post-index-reduction structural DOF audit.  A structural rank
   // deficiency in the reduced system is a genuine singularity (structural rank

@@ -142,10 +142,12 @@ per time element) and a constant ``k``:
              "(default)")
       .export_values();
 
-  // --- options (static: shared by every FFOCFESLV, FFGradOCFESLV, FFOCFERES)
-  py::class_<mc::FFBaseOCFE::Options>(pyFFOCFESLV, "Options", R"doc(
-Options of FFOCFESLV, FFGradOCFESLV and FFOCFERES, shared by all operations
-(class-level: ``FFOCFESLV.options``).
+  // --- options: those of the operations on a solver in a DAG (its home,
+  // mc::FFHOME), reached from the handle that made the insertion
+  py::class_<mc::FFBaseOCFE::Options, std::shared_ptr<mc::FFBaseOCFE::Options>>(pyFFOCFESLV, "Options", R"doc(
+Options of the FFOCFESLV, FFGradOCFESLV, FFOCFERES and FFGradOCFERES operations
+on a solver in a DAG (``op.options``, where ``op = FFOCFESLV()`` or
+``FFOCFERES()`` made the insertion).
 )doc")
       .def_readwrite("SYMDIFF", &mc::FFBaseOCFE::Options::SYMDIFF, R"doc(
 Inputs or constants of the operation differentiated SYMBOLICALLY; the others
@@ -157,13 +159,22 @@ Control-to-output ratio above which AUTO uses adjoint sensitivities.
       .def_readwrite("GRADIENT", &mc::FFBaseOCFE::Options::GRADIENT, R"doc(
 Reduced-space gradient mode: FFOCFESLV.FORWARD, ADJOINT or AUTO.
 )doc");
-  pyFFOCFESLV.def_property_static(
-      "options", [](py::object) -> mc::FFBaseOCFE::Options&
-      { return mc::FFBaseOCFE::options; },
-      [](py::object, mc::FFBaseOCFE::Options const& o)
-      { mc::FFBaseOCFE::options = o; }, py::return_value_policy::reference,
-      "Options shared by every FFOCFESLV, FFGradOCFESLV and FFOCFERES "
-      "operation.");
+  char const* DOC_OPTIONS = R"doc(
+Options of the operations this handle inserts: those of the solver's home in
+the DAG, shared by every operation on that solver there (the Jacobian operation
+included). They may be changed after the insertion, and the operations follow.
+)doc";
+  pyFFOCFESLV.def_property(
+      "options", [](mc::FFOCFESLV& self) { return self.share_options(); },
+      [](mc::FFOCFESLV& self, mc::FFBaseOCFE::Options const& o) { self.home_options() = o; },
+      DOC_OPTIONS);
+  pyFFOCFESLV.def_static(
+      "dag_options", [](mc::FFGraph const* dag) { return mc::FFBaseOCFE::dag_options(dag); },
+      py::arg("dag"), R"doc(
+The options of the collocation operations of a DAG (FFOCFESLV, FFOCFERES and
+their Jacobian operations), one entry per solver embedded there: for code that
+receives a DAG and does not hold the handles that built it.
+)doc");
 
   pyFFOCFESLV.def(py::init<>(), "Default constructor.")
       .def(
@@ -225,6 +236,11 @@ Jacobian, through FFGradOCFERES.
       .value("TRANSFER", mc::FFOCFERES::TRANSFER,
              "Not available from Python (ownership transfer)")
       .export_values();
+
+  pyFFOCFERES.def_property(
+      "options", [](mc::FFOCFERES& self) { return self.share_options(); },
+      [](mc::FFOCFERES& self, mc::FFBaseOCFE::Options const& o) { self.home_options() = o; },
+      DOC_OPTIONS);
 
   auto res_call = [](mc::FFOCFERES& self, std::vector<mc::FFVar> const& sta,
                      std::vector<mc::FFVar> const& inp,

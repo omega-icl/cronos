@@ -6,6 +6,7 @@
 #ifndef CRONOS__FFOCFE_HPP
 #define CRONOS__FFOCFE_HPP
 
+#include "ffhome.hpp"
 #include "ffexpr.hpp"
 #include "ffdep.hpp"
 #include "slift.hpp"
@@ -14,14 +15,57 @@
 namespace mc
 {
 
+//! @brief How a DAG copies a collocation solver (policy COPY, and the copies of a DAG): OCFESLV::deep_copy_from, a
+//! copy that is not set up being refused -- mc::ffhome_traits for the operations below.
+template <> struct ffhome_traits<OCFESLV>
+{
+  static std::shared_ptr<OCFESLV> copy
+    ( OCFESLV const& oc )
+    {
+#ifdef CRONOS__FFOCFE_TRACE
+      std::cerr << "FFOCFE: solver copied for a DAG\n";
+#endif
+      auto pOC = std::make_shared<OCFESLV>();
+      if( !pOC->deep_copy_from( oc ) )
+        throw std::runtime_error( "FFOCFESLV ** the copy of the solver for the DAG failed (is the solver set up?)\n" );
+      return pOC;
+    }
+};
+
+//! @brief Options of the operations mc::FFOCFESLV, mc::FFGradOCFESLV, mc::FFOCFERES and mc::FFGradOCFERES on a
+//! solver in a DAG.  They belong to the home of the solver in that DAG (mc::FFHOME): the member options of the handle
+//! that made the insertion, which may be changed afterwards -- every operation on that solver in that DAG follows,
+//! the derivatives included.
+struct FFOCFE_OPTIONS
+{
+  //! @brief Variable selection for symbolic differentiation - needs to be participating inputs or constants. Applies numerical differentiation w.r.t. states/inputs if empty
+  std::vector<FFVar>        SYMDIFF;
+  //! @brief control-to-function ratio above which the reduced-space AUTO gradient uses adjoint instead of forward sensitivity
+  double                    NP2NF = 3.;
+  //! @brief reduced-space gradient mode (FORWARD / ADJOINT / AUTO) for FFOCFESLV / FFGradOCFESLV
+  int                       GRADIENT = 2;
+};
+
 //! @brief C++ base class defining IPDAE collocation as external DAG operations in MC++.
 ////////////////////////////////////////////////////////////////////////
 //! mc::FFBaseOCFE is a C++ base class for defining IPDAE
-//! collocation as external DAG operation in MC++.
+//! collocation as external DAG operation in MC++.  It derives from
+//! mc::FFHOME<OCFESLV,FFOCFE_OPTIONS>, which gives the solver ONE home per
+//! DAG: the solver -- a copy made for that DAG (COPY), or the one given
+//! (SHALLOW, TRANSFER) -- and the options of the operations on it, shared by
+//! every operation on that solver in that DAG, the gradient operations
+//! included.  Hence pSolver() and options after the insertion, one solver
+//! however many operations use it, and -- for code that holds no handle --
+//! the options of the collocation operations of a DAG with dag_options
+//! (mc::FFHOME).
 ////////////////////////////////////////////////////////////////////////
 class FFBaseOCFE
-: public FFOp
+: public FFHOME<OCFESLV,FFOCFE_OPTIONS>
 {
+
+public:
+  //! @brief The home mechanism this class is built on
+  typedef FFHOME<OCFESLV,FFOCFE_OPTIONS> t_Home;
 
 protected:
   //! @brief Input layout of the reduced operations (two-map contract).  Op inputs are
@@ -47,10 +91,6 @@ protected:
   static bool _reduced_jacobian( OCFESLV* pOCFESLV, Layout const& L, double const* v, size_t const nFct, int mode, double np2nf, std::vector<double>& Jflat /* size nFct*L.nCtrl, row-major (irow*nCtrl+jcol) */ );
 
 
-  //! @brief Pointer to collocation environment
-  OCFESLV*              _pOCFESLV;
-  //! @brief Whether this class owns _pOCFESLV
-  bool                _ownOCFESLV;
   //! @brief Number of constants
   size_t              _nCst;
   //! @brief Number of collocated states
@@ -68,20 +108,44 @@ protected:
   //! @brief Name of collocated IPDAE model
   std::string         _name;
 
-  //! @brief Is an FFVar evaluation re-inserting this operation into ANOTHER DAG (FFGraph::insert -- e.g. the
-  //! per-thread copies of FFGraph::veval)?  Then the copy must own a deep copy of the solver: a SHALLOW operation
-  //! would otherwise share one OCFESLV between threads, which solve concurrently (2026-10-03: wrong values, failed
-  //! scenarios and crashes in the OCFESLV tutorial's veval with MAXTHREAD = 0).
-  bool _into_other_dag
-    ( unsigned const nVar, FFVar const* vVar )
+  //! @brief Home in @p dag for a COPY of the solver of this operation, which its own home only refers to (SHALLOW):
+  //! found by the stamp of the solver, or made on the first visit, with a copy of the options.
+  std::shared_ptr<t_Home::Home> _home_copy
+    ( FFBase const* dag )
     const
     {
-      if( _ownOCFESLV || !nVar || varin.empty() ) return false;
-      auto const* tgt = vVar[0].dag();
-      for( unsigned i = 1; !tgt && i < nVar; ++i ) tgt = vVar[i].dag();
-      decltype( tgt ) src = nullptr;
-      for( auto const* v : varin ) if( v && v->dag() ){ src = v->dag(); break; }
-      return tgt && src && tgt != src;
+      auto const key = t_Home::_key( _ptrObj, true );
+      std::lock_guard<std::recursive_mutex> lock( t_Home::_mutex() );
+      auto home = t_Home::_home_find( dag, key );
+      if( home ) return home;
+      std::shared_ptr<OCFESLV> copy = ffhome_traits<OCFESLV>::copy( *_ptrObj );
+      return t_Home::_home_make( dag, key, copy.get(), copy, std::make_shared<FFOCFE_OPTIONS>( *_home->popt ), nullptr );
+    }
+
+  //! @brief The operation @p self, this one, as it is to be inserted on the operands @p vVar -- its evaluation in the
+  //! arithmetic of DAG variables.  Where the operands belong to ANOTHER DAG (FFGraph::insert, the per-thread copies of
+  //! FFGraph::veval) the operation takes the home of its solver there: a solver that its home owns (COPY, TRANSFER) is
+  //! copied by mc::FFHOME, and one that it only refers to (SHALLOW) is copied here too, once per DAG -- a SHALLOW
+  //! operation would otherwise share one OCFESLV between threads, which solve concurrently (2026-10-03: wrong values,
+  //! failed scenarios and crashes in the OCFESLV tutorial's veval with MAXTHREAD = 0).
+  template <typename ExtOp>
+  ExtOp _in_dag_of
+    ( ExtOp const& self, unsigned const nVar, FFVar const* vVar )
+    const
+    {
+      ExtOp op( self );
+      FFBase const* dag = t_Home::_dag_of( nVar, vVar );
+      if( _home && dag && _home->dag != dag )
+        op._set_home( _home->hold? t_Home::_home_image( _home, dag ): _home_copy( dag ) );
+      return op;
+    }
+
+  //! @brief Take the home of @p parent and its name: for the operation that differentiates it
+  void _join_named
+    ( FFBaseOCFE const& parent )
+    {
+      _join( parent );
+      _name = parent._name;
     }
 
   //! @brief The layout part of the operation's identity (empty: none -- FFOCFERES).  FFOCFESLV and FFGradOCFESLV
@@ -107,18 +171,26 @@ protected:
     }
 
 public:
-  //! @brief Ordering of the operation in the DAG (2026-10-01).  lt_FFOp has already compared the type, info and
-  //! operands; then: (1) the solver (data), (2) whether the op owns a copy of it (COPY) or refers to it (SHALLOW),
-  //! (3) the input layout (_layout_key), so that a one-map and a two-map embedding of the same solver over the same
-  //! variables are two operations (their derivatives differ) -- as FFBaseDE::lt.
+  //! @brief The solver of the operation: after an insertion, the one of its home in the DAG -- the copy that the DAG
+  //! holds (COPY) or the solver given (SHALLOW, TRANSFER) -- shared by every operation on it in that DAG, the
+  //! gradient operations included.  Null before any insertion.
+  OCFESLV* pSolver
+    ()
+    const
+    { return _ptrObj; }
+
+  //! @brief Ordering of the operation in the DAG.  lt_FFOp has already compared the type, info and operands; then:
+  //! (1) the home of the solver in the DAG (mc::FFHOME::lt) -- a copy (COPY) is filed by the stamp of the solver
+  //! (OCFESLV::uid), so a COPY and a SHALLOW embedding of one solver, or two copies with different registered
+  //! controls, are different homes; (2) the input layout (_layout_key), so that a one-map and a two-map embedding of
+  //! the same solver over the same variables are two operations (their derivatives differ) -- as FFBaseDE::lt.
   bool lt
     ( FFOp const* op )
     const
     {
-      if( data != op->data ) return data < op->data;
-      auto const* o = dynamic_cast<FFBaseOCFE const*>( op );
-      if( !o ) return false;
-      if( _ownOCFESLV != o->_ownOCFESLV ) return _ownOCFESLV < o->_ownOCFESLV;
+      auto const* o = static_cast<FFBaseOCFE const*>( op );   // lt_FFOp compares operations of the same class only
+      if( t_Home::lt( op ) ) return true;
+      if( o->t_Home::lt( this ) ) return false;
       return _layout_key() < o->_layout_key();
     }
 
@@ -126,9 +198,7 @@ public:
   //! @brief Default constructor
   FFBaseOCFE
     ()
-    : FFOp        ( EXTERN ),
-      _pOCFESLV     ( nullptr ),
-      _ownOCFESLV   ( false ),
+    : t_Home      (),
       _nCst       ( 0 ),
       _nStaColl   ( 0 ),
       _nInpColl   ( 0 ),
@@ -146,14 +216,12 @@ public:
 #ifdef CRONOS__FFOCFE_TRACE
       std::cout << "FFBaseOCFE::destructor\n";
 #endif
-      if( _ownOCFESLV && _pOCFESLV )
-        delete _pOCFESLV;
     }
 
-  //! @brief Copy constructor
+  //! @brief Copy constructor: the copy of an operation in a DAG shares the home of its solver (mc::FFHOME)
   FFBaseOCFE
     ( FFBaseOCFE const& Op )
-    : FFOp        ( Op ),
+    : t_Home      ( Op ),
       _nCst       ( Op._nCst ),
       _nStaColl   ( Op._nStaColl ),
       _nInpColl   ( Op._nInpColl ),
@@ -166,19 +234,6 @@ public:
 #ifdef CRONOS__FFOCFE_TRACE
       std::cout << "FFBaseOCFE::copy constructor\n";
 #endif
-      if( !Op._pOCFESLV )
-        throw std::runtime_error( "FFBaseOCFE::copy constructor ** Null pointer to collocation environment\n" );
-
-      _ownOCFESLV = Op._ownOCFESLV;      
-      if( _ownOCFESLV ){
-        _pOCFESLV = new OCFESLV;
-        _pOCFESLV->deep_copy_from( *Op._pOCFESLV );
-#ifdef CRONOS__FFOCFE_TRACE
-        std::cerr << "OCFESLV address copied: " << _pOCFESLV << std::endl;
-#endif
-      }
-      else
-        _pOCFESLV = Op._pOCFESLV;
     }
 
   //! @brief Reduced-space gradient mode for FFOCFESLV / FFGradOCFESLV: FORWARD uses one
@@ -187,32 +242,7 @@ public:
   //! n_control_dof > NP2NF * n_colloc_fct (mirrors FFGradODE's NP2NF heuristic).
   enum GRADIENT_TYPE{ FORWARD=0, ADJOINT=1, AUTO=2 };
 
-  //! @brief options - static so it remains accessible.modifiable after setup
-  static struct Options
-  {
-    //! @brief Constructor
-    Options():
-      SYMDIFF (),
-      NP2NF   (3.),
-      GRADIENT( AUTO )
-      {}
-    //! @brief Assignment operator
-    Options& operator= ( Options const& options ){
-        SYMDIFF   = options.SYMDIFF;
-        NP2NF     = options.NP2NF;
-        GRADIENT  = options.GRADIENT;
-        return *this;
-      }
-    //! @brief Variable selection for symbolic differentiation - needs to be participating inputs or constants. Applies numerical differentiation w.r.t. states/inputs if empty
-    std::vector<FFVar>        SYMDIFF;
-    //! @brief control-to-function ratio above which the reduced-space AUTO gradient uses adjoint instead of forward sensitivity
-    double                    NP2NF;
-    //! @brief reduced-space gradient mode (FORWARD / ADJOINT / AUTO) for FFOCFESLV / FFGradOCFESLV
-    int                       GRADIENT;
-  } options;
 };
-
-inline FFBaseOCFE::Options FFBaseOCFE::options;
 
 //! @brief C++ class defining IPDAE collocation evaluation as external DAG operations in MC++.
 ////////////////////////////////////////////////////////////////////////
@@ -225,6 +255,31 @@ class FFOCFERES
 
 protected:
 
+  //! @brief Insert the operation on the operands, once this handle has the home of its solver
+  FFVar** _insert_set
+    ( size_t const nStaColl, FFVar const* pStaColl,
+      size_t const nInpColl, FFVar const* pInpColl,
+      size_t const nCst,     FFVar const* pCst )
+    {
+      _nCst       = nCst;
+      _nStaColl   = nStaColl;
+      _nInpColl   = nInpColl;
+      _nEqnColl   = _ptrObj->n_colloc_eqn();
+      _nFctColl   = _ptrObj->n_colloc_fct();
+      _nnzEqnColl = _ptrObj->n_colloc_eqn_nnz();
+      _nnzFctColl = _ptrObj->n_colloc_fct_nnz();
+      owndata = false;
+      size_t const nDep = _nEqnColl + _nFctColl;
+      return insert_external_operation( *this, nDep,
+                                        nStaColl, pStaColl,
+                                        nInpColl, pInpColl,
+                                        nCst,     pCst );
+    }
+
+  //! @brief Set the operation on the solver @p pOCFESLV: the home of the solver in the DAG of the operands is made on
+  //! its first insertion there -- with a copy (@p policy > 0), the solver itself (0), or the solver itself, deleted
+  //! with the home (< 0) -- and found again afterwards (mc::FFHOME::_attach): under COPY by the stamp of the solver
+  //! (OCFESLV::uid), otherwise by its address.
   FFVar** _set
     ( size_t const nStaColl, FFVar const* pStaColl,
       size_t const nInpColl, FFVar const* pInpColl, 
@@ -237,36 +292,15 @@ protected:
            && nInpColl == pOCFESLV->n_colloc_inp() 
            && ( !pCst || nCst == pOCFESLV->var_constant().size() ) );
 #endif
-      if( _ownOCFESLV && _pOCFESLV )
-        delete _pOCFESLV;
-      _ownOCFESLV   = ( policy>0? true: false ); //copy;
-      _pOCFESLV     = pOCFESLV;
-      _nCst       = nCst;
-      _nStaColl   = nStaColl;
-      _nInpColl   = nInpColl;
-      _nEqnColl   = pOCFESLV->n_colloc_eqn();
-      _nFctColl   = pOCFESLV->n_colloc_fct();
-      _nnzEqnColl = pOCFESLV->n_colloc_eqn_nnz();
-      _nnzFctColl = pOCFESLV->n_colloc_fct_nnz();
-      _name     = name;
-
-      data    = pOCFESLV;
-      owndata = false;
-      size_t const nDep = _nEqnColl + _nFctColl;
-      FFVar** ppRes = insert_external_operation( *this, nDep,
-                                                 nStaColl, pStaColl,
-                                                 nInpColl, pInpColl,
-                                                 nCst,     pCst );
-
-      _ownOCFESLV = false;
-      FFOp* pOp = (*ppRes)->opdef().first;
-      if( policy > 0 )
-        _pOCFESLV = dynamic_cast<FFOCFERES*>(pOp)->_pOCFESLV; // set pointer to DAG copy
-      else if( policy < 0 )
-        dynamic_cast<FFOCFERES*>(pOp)->_ownOCFESLV = true;   // transfer ownership
+      FFBase* dag = t_Home::_dag_of( nStaColl, pStaColl );
+      if( !dag ) dag = t_Home::_dag_of( nInpColl, pInpColl );
+      if( !dag && pCst ) dag = t_Home::_dag_of( nCst, pCst );
+      _attach( dag, pOCFESLV, policy );
+      _name = name;
+      FFVar** ppRes = _insert_set( nStaColl, pStaColl, nInpColl, pInpColl, nCst, pCst );
 #ifdef CRONOS__FFOCFE_TRACE
       std::cerr << "FFOCFERES operation address: " << this << std::endl;
-      std::cerr << "OCFESLV address in DAG: " << _pOCFESLV << std::endl;
+      std::cerr << "OCFESLV address in DAG: " << _ptrObj << std::endl;
 #endif
       return ppRes;
     }
@@ -338,13 +372,6 @@ public:
 #endif
       return *(_set( nStaColl, pStaColl, nInpColl, pInpColl, nCst, pCst, pOCFESLV, policy, name )[iDep]);
     }
-
-  //! @brief The solver of the operation: the copy that the operation holds (COPY) or the solver given
-  OCFESLV* pSolver
-    ()
-    const
-    { //std::cerr << "OCFESLV address retreived: " << _pOCFESLV << std::endl;
-      return _pOCFESLV; }
 
   // Evaluation overloads
   virtual void feval
@@ -429,7 +456,7 @@ public:
     const
     { std::ostringstream oss;
       if( !_name.empty() )  oss << _name;
-      else                  oss << _pOCFESLV;
+      else                  oss << _ptrObj;
       return "OCFE_RES[" + oss.str() + "]"; }
 
   //! @brief Return whether or not operation is commutative
@@ -447,9 +474,35 @@ public:
 class FFGradOCFERES
 : public FFBaseOCFE
 {
+  friend class FFOCFERES;               // its Jacobian operation, on the home of the operation it differentiates
 
 protected:
 
+  //! @brief Insert the operation on the operands, once this handle has the home of its solver
+  FFVar** _insert_set
+    ( size_t const nStaColl, FFVar const* pStaColl,
+      size_t const nInpColl, FFVar const* pInpColl,
+      size_t const nCst,     FFVar const* pCst )
+    {
+      _nCst       = nCst;
+      _nStaColl   = nStaColl;
+      _nInpColl   = nInpColl;
+      _nEqnColl   = _ptrObj->n_colloc_eqn();
+      _nFctColl   = _ptrObj->n_colloc_fct();
+      _nnzEqnColl = _ptrObj->n_colloc_eqn_nnz();
+      _nnzFctColl = _ptrObj->n_colloc_fct_nnz();
+      owndata = false;
+      size_t const nDep = _nnzEqnColl + _nnzFctColl;
+      return insert_external_operation( *this, nDep,
+                                        nStaColl, pStaColl,
+                                        nInpColl, pInpColl,
+                                        nCst,     pCst );
+    }
+
+  //! @brief Set the operation on the solver @p pOCFESLV: the home of the solver in the DAG of the operands is made on
+  //! its first insertion there -- with a copy (@p policy > 0), the solver itself (0), or the solver itself, deleted
+  //! with the home (< 0) -- and found again afterwards (mc::FFHOME::_attach): under COPY by the stamp of the solver
+  //! (OCFESLV::uid), otherwise by its address.
   FFVar** _set
     ( size_t const nStaColl, FFVar const* pStaColl,
       size_t const nInpColl, FFVar const* pInpColl, 
@@ -462,38 +515,29 @@ protected:
            && nInpColl == pOCFESLV->n_colloc_inp() 
            && ( !pCst || nCst == pOCFESLV->var_constant().size() ) );
 #endif
-      if( _ownOCFESLV && _pOCFESLV )
-        delete _pOCFESLV;
-      _ownOCFESLV = ( policy>0? true: false ); //copy;
-      _pOCFESLV   = pOCFESLV;
-      _nCst       = nCst;
-      _nStaColl   = nStaColl;
-      _nInpColl   = nInpColl;
-      _nEqnColl   = pOCFESLV->n_colloc_eqn();
-      _nFctColl   = pOCFESLV->n_colloc_fct();
-      _nnzEqnColl = pOCFESLV->n_colloc_eqn_nnz();
-      _nnzFctColl = pOCFESLV->n_colloc_fct_nnz();
-      _name     = name;
-
-      data    = pOCFESLV;
-      owndata = false;
-      size_t const nDep = _nnzEqnColl + _nnzFctColl;
-      FFVar** ppRes = insert_external_operation( *this, nDep,
-                                                 nStaColl, pStaColl,
-                                                 nInpColl, pInpColl,
-                                                 nCst,     pCst );
-
-      _ownOCFESLV = false;
-      FFOp* pOp = (*ppRes)->opdef().first;
-      if( policy > 0 )
-        _pOCFESLV = dynamic_cast<FFGradOCFERES*>(pOp)->_pOCFESLV; // set pointer to DAG copy
-      //else if( policy < 0 )
-      //  dynamic_cast<FFGradOCFERES*>(pOp)->_ownOCFESLV = true;   // transfer ownership
+      FFBase* dag = t_Home::_dag_of( nStaColl, pStaColl );
+      if( !dag ) dag = t_Home::_dag_of( nInpColl, pInpColl );
+      if( !dag && pCst ) dag = t_Home::_dag_of( nCst, pCst );
+      _attach( dag, pOCFESLV, policy );
+      _name = name;
+      FFVar** ppRes = _insert_set( nStaColl, pStaColl, nInpColl, pInpColl, nCst, pCst );
 #ifdef CRONOS__FFOCFE_TRACE
       std::cerr << "FFGradOCFERES operation address: " << this << std::endl;
-      std::cerr << "OCFESLV address in DAG: " << _pOCFESLV << std::endl;
+      std::cerr << "OCFESLV address in DAG: " << _ptrObj << std::endl;
 #endif
       return ppRes;
+    }
+
+  //! @brief Set the Jacobian of the operation @p parent on the same operands: it shares the home of its solver in the
+  //! DAG (mc::FFHOME::_join) -- the same solver, the same options.
+  FFVar** _set
+    ( size_t const nStaColl, FFVar const* pStaColl,
+      size_t const nInpColl, FFVar const* pInpColl,
+      size_t const nCst,     FFVar const* pCst,
+      FFBaseOCFE const& parent )
+    {
+      _join_named( parent );
+      return _insert_set( nStaColl, pStaColl, nInpColl, pInpColl, nCst, pCst );
     }
 
 public:
@@ -564,13 +608,6 @@ public:
       return *(_set( nStaColl, pStaColl, nInpColl, pInpColl, nCst, pCst, pOCFESLV, policy, name )[iDep]);
     }
 
-  //! @brief The solver of the operation: the copy that the operation holds (COPY) or the solver given
-  OCFESLV* pSolver
-    ()
-    const
-    { //std::cerr << "OCFESLV address retreived: " << _pOCFESLV << std::endl;
-      return _pOCFESLV; }
-
   // Evaluation overloads
   virtual void feval
     ( std::type_info const& idU, unsigned const nRes, void* vRes, unsigned const nVar,
@@ -623,7 +660,7 @@ public:
     const
     { std::ostringstream oss;
       if( !_name.empty() )  oss << _name;
-      else                  oss << _pOCFESLV;
+      else                  oss << _ptrObj;
       return "Grad_OCFE_RES[" + oss.str() + "]"; }
 
   //! @brief Return whether or not operation is commutative
@@ -643,21 +680,14 @@ const
 #ifdef CRONOS__FFOCFE_TRACE
   std::cout << "FFOCFERES::eval: FFVar\n";
   std::cerr << "IPDAEColl operation address: " << this << std::endl;
-  std::cerr << "OCFESLV address in DAG: " << _pOCFESLV << std::endl;
+  std::cerr << "OCFESLV address in DAG: " << _ptrObj << std::endl;
 #endif
 #ifdef CRONOS__FFOCFE_CHECK
-  assert( _pOCFESLV && nRes == _nEqnColl+_nFctColl && nVar == _nStaColl+_nInpColl+_nCst );
+  assert( _ptrObj && nRes == _nEqnColl+_nFctColl && nVar == _nStaColl+_nInpColl+_nCst );
 #endif
 
-  FFVar** ppRes = nullptr;
-  if( _into_other_dag( nVar, vVar ) ){
-    auto op = *this;                  // shares the solver ...
-    op._ownOCFESLV = true;            // ... so that the INSERTED copy deep-copies it (FFBaseOCFE copy constructor)
-    ppRes = insert_external_operation( op, nRes, _nStaColl, vVar, _nInpColl, vVar+_nStaColl, _nCst, vVar+_nStaColl+_nInpColl );
-    op._ownOCFESLV = false;           // the temporary must not delete the shared solver
-  }
-  else
-    ppRes = insert_external_operation( *this, nRes, _nStaColl, vVar, _nInpColl, vVar+_nStaColl, _nCst, vVar+_nStaColl+_nInpColl );
+  auto const op = _in_dag_of( *this, nVar, vVar );   // in this DAG, or with the home of the solver in another
+  FFVar** ppRes = op.insert_external_operation( op, nRes, _nStaColl, vVar, _nInpColl, vVar+_nStaColl, _nCst, vVar+_nStaColl+_nInpColl );
   for( unsigned j=0; j<nRes; ++j )
     vRes[j] = *(ppRes[j]);
 }
@@ -672,11 +702,11 @@ const
   std::cout << "FFOCFERES::eval: FFDep\n";
 #endif
 #ifdef CRONOS__FFOCFERES_CHECK
-  assert( _pOCFESLV && nRes == _nEqnColl+_nFctColl && nVar == _nStaColl+_nInpColl+_nCst );
+  assert( _ptrObj && nRes == _nEqnColl+_nFctColl && nVar == _nStaColl+_nInpColl+_nCst );
 #endif
 
   std::vector<double> vCst( _nCst, 0. );
-  if( !_pOCFESLV->eval( vRes, vRes+_nEqnColl, vVar, vVar+_nStaColl,
+  if( !_ptrObj->eval( vRes, vRes+_nEqnColl, vVar, vVar+_nStaColl,
                       _nCst ? vCst.data() : nullptr ) )
     throw std::runtime_error( "FFOCFERES::eval FFDep ** Failure\n" );
 }
@@ -691,7 +721,7 @@ const
   std::cout << "FFOCFERES::eval: SLiftVar\n";
 #endif
 #ifdef CRONOS__FFOCFERES_CHECK
-  assert( _pOCFESLV && nRes == _nEqnColl+_nFctColl && nVar == _nStaColl+_nInpColl+_nCst );
+  assert( _ptrObj && nRes == _nEqnColl+_nFctColl && nVar == _nStaColl+_nInpColl+_nCst );
 #endif
 
   vVar->env()->lift( nRes, vRes, nVar, vVar );
@@ -707,7 +737,7 @@ const
   std::cout << "FFOCFERES::eval: FFExpr\n";
 #endif
 #ifdef CRONOS__FFOCFERES_CHECK
-  assert( _pOCFESLV && nRes == _nEqnColl+_nFctColl && nVar == _nStaColl+_nInpColl+_nCst );
+  assert( _ptrObj && nRes == _nEqnColl+_nFctColl && nVar == _nStaColl+_nInpColl+_nCst );
 #endif
 
   switch( FFExpr::options.LANG ){
@@ -730,14 +760,14 @@ FFOCFERES::eval
 const
 {
 #ifdef CRONOS__FFOCFERES_TRACE
-  std::cerr << "FFOCFERES::eval: double w/ OCFESLV address " << _pOCFESLV << std::endl;
+  std::cerr << "FFOCFERES::eval: double w/ OCFESLV address " << _ptrObj << std::endl;
   for( unsigned i=0; i<nVar; ++i ) std::cout << "vVar[" << i << "] = " << vVar[i] << std::endl;
 #endif
 #ifdef CRONOS__FFOCFERES_CHECK
-  assert( _pOCFESLV && nRes == _nEqnColl+_nFctColl && nVar == _nStaColl+_nInpColl+_nCst );
+  assert( _ptrObj && nRes == _nEqnColl+_nFctColl && nVar == _nStaColl+_nInpColl+_nCst );
 #endif
 
-  if( !_pOCFESLV->eval( vRes, vRes+_nEqnColl, vVar, vVar+_nStaColl, vVar+_nStaColl+_nInpColl ) )
+  if( !_ptrObj->eval( vRes, vRes+_nEqnColl, vVar, vVar+_nStaColl, vVar+_nStaColl+_nInpColl ) )
     throw std::runtime_error( "FFOCFERES::eval double ** Failure\n" );
 }
 
@@ -752,7 +782,7 @@ const
   std::cout << "FFOCFERES::eval: FADType<double> via OCFESLV::eval/deriv<double>\n";
 #endif
 #ifdef CRONOS__FFOCFERES_CHECK
-  assert( _pOCFESLV && nRes == _nEqnColl+_nFctColl && nVar == _nStaColl+_nInpColl+_nCst );
+  assert( _ptrObj && nRes == _nEqnColl+_nFctColl && nVar == _nStaColl+_nInpColl+_nCst );
 #endif
 
   (void)mVar;
@@ -775,7 +805,7 @@ const
   if( !dependent ) return;
 
   std::vector<size_t> nnz( nRes, 0 );
-  if( !_pOCFESLV->deriv( nnz.data(), nullptr ) )
+  if( !_ptrObj->deriv( nnz.data(), nullptr ) )
     throw std::runtime_error( "FFOCFERES::eval FADType<double> ** Failure retrieving sparsity counts\n" );
 
   std::vector< std::vector<size_t> > col_store( nRes );
@@ -784,12 +814,12 @@ const
     col_store[irow].resize( nnz[irow] );
     col_ptr[irow] = col_store[irow].empty()? nullptr: col_store[irow].data();
   }
-  if( !_pOCFESLV->deriv( nnz.data(), col_ptr.data() ) )
+  if( !_ptrObj->deriv( nnz.data(), col_ptr.data() ) )
     throw std::runtime_error( "FFOCFERES::eval FADType<double> ** Failure retrieving sparsity columns\n" );
 
   std::vector<double> gradEqn( _nnzEqnColl, 0. );
   std::vector<double> gradFct( _nnzFctColl, 0. );
-  if( !_pOCFESLV->deriv( gradEqn.empty()? nullptr: gradEqn.data(),
+  if( !_ptrObj->deriv( gradEqn.empty()? nullptr: gradEqn.data(),
                        gradFct.empty()? nullptr: gradFct.data(),
                        vVarVal.data(),
                        _nInpColl? vVarVal.data()+_nStaColl: nullptr,
@@ -835,7 +865,7 @@ const
   std::cout << "FFOCFERES::eval: BADType<double> via OCFESLV::eval/deriv<double>\n";
 #endif
 #ifdef CRONOS__FFOCFERES_CHECK
-  assert( _pOCFESLV && nRes == _nEqnColl+_nFctColl && nVar == _nStaColl+_nInpColl+_nCst );
+  assert( _ptrObj && nRes == _nEqnColl+_nFctColl && nVar == _nStaColl+_nInpColl+_nCst );
 #endif
 
   (void)mVar;
@@ -846,7 +876,7 @@ const
   eval( nRes, vResVal.data(), nVar, vVarVal.data(), nullptr );
 
   std::vector<size_t> nnz( nRes, 0 );
-  if( !_pOCFESLV->deriv( nnz.data(), nullptr ) )
+  if( !_ptrObj->deriv( nnz.data(), nullptr ) )
     throw std::runtime_error( "FFOCFERES::eval BADType<double> ** Failure retrieving sparsity counts\n" );
 
   std::vector< std::vector<size_t> > col_store( nRes );
@@ -855,12 +885,12 @@ const
     col_store[irow].resize( nnz[irow] );
     col_ptr[irow] = col_store[irow].empty()? nullptr: col_store[irow].data();
   }
-  if( !_pOCFESLV->deriv( nnz.data(), col_ptr.data() ) )
+  if( !_ptrObj->deriv( nnz.data(), col_ptr.data() ) )
     throw std::runtime_error( "FFOCFERES::eval BADType<double> ** Failure retrieving sparsity columns\n" );
 
   std::vector<double> gradEqn( _nnzEqnColl, 0. );
   std::vector<double> gradFct( _nnzFctColl, 0. );
-  if( !_pOCFESLV->deriv( gradEqn.empty()? nullptr: gradEqn.data(),
+  if( !_ptrObj->deriv( gradEqn.empty()? nullptr: gradEqn.data(),
                        gradFct.empty()? nullptr: gradFct.data(),
                        vVarVal.data(),
                        _nInpColl? vVarVal.data()+_nStaColl: nullptr,
@@ -894,7 +924,7 @@ const
   std::cout << "FFOCFERES::eval: FADType<FFVar> via FFGradOCFERES\n";
 #endif
 #ifdef CRONOS__FFOCFERES_CHECK
-  assert( _pOCFESLV && nRes == _nEqnColl+_nFctColl && nVar == _nStaColl+_nInpColl+_nCst );
+  assert( _ptrObj && nRes == _nEqnColl+_nFctColl && nVar == _nStaColl+_nInpColl+_nCst );
 #endif
 
   (void)mVar;
@@ -907,7 +937,7 @@ const
                                                 _nCst,     vVarVal.data()+_nStaColl+_nInpColl );
 
   std::vector<size_t> nnz( nRes, 0 );
-  if( !_pOCFESLV->deriv( nnz.data(), nullptr ) )
+  if( !_ptrObj->deriv( nnz.data(), nullptr ) )
     throw std::runtime_error( "FFOCFERES::eval FADType<FFVar> ** Failure retrieving sparsity counts\n" );
 
   std::vector< std::vector<size_t> > col_store( nRes );
@@ -916,16 +946,15 @@ const
     col_store[irow].resize( nnz[irow] );
     col_ptr[irow] = col_store[irow].empty()? nullptr: col_store[irow].data();
   }
-  if( !_pOCFESLV->deriv( nnz.data(), col_ptr.data() ) )
+  if( !_ptrObj->deriv( nnz.data(), col_ptr.data() ) )
     throw std::runtime_error( "FFOCFERES::eval FADType<FFVar> ** Failure retrieving sparsity columns\n" );
 
+  // the Jacobian operation shares the home of this one: the same solver in the DAG, the same options
   FFGradOCFERES ResDer;
-  int const gradPolicy = _ownOCFESLV ? FFGradOCFERES::COPY
-                                  : FFGradOCFERES::SHALLOW;
-  FFVar** vResDer = ResDer( _nStaColl, vVarVal.data(),
-                            _nInpColl, vVarVal.data()+_nStaColl,
-                            _nCst,     vVarVal.data()+_nStaColl+_nInpColl,
-                            _pOCFESLV, gradPolicy, _name );
+  FFVar** vResDer = ResDer._set( _nStaColl, vVarVal.data(),
+                                 _nInpColl, vVarVal.data()+_nStaColl,
+                                 _nCst,     vVarVal.data()+_nStaColl+_nInpColl,
+                                 *this );
 
   size_t iel = 0;
   for( unsigned irow=0; irow<nRes; ++irow ){
@@ -962,7 +991,7 @@ FFOCFERES::deriv
 const
 {
 #ifdef MC__FFDAGEXT_CHECK
-  assert( _pOCFESLV && nRes == _nEqnColl+_nFctColl && nVar == _nStaColl+_nInpColl+_nCst );
+  assert( _ptrObj && nRes == _nEqnColl+_nFctColl && nVar == _nStaColl+_nInpColl+_nCst );
 #endif
   std::vector<size_t> nnz( nRes, 0 );
   std::vector< std::vector<size_t> > col_store( nRes );
@@ -1000,7 +1029,7 @@ const
   std::cout << "FFDAGEXT::deriv (sparse)\n";
 #endif
 #ifdef MC__FFDAGEXT_CHECK
-  assert( _pOCFESLV && nRes == _nEqnColl+_nFctColl && nVar == _nStaColl+_nInpColl+_nCst );
+  assert( _ptrObj && nRes == _nEqnColl+_nFctColl && nVar == _nStaColl+_nInpColl+_nCst );
   assert( this->sparse && nnz && colnz );
 #endif
 
@@ -1008,13 +1037,13 @@ const
     // FFGraph sparse external differentiation expects this method to size the
     // per-output derivative arrays.  OCFESLV::deriv(nnz,colnz) only fills user-
     // allocated column arrays, so allocate missing row storage here.
-    if( !_pOCFESLV->deriv( nnz, nullptr ) )
+    if( !_ptrObj->deriv( nnz, nullptr ) )
       throw std::runtime_error( "FFOCFERES::deriv ** Failure retrieving sparsity counts\n" );
 
     if( colnz ){
       for( size_t irow=0; irow<_nEqnColl+_nFctColl; ++irow )
         if( !colnz[irow] ) colnz[irow] = new size_t[nnz[irow]];
-      if( !_pOCFESLV->deriv( nnz, colnz ) )
+      if( !_ptrObj->deriv( nnz, colnz ) )
         throw std::runtime_error( "FFOCFERES::deriv ** Failure retrieving sparsity columns\n" );
     }
 
@@ -1023,18 +1052,11 @@ const
     for( size_t irow=0; irow<_nEqnColl+_nFctColl; ++irow )
       if( !vDer[irow] ) vDer[irow] = new FFVar[nnz[irow]];
 
+    // The Jacobian operation shares the home of this one (mc::FFHOME): the same solver in the DAG, one per DAG --
+    // a DAG copied for another thread has its own home, so its operations never share a solver with another DAG's.
     FFGradOCFERES ResDer;
-    // Preserve the ownership policy of the primal collocation operation when
-    // creating the derivative external operation.  If the primal operation
-    // owns a private OCFESLV (COPY/TRANSFER), the FFGradOCFERES node must own
-    // its own private executable OCFESLV too; otherwise derivative-DAG copies
-    // remain shallow aliases of the source OCFESLV and parallel evaluation can
-    // race through OCFESLV's mutable workspaces.
-    int const gradPolicy = _ownOCFESLV ? FFGradOCFERES::COPY
-                                    : FFGradOCFERES::SHALLOW;
-    FFVar** vResDer = ResDer( _nStaColl, vVar, _nInpColl, vVar+_nStaColl,
-                              _nCst, vVar+_nStaColl+_nInpColl,
-                              _pOCFESLV, gradPolicy, _name );
+    FFVar** vResDer = ResDer._set( _nStaColl, vVar, _nInpColl, vVar+_nStaColl,
+                                   _nCst, vVar+_nStaColl+_nInpColl, *this );
 
     size_t iel = 0;
     for( size_t irow=0; irow<_nEqnColl+_nFctColl; ++irow )
@@ -1087,18 +1109,11 @@ const
   std::cout << "FFGradOCFERES::eval: FFVar\n";
 #endif
 #ifdef CRONOS__FFOCFERES_CHECK
-  assert( _pOCFESLV && nRes == _nnzEqnColl+ _nnzFctColl && nVar == _nStaColl+_nInpColl+_nCst );
+  assert( _ptrObj && nRes == _nnzEqnColl+ _nnzFctColl && nVar == _nStaColl+_nInpColl+_nCst );
 #endif
 
-  FFVar** ppRes = nullptr;
-  if( _into_other_dag( nVar, vVar ) ){
-    auto op = *this;                  // shares the solver ...
-    op._ownOCFESLV = true;            // ... so that the INSERTED copy deep-copies it (FFBaseOCFE copy constructor)
-    ppRes = insert_external_operation( op, nRes, _nStaColl, vVar, _nInpColl, vVar+_nStaColl, _nCst, vVar+_nStaColl+_nInpColl );
-    op._ownOCFESLV = false;           // the temporary must not delete the shared solver
-  }
-  else
-    ppRes = insert_external_operation( *this, nRes, _nStaColl, vVar, _nInpColl, vVar+_nStaColl, _nCst, vVar+_nStaColl+_nInpColl );
+  auto const op = _in_dag_of( *this, nVar, vVar );   // in this DAG, or with the home of the solver in another
+  FFVar** ppRes = op.insert_external_operation( op, nRes, _nStaColl, vVar, _nInpColl, vVar+_nStaColl, _nCst, vVar+_nStaColl+_nInpColl );
   for( unsigned j=0; j<nRes; ++j )
     vRes[j] = *(ppRes[j]);
 }
@@ -1113,7 +1128,7 @@ const
   std::cout << "FFGradOCFERES::eval: FFDep\n";
 #endif
 #ifdef CRONOS__FFOCFERES_CHECK
-  assert( _pOCFESLV && nRes == _nnzEqnColl+ _nnzFctColl && nVar == _nStaColl+_nInpColl+_nCst );
+  assert( _ptrObj && nRes == _nnzEqnColl+ _nnzFctColl && nVar == _nStaColl+_nInpColl+_nCst );
 #endif
 
   vRes[0] = 0;
@@ -1130,7 +1145,7 @@ FFGradOCFERES::eval
 const
 {
 #ifdef CRONOS__FFOCFE_CHECK
-  assert( _pOCFESLV && nRes == _nnzEqnColl+_nnzFctColl && nVar == _nStaColl+_nInpColl+_nCst );
+  assert( _ptrObj && nRes == _nnzEqnColl+_nnzFctColl && nVar == _nStaColl+_nInpColl+_nCst );
 #endif
   FFDep dep;
   for( unsigned i=0; i<nVar; ++i ) dep += vVar[i];
@@ -1148,7 +1163,7 @@ const
   std::cout << "FFGradOCFERES::eval: SLiftVar\n";
 #endif
 #ifdef CRONOS__FFOCFERES_CHECK
-  assert( _pOCFESLV && nRes == _nnzEqnColl+ _nnzFctColl && nVar == _nStaColl+_nInpColl+_nCst );
+  assert( _ptrObj && nRes == _nnzEqnColl+ _nnzFctColl && nVar == _nStaColl+_nInpColl+_nCst );
 #endif
 
   vVar->env()->lift( nRes, vRes, nVar, vVar );
@@ -1164,7 +1179,7 @@ const
   std::cout << "FFGradOCFERES::eval: FFExpr\n";
 #endif
 #ifdef CRONOS__FFOCFERES_CHECK
-  assert( _pOCFESLV && nRes == _nnzEqnColl+ _nnzFctColl && nVar == _nStaColl+_nInpColl+_nCst );
+  assert( _ptrObj && nRes == _nnzEqnColl+ _nnzFctColl && nVar == _nStaColl+_nInpColl+_nCst );
 #endif
 
   switch( FFExpr::options.LANG ){
@@ -1190,10 +1205,10 @@ const
   std::cout << "FFGradOCFERES::eval: double\n";
 #endif
 #ifdef CRONOS__FFOCFERES_CHECK
-  assert( _pOCFESLV && nRes == _nnzEqnColl+ _nnzFctColl && nVar == _nStaColl+_nInpColl+_nCst );
+  assert( _ptrObj && nRes == _nnzEqnColl+ _nnzFctColl && nVar == _nStaColl+_nInpColl+_nCst );
 #endif
 
-  if( !_pOCFESLV->deriv( vRes, vRes+_nnzEqnColl, vVar, vVar+_nStaColl, vVar+_nStaColl+_nInpColl ) )
+  if( !_ptrObj->deriv( vRes, vRes+_nnzEqnColl, vVar, vVar+_nStaColl, vVar+_nStaColl+_nInpColl ) )
     throw std::runtime_error( "FFGradOCFERES::eval double ** Failure\n" );
 }
 
@@ -1361,38 +1376,49 @@ protected:
   Layout    _L;
   std::vector<size_t> _layout_key() const override { return _layout_key_of( _L ); }
 
-  FFVar** _set
-    ( size_t const nIn, FFVar const* pIn, Layout const& L,
-      OCFESLV* pOCFESLV, int policy, std::string const& name )
+  //! @brief Insert the operation on the operands, once this handle has the home of its solver
+  FFVar** _insert_set
+    ( size_t const nIn, FFVar const* pIn, Layout const& L, std::string const& name )
     {
-      if( !pOCFESLV || nIn != L.nIn() || L.nCtrl != pOCFESLV->n_control_dof() )
+      if( nIn != L.nIn() || L.nCtrl != _ptrObj->n_control_dof() )
         throw std::runtime_error( "FFOCFESLV ** inconsistent operation layout\n" );
-      if( _ownOCFESLV && _pOCFESLV )
-        delete _pOCFESLV;
-      _ownOCFESLV   = ( policy>0? true: false ); //copy;
-      _pOCFESLV     = pOCFESLV;
       _nCst       = 0;
       _nStaColl   = 0;
-      _nInpColl   = pOCFESLV->n_colloc_inp();
-      _nEqnColl   = pOCFESLV->n_colloc_eqn();
-      _nFctColl   = pOCFESLV->n_colloc_fct();
+      _nInpColl   = _ptrObj->n_colloc_inp();
+      _nEqnColl   = _ptrObj->n_colloc_eqn();
+      _nFctColl   = _ptrObj->n_colloc_fct();
       _nnzEqnColl = 0;
       _nnzFctColl = 0;
       _nCtrl      = L.nCtrl;
       _L          = L;
       _name       = name;
-
-      data    = pOCFESLV;
       owndata = false;
-      FFVar** ppRes = insert_external_operation( *this, _nFctColl, nIn, pIn );
+      return insert_external_operation( *this, _nFctColl, nIn, pIn );
+    }
 
-      _ownOCFESLV = false;
-      FFOp* pOp = (*ppRes)->opdef().first;
-      if( policy > 0 )
-        _pOCFESLV = dynamic_cast<FFOCFESLV*>(pOp)->_pOCFESLV; // set pointer to DAG copy
-      else if( policy < 0 )
-        dynamic_cast<FFOCFESLV*>(pOp)->_ownOCFESLV = true;   // transfer ownership
-      return ppRes;
+  //! @brief Set the operation on the solver @p pOCFESLV: the home of the solver in the DAG of the operands is made on
+  //! its first insertion there -- with a copy (@p policy > 0), the solver itself (0), or the solver itself, deleted
+  //! with the home (< 0) -- and found again afterwards (mc::FFHOME::_attach): under COPY by the stamp of the solver
+  //! (OCFESLV::uid: its model and its registered controls), otherwise by its address.
+  FFVar** _set
+    ( size_t const nIn, FFVar const* pIn, Layout const& L,
+      OCFESLV* pOCFESLV, int policy, std::string const& name )
+    {
+      if( !pOCFESLV ) throw std::runtime_error( "FFOCFESLV ** Null pointer to OCFESLV\n" );
+      _attach( t_Home::_dag_of( nIn, pIn ), pOCFESLV, policy );
+      return _insert_set( nIn, pIn, L, name );
+    }
+
+  //! @brief Set the operation on @p pOCFESLV, a solver made from the solver of @p parent -- its forward-differentiated
+  //! model -- and deleted with its home: in the DAG of the parent, with its options, and keeping its home alive
+  //! (mc::FFHOME::_attach_derived).
+  FFVar** _set
+    ( size_t const nIn, FFVar const* pIn, Layout const& L,
+      FFBaseOCFE const& parent, OCFESLV* pOCFESLV, std::string const& name )
+    {
+      if( !pOCFESLV ) throw std::runtime_error( "FFOCFESLV ** Null pointer to OCFESLV\n" );
+      _attach_derived( parent, pOCFESLV );
+      return _insert_set( nIn, pIn, L, name );
     }
 
   //! @brief Bind the two maps, insert the op, and -- for COPY -- restore the caller's registry.
@@ -1403,7 +1429,7 @@ protected:
       std::vector<FFVar> saved;  Layout L;
       std::vector<FFVar> const vIn = _bind( vDiff, vRest, pOCFESLV, saved, L );
       FFVar** ppRes = _set( vIn.size(), vIn.data(), L, pOCFESLV, policy, name );
-      if( policy > 0 ){                                 // the op's copy keeps the registry
+      if( policy > 0 ){                                 // the DAG's copy keeps the registry
         pOCFESLV->clear_controls();
         for( auto const& u : saved ) pOCFESLV->register_control( u );
       }
@@ -1498,7 +1524,7 @@ public:
     const
     {
       if( i < _nCtrl ){
-        for( auto const& [u,spec] : _pOCFESLV->controls() )
+        for( auto const& [u,spec] : _ptrObj->controls() )
           if( i >= spec.offset && i < spec.offset + spec.ndof ) return { u, i - spec.offset };
       }
       else if( i < _nCtrl + _L.nRest() ){
@@ -1507,7 +1533,7 @@ public:
       }
       else{
         size_t const j = i - _nCtrl - _L.nRest();
-        if( j < _L.cstNdx.size() ) return { _pOCFESLV->var_constant()[ _L.cstNdx[j] ], 0 };
+        if( j < _L.cstNdx.size() ) return { _ptrObj->var_constant()[ _L.cstNdx[j] ], 0 };
       }
       throw std::runtime_error( "FFOCFESLV ** op input index out of range\n" );
     }
@@ -1517,12 +1543,6 @@ public:
     ()
     const
     { return _L.nIn(); }
-
-  //! @brief The solver of the operation: the copy that the operation holds (COPY) or the solver given
-  OCFESLV* pSolver
-    ()
-    const
-    { return _pOCFESLV; }
 
   //! @brief Number of reduced control DOFs (external-operation inputs)
   size_t n_control
@@ -1607,7 +1627,7 @@ public:
     const
     { std::ostringstream oss;
       if( !_name.empty() )  oss << _name;
-      else                  oss << _pOCFESLV;
+      else                  oss << _ptrObj;
       return "OCFE_SLV[" + oss.str() + "]"; }
 
   //! @brief Return whether or not operation is commutative
@@ -1640,40 +1660,25 @@ protected:
   Layout    _L;
   std::vector<size_t> _layout_key() const override { return _layout_key_of( _L ); }
 
+  //! @brief Set the reduced Jacobian of the operation @p parent on the same operands, with its layout @p L: it
+  //! shares the home of its solver in the DAG (mc::FFHOME::_join) -- the same solver, the same options.
   FFVar** _set
-    ( size_t const nIn, FFVar const* pIn, Layout const& L,
-      OCFESLV* pOCFESLV, int policy, std::string const& name )
+    ( size_t const nIn, FFVar const* pIn, Layout const& L, FFBaseOCFE const& parent )
     {
-      if( !pOCFESLV || nIn != L.nIn() ) throw std::runtime_error( "FFGradOCFESLV ** inconsistent operation layout\n" );
-      if( _ownOCFESLV && _pOCFESLV )
-        delete _pOCFESLV;
-      _ownOCFESLV   = ( policy>0? true: false ); //copy;
-      _pOCFESLV     = pOCFESLV;
+      if( nIn != L.nIn() ) throw std::runtime_error( "FFGradOCFESLV ** inconsistent operation layout\n" );
+      _join_named( parent );
       _nCst       = 0;
       _nStaColl   = 0;
-      _nInpColl   = pOCFESLV->n_colloc_inp();
-      _nEqnColl   = pOCFESLV->n_colloc_eqn();
-      _nFctColl   = pOCFESLV->n_colloc_fct();
+      _nInpColl   = _ptrObj->n_colloc_inp();
+      _nEqnColl   = _ptrObj->n_colloc_eqn();
+      _nFctColl   = _ptrObj->n_colloc_fct();
       _nnzEqnColl = 0;
       _nnzFctColl = 0;
       _nCtrl      = L.nCtrl;
       _L          = L;
-      _name       = name;
-
-      data    = pOCFESLV;
       owndata = false;
       size_t const nDep = _nFctColl * _nCtrl;   // dense reduced Jacobian, row-major
-      FFVar** ppRes = insert_external_operation( *this, nDep, nIn, pIn );
-
-      _ownOCFESLV = false;
-      FFOp* pOp = (*ppRes)->opdef().first;
-      if( policy > 0 )
-        _pOCFESLV = dynamic_cast<FFGradOCFESLV*>(pOp)->_pOCFESLV; // set pointer to DAG copy
-#ifdef CRONOS__FFOCFE_TRACE
-      std::cerr << "FFGradOCFESLV operation address: " << this << std::endl;
-      std::cerr << "OCFESLV address in DAG: " << _pOCFESLV << std::endl;
-#endif
-      return ppRes;
+      return insert_external_operation( *this, nDep, nIn, pIn );
     }
 
 public:
@@ -1756,7 +1761,7 @@ public:
     const
     { std::ostringstream oss;
       if( !_name.empty() )  oss << _name;
-      else                  oss << _pOCFESLV;
+      else                  oss << _ptrObj;
       return "Grad_OCFE_SLV[" + oss.str() + "]"; }
 
   //! @brief Return whether or not operation is commutative
@@ -1804,19 +1809,12 @@ const
   std::cout << "FFOCFESLV::eval: FFVar\n";
 #endif
 #ifdef CRONOS__FFOCFE_CHECK
-  assert( _pOCFESLV && nRes == _nFctColl && nVar == _L.nIn() );
+  assert( _ptrObj && nRes == _nFctColl && nVar == _L.nIn() );
 #endif
   (void)mVar;
 
-  FFVar** ppRes = nullptr;
-  if( _into_other_dag( nVar, vVar ) ){
-    auto op = *this;                  // shares the solver ...
-    op._ownOCFESLV = true;            // ... so that the INSERTED copy deep-copies it (FFBaseOCFE copy constructor)
-    ppRes = insert_external_operation( op, nRes, nVar, vVar );
-    op._ownOCFESLV = false;           // the temporary must not delete the shared solver
-  }
-  else
-    ppRes = insert_external_operation( *this, nRes, nVar, vVar );
+  auto const op = _in_dag_of( *this, nVar, vVar );   // in this DAG, or with the home of the solver in another
+  FFVar** ppRes = op.insert_external_operation( op, nRes, nVar, vVar );
   for( unsigned j=0; j<nRes; ++j )
     vRes[j] = *(ppRes[j]);
 }
@@ -1828,13 +1826,13 @@ FFOCFESLV::eval
 const
 {
 #ifdef CRONOS__FFOCFE_CHECK
-  assert( _pOCFESLV && nRes == _nFctColl && nVar == _L.nIn() );
+  assert( _ptrObj && nRes == _nFctColl && nVar == _L.nIn() );
 #endif
   (void)mVar;
 
   // Declare dependency from the structural reduced pattern: output f depends only on the control
   // DOFs P[f][j] (dense for a coupled monolithic block / marching; sparse when decomposable).
-  std::vector<std::vector<bool>> const& P = _pOCFESLV->reduced_dependency_pattern();
+  std::vector<std::vector<bool>> const& P = _ptrObj->reduced_dependency_pattern();
   for( unsigned j=0; j<nRes; ++j ){
     FFDep dep;
     bool any = false;
@@ -1852,7 +1850,7 @@ FFOCFESLV::eval
 const
 {
 #ifdef CRONOS__FFOCFE_CHECK
-  assert( _pOCFESLV && nRes == _nFctColl && nVar == _L.nIn() );
+  assert( _ptrObj && nRes == _nFctColl && nVar == _L.nIn() );
 #endif
   (void)mVar;
 
@@ -1866,7 +1864,7 @@ FFOCFESLV::eval
 const
 {
 #ifdef CRONOS__FFOCFE_CHECK
-  assert( _pOCFESLV && nRes == _nFctColl && nVar == _L.nIn() );
+  assert( _ptrObj && nRes == _nFctColl && nVar == _L.nIn() );
 #endif
   (void)mVar;
 
@@ -1890,26 +1888,26 @@ FFOCFESLV::eval
 const
 {
 #ifdef CRONOS__FFOCFE_TRACE
-  std::cerr << "FFOCFESLV::eval: double w/ OCFESLV address " << _pOCFESLV << std::endl;
+  std::cerr << "FFOCFESLV::eval: double w/ OCFESLV address " << _ptrObj << std::endl;
 #endif
 #ifdef CRONOS__FFOCFE_CHECK
-  assert( _pOCFESLV && nRes == _nFctColl && nVar == _L.nIn() );
+  assert( _ptrObj && nRes == _nFctColl && nVar == _L.nIn() );
 #endif
   (void)mVar;
 
   // Reduced input -> output map, value only: decode controls into the nominal input
   // vector, solve the state system internally (marching or monolithic), read functions.
-  _check_controls( _pOCFESLV, _L );
+  _check_controls( _ptrObj, _L );
   std::vector<double> xv, inp, cst;
-  _assemble( _pOCFESLV, _L, vVar, xv, inp, cst );   // states from init; inputs from the two maps
+  _assemble( _ptrObj, _L, vVar, xv, inp, cst );   // states from init; inputs from the two maps
 
-  OCFESLV::SolveReport const rep = _pOCFESLV->solve( xv.data(), inp.data(), cst.empty()? nullptr: cst.data() );
+  OCFESLV::SolveReport const rep = _ptrObj->solve( xv.data(), inp.data(), cst.empty()? nullptr: cst.data() );
   if( !rep.converged )
     throw std::runtime_error( "FFOCFESLV::eval double ** internal solve did not converge\n" );
 
   // solve() populates val_functions() for both marching (per-window accumulation) and
   // monolithic (function eval at the converged state).
-  std::vector<double> const& F = _pOCFESLV->val_functions();
+  std::vector<double> const& F = _ptrObj->val_functions();
   if( F.size() < nRes )
     throw std::runtime_error( "FFOCFESLV::eval double ** function count mismatch\n" );
   for( unsigned j=0; j<nRes; ++j ) vRes[j] = F[j];
@@ -1925,7 +1923,7 @@ const
   std::cout << "FFOCFESLV::eval: FADType<double> via forward sensitivity (march or monolithic)\n";
 #endif
 #ifdef CRONOS__FFOCFE_CHECK
-  assert( _pOCFESLV && nRes == _nFctColl && nVar == _L.nIn() );
+  assert( _ptrObj && nRes == _nFctColl && nVar == _L.nIn() );
 #endif
   (void)mVar;
 
@@ -1934,11 +1932,11 @@ const
   std::vector<double> p( nVar );
   for( unsigned i=0; i<nVar; ++i ) p[i] = vVar[i].val();
   std::vector<double> Jflat;
-  if( !_reduced_jacobian( _pOCFESLV, _L, p.data(), nRes,
+  if( !_reduced_jacobian( _ptrObj, _L, p.data(), nRes,
                                      options.GRADIENT, options.NP2NF, Jflat ) )
     throw std::runtime_error( "FFOCFESLV::eval FADType<double> ** reduced-Jacobian solve failed\n" );
 
-  std::vector<double> F = _pOCFESLV->sens_functions();
+  std::vector<double> F = _ptrObj->sens_functions();
   if( F.size() < nRes )
     throw std::runtime_error( "FFOCFESLV::eval FADType<double> ** function count mismatch\n" );
   for( unsigned k=0; k<nRes; ++k ) vRes[k] = F[k];   // sets value, resets derivatives
@@ -1982,7 +1980,7 @@ const
   std::cout << "FFOCFESLV::eval: BADType<double> via adjoint (reverse) march\n";
 #endif
 #ifdef CRONOS__FFOCFE_CHECK
-  assert( _pOCFESLV && nRes == _nFctColl && nVar == _L.nIn() );
+  assert( _ptrObj && nRes == _nFctColl && nVar == _L.nIn() );
 #endif
   (void)mVar;
 
@@ -1991,10 +1989,10 @@ const
   std::vector<double> p( nVar );
   for( unsigned i=0; i<nVar; ++i ) p[i] = vVar[i].val();
   std::vector<double> Jflat;
-  if( !_reduced_jacobian( _pOCFESLV, _L, p.data(), nRes,
+  if( !_reduced_jacobian( _ptrObj, _L, p.data(), nRes,
                                      FFBaseOCFE::ADJOINT, options.NP2NF, Jflat ) )
     throw std::runtime_error( "FFOCFESLV::eval BADType<double> ** adjoint solve failed\n" );
-  std::vector<double> Fval = _pOCFESLV->sens_functions();
+  std::vector<double> Fval = _ptrObj->sens_functions();
   if( Fval.size() < nRes )
     throw std::runtime_error( "FFOCFESLV::eval BADType<double> ** function count mismatch\n" );
 
@@ -2020,7 +2018,7 @@ const
   std::cout << "FFOCFESLV::eval: FADType<FFVar> via FFGradOCFESLV\n";
 #endif
 #ifdef CRONOS__FFOCFE_CHECK
-  assert( _pOCFESLV && nRes == _nFctColl && nVar == _L.nIn() );
+  assert( _ptrObj && nRes == _nFctColl && nVar == _L.nIn() );
 #endif
   (void)mVar;
 
@@ -2031,10 +2029,8 @@ const
   FFVar** vResVal = insert_external_operation( *this, nRes, nVar, vVarVal.data() );
 
   // Dense reduced Jacobian subgraph (row-major, n_colloc_fct x n_control_dof).
-  FFGradOCFESLV ResDer;
-  int const gradPolicy = _ownOCFESLV ? FFGradOCFESLV::COPY
-                                   : FFGradOCFESLV::SHALLOW;
-  FFVar** vResDer = ResDer._set( nVar, vVarVal.data(), _L, _pOCFESLV, gradPolicy, _name );
+  FFGradOCFESLV ResDer;                               // on the home of this operation: the same solver
+  FFVar** vResDer = ResDer._set( nVar, vVarVal.data(), _L, *this );
 
   for( unsigned irow=0; irow<nRes; ++irow ){
     vRes[irow] = *vResVal[irow];
@@ -2066,7 +2062,7 @@ FFOCFESLV::deriv
 const
 {
 #ifdef CRONOS__FFOCFE_CHECK
-  assert( _pOCFESLV && nRes == _nFctColl && nVar == _L.nIn() );
+  assert( _ptrObj && nRes == _nFctColl && nVar == _L.nIn() );
 #endif
   (void)vRes;
 
@@ -2104,7 +2100,7 @@ FFOCFESLV::deriv
 const
 {
 #ifdef CRONOS__FFOCFE_CHECK
-  assert( _pOCFESLV && nRes == _nFctColl && nVar == _L.nIn() && this->sparse && nnz );
+  assert( _ptrObj && nRes == _nFctColl && nVar == _L.nIn() && this->sparse && nnz );
 #endif
   (void)vRes;
 
@@ -2126,7 +2122,7 @@ const
     std::vector<std::pair<FFVar,size_t>> dirs;
     for( unsigned i : cols ) dirs.push_back( _op_input_direction( i ) );
     std::string err;
-    OCFESLV* P = _pOCFESLV->fdiff( dirs, err );
+    OCFESLV* P = _ptrObj->fdiff( dirs, err );
     if( !P ) throw std::runtime_error( "FFOCFESLV::deriv ** SYMDIFF: " + err + "\n" );
     if( !P->setup() ){ delete P; throw std::runtime_error( "FFOCFESLV::deriv ** SYMDIFF: the differentiated model failed to set up\n" ); }
     for( auto const& u : _L.ctrlRec ) P->register_control( u );
@@ -2134,7 +2130,7 @@ const
     for( auto const& [u,spec] : P->controls() ) LP.ctrlRec.push_back( u );
     if( P->n_control_dof() != _L.nCtrl ){ delete P; throw std::runtime_error( "FFOCFESLV::deriv ** SYMDIFF: control layout mismatch\n" ); }
     FFOCFESLV ResDer;
-    FFVar** ppRes = ResDer._set( nVar, vVar, LP, P, TRANSFER, _name + "_fdiff" );   // the product owns P
+    FFVar** ppRes = ResDer._set( nVar, vVar, LP, *this, P, _name + "_fdiff" );      // a home derived from this one's owns P
     for( unsigned irow=0; irow<nRes; ++irow ){
       if( !vDer[irow] ) vDer[irow] = new FFVar[ nd ];
       for( size_t kk=0; kk<nd; ++kk ) vDer[irow][kk] = *ppRes[ kk*nRes + irow ];
@@ -2158,11 +2154,9 @@ const
   for( unsigned irow=0; irow<nRes; ++irow )
     if( !vDer[irow] ) vDer[irow] = new FFVar[_nCtrl];
 
-  // Preserve the ownership policy of the primal operation (see FFGradOCFERES).
+  // The Jacobian operation shares the home of this one: the same solver in the DAG (see FFGradOCFERES).
   FFGradOCFESLV ResDer;
-  int const gradPolicy = _ownOCFESLV ? FFGradOCFESLV::COPY
-                                   : FFGradOCFESLV::SHALLOW;
-  FFVar** vResDer = ResDer._set( nVar, vVar, _L, _pOCFESLV, gradPolicy, _name );
+  FFVar** vResDer = ResDer._set( nVar, vVar, _L, *this );
 
   size_t iel = 0;
   for( unsigned irow=0; irow<nRes; ++irow )
@@ -2182,13 +2176,13 @@ const
   std::cout << "FFGradOCFESLV::eval: double (dense reduced Jacobian, mode=" << options.GRADIENT << ")\n";
 #endif
 #ifdef CRONOS__FFOCFE_CHECK
-  assert( _pOCFESLV && nRes == _nFctColl*_nCtrl && nVar == _L.nIn() );
+  assert( _ptrObj && nRes == _nFctColl*_nCtrl && nVar == _L.nIn() );
 #endif
   (void)nRes; (void)mVar;
 
   // Dense reduced Jacobian dF/dp (row-major), forward or adjoint per options.GRADIENT.
   std::vector<double> Jflat;
-  if( !_reduced_jacobian( _pOCFESLV, _L, vVar, _nFctColl,
+  if( !_reduced_jacobian( _ptrObj, _L, vVar, _nFctColl,
                                      options.GRADIENT, options.NP2NF, Jflat ) )
     throw std::runtime_error( "FFGradOCFESLV::eval double ** reduced-Jacobian march failed\n" );
   for( unsigned e=0; e<_nFctColl*_nCtrl; ++e ) vRes[e] = Jflat[e];
@@ -2201,19 +2195,12 @@ FFGradOCFESLV::eval
 const
 {
 #ifdef CRONOS__FFOCFE_CHECK
-  assert( _pOCFESLV && nRes == _nFctColl*_nCtrl && nVar == _L.nIn() );
+  assert( _ptrObj && nRes == _nFctColl*_nCtrl && nVar == _L.nIn() );
 #endif
   (void)mVar;
 
-  FFVar** ppRes = nullptr;
-  if( _into_other_dag( nVar, vVar ) ){
-    auto op = *this;                  // shares the solver ...
-    op._ownOCFESLV = true;            // ... so that the INSERTED copy deep-copies it (FFBaseOCFE copy constructor)
-    ppRes = insert_external_operation( op, nRes, nVar, vVar );
-    op._ownOCFESLV = false;           // the temporary must not delete the shared solver
-  }
-  else
-    ppRes = insert_external_operation( *this, nRes, nVar, vVar );
+  auto const op = _in_dag_of( *this, nVar, vVar );   // in this DAG, or with the home of the solver in another
+  FFVar** ppRes = op.insert_external_operation( op, nRes, nVar, vVar );
   for( unsigned j=0; j<nRes; ++j )
     vRes[j] = *(ppRes[j]);
 }
@@ -2225,7 +2212,7 @@ FFGradOCFESLV::eval
 const
 {
 #ifdef CRONOS__FFOCFE_CHECK
-  assert( _pOCFESLV && nRes == _nFctColl*_nCtrl && nVar == _L.nIn() );
+  assert( _ptrObj && nRes == _nFctColl*_nCtrl && nVar == _L.nIn() );
 #endif
   (void)mVar;
 
@@ -2242,7 +2229,7 @@ FFGradOCFESLV::eval
 const
 {
 #ifdef CRONOS__FFOCFE_CHECK
-  assert( _pOCFESLV && nRes == _nFctColl*_nCtrl && nVar == _L.nIn() );
+  assert( _ptrObj && nRes == _nFctColl*_nCtrl && nVar == _L.nIn() );
 #endif
   (void)mVar;
 
@@ -2256,7 +2243,7 @@ FFGradOCFESLV::eval
 const
 {
 #ifdef CRONOS__FFOCFE_CHECK
-  assert( _pOCFESLV && nRes == _nFctColl*_nCtrl && nVar == _L.nIn() );
+  assert( _ptrObj && nRes == _nFctColl*_nCtrl && nVar == _L.nIn() );
 #endif
   (void)mVar;
 

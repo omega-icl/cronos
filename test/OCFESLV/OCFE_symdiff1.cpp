@@ -108,9 +108,9 @@ int main()
     std::vector<FFVar> F = op( { { a, {pa} }, { b, {pb} } }, { { c, {pc} }, { K, {pK} } }, &oc, FFOCFESLV::COPY );
     std::vector<FFVar> vX{ pa, pb, pc, pK }; std::vector<double> vXv{ A, B, C, Kv };
     auto run = [&]( std::vector<FFVar> const& sym ){
-      FFOCFESLV::options.SYMDIFF = sym;
+      op.options.SYMDIFF = sym;
       auto const dF = rdag.FAD( F, vX ); std::vector<double> d( dF.size() ); rdag.eval( dF, d, vX, vXv );
-      FFOCFESLV::options.SYMDIFF.clear(); return d; };                              // d[j*4 + col]
+      op.options.SYMDIFF.clear(); return d; };                              // d[j*4 + col]
     try{
       auto const dN = run( {} );
       double wn = 0., zn = 0.; for( size_t j=0;j<2;++j ){ for( size_t u=0;u<2;++u ) wn = std::max( wn, std::fabs( dN[j*4+u] - J[j][u] ) );
@@ -125,6 +125,42 @@ int main()
       double wa = 0.; for( size_t j=0;j<2;++j ) for( size_t u=0;u<4;++u ) wa = std::max( wa, std::fabs( dA[j*4+u] - J[j][u] ) );
       { std::ostringstream o; o << "SYMDIFF=all four: the full Jacobian, closed form (" << wa << ")"; check( wa < 1e-9, o.str() ); }
     } catch( std::exception& e ){ check( false, std::string( "FFOCFESLV SYMDIFF threw: " ) + e.what() ); }
+
+    // THE HOME OF THE SOLVER IN THE DAG (mc::FFHOME).  One solver per DAG for the operation and its reduced Jacobian;
+    // the options are those of an operation, not of the class: a second embedding of the same solver with another
+    // split of the maps (another home: its copy has other registered controls) is differentiated numerically while
+    // the first is differentiated symbolically, each by the options of its own handle, set AFTER the insertion; and a
+    // library that holds no handle reaches both with dag_options.
+    std::cout << "\n--- (4) the solver's home in the DAG: one solver for value and Jacobian, options per operation\n";
+    try{
+      check( op.pSolver() && op.pSolver() != &oc, "COPY: pSolver() is the DAG's copy, not the caller's solver" );
+      FFOCFESLV op2;
+      std::vector<FFVar> F2 = op2( { { a, {pa} }, { b, {pb} }, { c, {pc} } }, { { K, {pK} } }, &oc, FFOCFESLV::COPY );
+      check( op2.pSolver() != op.pSolver() && F2[0].id() != F[0].id(), "another split of the maps: another operation, on a copy of its own" );
+      FFOCFESLV op3;
+      std::vector<FFVar> F3 = op3( { { a, {pa} }, { b, {pb} } }, { { c, {pc} }, { K, {pK} } }, &oc, FFOCFESLV::COPY );
+      check( F3[0].id() == F[0].id() && op3.pSolver() == op.pSolver(), "a second handle on the same solver and maps: the same operation, the same copy" );
+      auto under = [&]( std::vector<FFVar> const& d, OCFESLV const*& grad ){ std::string ops;  grad = nullptr;
+        for( auto const* o : rdag.subgraph( d ).l_op ){
+          if( o->type < FFOp::EXTERN ) continue;
+          std::string const n = o->name();  ops += n.substr( 0, n.find('[') ) + " ";
+          if( auto const* g = dynamic_cast<FFGradOCFESLV const*>( o ) ) grad = g->pSolver(); }
+        return ops; };
+      OCFESLV const* g1 = nullptr, *g2 = nullptr;
+      op.options.SYMDIFF = { pa, pb };                                   // for op's operation only, after the insertion
+      auto const d1 = rdag.FAD( F, vX ), d2 = rdag.FAD( F2, vX );
+      std::string const o1 = under( d1, g1 ), o2 = under( d2, g2 );
+      check( o1.find( "Grad_" ) == std::string::npos && !o1.empty() && o2.find( "Grad_" ) != std::string::npos,
+             "options per operation: symbolic for one (" + o1 + "), numeric for the other (" + o2 + ")" );
+      check( g2 && g2 == op2.pSolver(), "the reduced Jacobian operation solves with the solver of the operation it differentiates" );
+      std::vector<double> v1( d1.size() ), v2( d2.size() );  rdag.eval( d1, v1, vX, vXv );  rdag.eval( d2, v2, vX, vXv );
+      double w1 = 0., w2 = 0.;
+      for( size_t j=0;j<2;++j ){ for( size_t u=0;u<2;++u ) w1 = std::max( w1, std::fabs( v1[j*4+u] - J[j][u] ) );
+                                 for( size_t u=0;u<3;++u ) w2 = std::max( w2, std::fabs( v2[j*4+u] - J[j][u] ) ); }
+      { std::ostringstream o; o << "both derivatives == closed form (" << w1 << ", " << w2 << ")"; check( w1 < 1e-9 && w2 < 1e-9, o.str() ); }
+      check( FFOCFESLV::dag_options( &rdag ).size() == 2, "dag_options: the two sets of options of the DAG, without a handle" );
+      op.options.SYMDIFF.clear();
+    } catch( std::exception& e ){ check( false, std::string( "home of the solver: threw: " ) + e.what() ); }
   }
   std::cout << "\n  test16_ff: " << npass << " passed, " << nfail << " failed -- " << (nfail? "FAILURES":"ALL PASS") << "\n";
   return nfail? 1: 0;

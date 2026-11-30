@@ -198,7 +198,7 @@ int main()
   check( IVP->solve_fsens( Pflat ) == mc::ODESLVS_CVODES::STATUS::NORMAL, "reference: solve_sensitivity" );
   auto const F0 = IVP->val_function();  auto const G0 = IVP->val_function_gradient();
   // The op's NUMERIC route chooses FSA or ASA by the legacy rule nPar <= NP2NF*nf: here 8 > 3*2, so ASA.
-  check( np > mc::FFODESLV::options.NP2NF * nf, "numeric route will use the ADJOINT (np=8 > NP2NF*nf=6)" );
+  check( np > mc::FFODESLV::Options().NP2NF * nf, "numeric route will use the ADJOINT (np=8 > NP2NF*nf=6)" );
   check( IVP->solve_asens( Pflat ) == mc::ODESLVS_CVODES::STATUS::NORMAL, "reference: solve_adjoint" );
   auto const GA = IVP->val_function_gradient();
   { double w = 0.; for( size_t i=0;i<np;++i ) for( size_t k=0;k<nf;++k ) w = std::max( w, rel( GA[i][k], G0[i][k] ) );
@@ -219,7 +219,7 @@ int main()
     double w = 0.; for( size_t k=0;k<nf;++k ) w = std::max( w, rel( Fv[k], F0[k] ) );
     std::ostringstream o; o << pn << ": value from the user's own variables == solve_state (worst rel " << w << ")"; check( w < 1e-8, o.str() );
     for( int sym : { 0, 1 } ){
-      mc::FFODESLV::options.SYMDIFF.clear();  if( sym ) mc::FFODESLV::options.SYMDIFF = vPar;
+      OpODE.options.SYMDIFF.clear();  if( sym ) OpODE.options.SYMDIFF = vPar;   // the options of the operation in the DAG
       try{
         auto const dF = NLP.FAD( F, vUser );                     // w.r.t. the USER's variables, in the user's order
         std::vector<double> dFv( dF.size() );  NLP.eval( dF, dFv, vUser, vUserVal );
@@ -231,7 +231,6 @@ int main()
         check( wd < 1e-6, od.str() );
       } catch( std::exception& e ){ check( false, std::string(pn) + ( sym? " symbolic": " numeric" ) + " threw: " + e.what() ); }
     }
-    mc::FFODESLV::options.SYMDIFF.clear();
   }
   delete IVP;
   std::cout << "\n  test11_ff: " << npass << " passed, " << nfail << " failed -- " << (nfail? "FAILURES":"ALL PASS") << "\n";

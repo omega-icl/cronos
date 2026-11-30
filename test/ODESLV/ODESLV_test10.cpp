@@ -164,7 +164,8 @@ int main()
   auto const F0 = IVP->val_function();  auto const G0 = IVP->val_function_gradient();
 
   // the DAG the ODE is embedded in: np variables, one per parameter of the IVP
-  auto embed = [&]( mc::FFGraph& NLP, std::vector<mc::FFVar>& P, mc::ODESLVS_CVODES* ivp, int policy ){
+  // (the handle OpODE stays with the caller: its options are those of the operation in the DAG, after the insertion too)
+  auto embed = [&]( mc::FFODESLV& OpODE, mc::FFGraph& NLP, std::vector<mc::FFVar>& P, mc::ODESLVS_CVODES* ivp, int policy ){
     P.assign( ivp->np(), mc::FFVar() );
     for( size_t i = 0; i < P.size(); ++i ) P[i].set( &NLP );
     // ONE-MAP form: every declared input, its DOFs taken from P through parameter_index -- so P stays in
@@ -174,7 +175,6 @@ int main()
       std::vector<mc::FFVar> d;  for( size_t i : ivp->parameter_index( w ) ) d.push_back( P[i] );
       m.emplace_back( w, d );
     }
-    mc::FFODESLV OpODE;
     return OpODE( m, ivp, policy );
   };
   auto near = [&]( std::vector<double> const& a, std::vector<double> const& b ){ double w=0.; for( size_t i=0;i<a.size()&&i<b.size();++i ) w=std::max(w,rel(a[i],b[i])); return w; };
@@ -182,16 +182,16 @@ int main()
   for( int policy : { (int)mc::FFODESLV::SHALLOW, (int)mc::FFODESLV::COPY } ){
     char const* pn = policy? "COPY": "SHALLOW";
     std::cout << "\n--- " << pn << ": value\n";
-    mc::FFGraph NLP;  std::vector<mc::FFVar> P;
+    mc::FFODESLV OpODE;  mc::FFGraph NLP;  std::vector<mc::FFVar> P;
     std::vector<mc::FFVar> F;
-    try{ F = embed( NLP, P, IVP, policy ); } catch( std::exception& e ){ check( false, std::string(pn)+" embed threw: "+e.what() ); continue; }
+    try{ F = embed( OpODE, NLP, P, IVP, policy ); } catch( std::exception& e ){ check( false, std::string(pn)+" embed threw: "+e.what() ); continue; }
     check( F.size() == nf, std::string(pn) + ": the op has nf outputs" );
     std::vector<double> Fv( nf );
     try{ NLP.eval( F, Fv, P, P0 ); } catch( std::exception& e ){ check( false, std::string(pn)+" eval threw: "+e.what() ); continue; }
     std::ostringstream o; o << pn << ": DAG value == solve_state (worst rel " << near( Fv, F0 ) << ")"; check( near( Fv, F0 ) < 1e-8, o.str() );
 
     std::cout << "--- " << pn << ": NUMERIC derivative (SYMDIFF empty -> FFGradODESLV)\n";
-    mc::FFODESLV::options.SYMDIFF.clear();
+    OpODE.options.SYMDIFF.clear();
     try{
       auto const dF = NLP.FAD( F, P );                 // nf*np derivative FFVars, [k*np + i]? -- measured below
       std::vector<double> dFv( dF.size() );  NLP.eval( dF, dFv, P, P0 );
@@ -200,23 +200,22 @@ int main()
     } catch( std::exception& e ){ check( false, std::string(pn)+" numeric FAD threw: "+e.what() ); }
 
     std::cout << "--- " << pn << ": SYMBOLIC derivative (SYMDIFF = all P -> fdiff)\n";
-    mc::FFODESLV::options.SYMDIFF = P;
+    OpODE.options.SYMDIFF = P;
     try{
       auto const dF = NLP.FAD( F, P );
       std::vector<double> dFv( dF.size() );  NLP.eval( dF, dFv, P, P0 );
       double w = 0.;  for( size_t k=0;k<nf;++k ) for( size_t i=0;i<np;++i ) w = std::max( w, rel( dFv[k*np+i], G0[i][k] ) );
       std::ostringstream od; od << pn << ": symbolic dF/dP == solve_sensitivity (worst rel " << w << ")"; check( w < 1e-6, od.str() );
     } catch( std::exception& e ){ check( false, std::string(pn)+" symbolic FAD threw: "+e.what() ); }
-    mc::FFODESLV::options.SYMDIFF.clear();
+    OpODE.options.SYMDIFF.clear();
   }
 
   std::cout << "\n--- a registered control on the IVP (u(t): 3 directions, not 5)\n";
   { mc::FFGraph DAGc; H hc; mc::ODESLVS_CVODES* IVPc = make_ivp( DAGc, hc, true );
     check( IVPc && IVPc->sensitivity_index().size() == 3, "IVP with u(t) registered: 3 sensitivity directions" );
     if( IVPc ){
-      mc::FFODESLV::options.SYMDIFF.clear();
       // COPY: the op owns its copy and differentiates w.r.t. EVERY input
-      { mc::FFGraph NLP; std::vector<mc::FFVar> P; auto F = embed( NLP, P, IVPc, mc::FFODESLV::COPY );
+      { mc::FFODESLV OpODE; mc::FFGraph NLP; std::vector<mc::FFVar> P; auto F = embed( OpODE, NLP, P, IVPc, mc::FFODESLV::COPY );
         try{
           auto const dF = NLP.FAD( F, P ); std::vector<double> dFv( dF.size() ); NLP.eval( dF, dFv, P, P0 );
           double w = 0.; for( size_t k=0;k<nf;++k ) for( size_t i=0;i<np;++i ) w = std::max( w, rel( dFv[k*np+i], G0[i][k] ) );
@@ -226,30 +225,69 @@ int main()
       // SHALLOW: the op RESETS the shared solver's registry from its map -- here every input (one-map form) --
       // so the NUMERIC route runs over the requested u(t) directions like any other; the SYMBOLIC route
       // differentiates exactly the requested inputs.
-      { mc::FFGraph NLP; std::vector<mc::FFVar> P; auto F = embed( NLP, P, IVPc, mc::FFODESLV::SHALLOW );
+      { mc::FFODESLV OpODE; mc::FFGraph NLP; std::vector<mc::FFVar> P; auto F = embed( OpODE, NLP, P, IVPc, mc::FFODESLV::SHALLOW );
         check( IVPc->sensitivity_index().size() == np, "SHALLOW: the shared registry is now every input (map 1)" );
         std::vector<mc::FFVar> Pu( P.begin()+2, P.end() );          // u(t)[0..2]
-        mc::FFODESLV::options.SYMDIFF.clear();
+        OpODE.options.SYMDIFF.clear();
         try{
           auto const dF = NLP.FAD( F, Pu ); std::vector<double> dFv( dF.size() ); NLP.eval( dF, dFv, P, P0 );
           double w = 0.; for( size_t k=0;k<nf;++k ) for( size_t i=0;i<3;++i ) w = std::max( w, rel( dFv[k*3+i], G0[2+i][k] ) );
           std::ostringstream od; od << "SHALLOW numeric: dF/du (worst rel " << w << ")"; check( w < 1e-6, od.str() );
         } catch( std::exception& e ){ check( false, std::string("SHALLOW numeric threw: ")+e.what() ); }
-        mc::FFODESLV::options.SYMDIFF = Pu;
+        OpODE.options.SYMDIFF = Pu;
         try{
           auto const dF = NLP.FAD( F, Pu ); std::vector<double> dFv( dF.size() ); NLP.eval( dF, dFv, P, P0 );
           double w = 0.; for( size_t k=0;k<nf;++k ) for( size_t i=0;i<3;++i ) w = std::max( w, rel( dFv[k*3+i], G0[2+i][k] ) );
           std::ostringstream od; od << "SHALLOW symbolic: dF/du along the requested inputs only (worst rel " << w << ")"; check( w < 1e-6, od.str() );
         } catch( std::exception& e ){ check( false, std::string("SHALLOW symbolic subset threw: ")+e.what() ); }
-        mc::FFODESLV::options.SYMDIFF = P;
+        OpODE.options.SYMDIFF = P;
         try{
           auto const dF = NLP.FAD( F, P ); std::vector<double> dFv( dF.size() ); NLP.eval( dF, dFv, P, P0 );
           double w = 0.; for( size_t k=0;k<nf;++k ) for( size_t i=0;i<np;++i ) w = std::max( w, rel( dFv[k*np+i], G0[i][k] ) );
           std::ostringstream od; od << "SHALLOW symbolic: dF/dP over ALL 5 inputs, registry irrelevant (worst rel " << w << ")"; check( w < 1e-6, od.str() );
         } catch( std::exception& e ){ check( false, std::string("SHALLOW symbolic full threw: ")+e.what() ); }
-        mc::FFODESLV::options.SYMDIFF.clear(); }
+        OpODE.options.SYMDIFF.clear(); }
       delete IVPc; }
   }
+
+  // THE HOME OF THE SOLVER IN THE DAG (mc::FFHOME).  One solver per DAG for the value and the gradient operation, found
+  // again by a second handle; the options are those of an operation, not of the class: two operations in one DAG, one
+  // differentiated symbolically and the other numerically, each by the options of its own handle, set AFTER the insertion.
+  std::cout << "\n--- the solver's home in the DAG: one solver for value and gradient, options per operation\n";
+  { mc::FFGraph DAG2; H h2; mc::ODESLVS_CVODES* IVP2 = make_ivp( DAG2, h2, false );
+    mc::FFODESLV OpA, OpB, OpC;  mc::FFGraph NLP;  std::vector<mc::FFVar> P;
+    auto const FA = embed( OpA, NLP, P, IVP, mc::FFODESLV::COPY );
+    auto arg = [&]( mc::ODESLVS_CVODES* ivp ){ std::vector<mc::FFModel::InputArg> m;
+      for( auto const& [w,dom] : ivp->var_declared_input() ){
+        std::vector<mc::FFVar> d;  for( size_t i : ivp->parameter_index( w ) ) d.push_back( P[i] );  m.emplace_back( w, d ); }
+      return m; };
+    auto const FB = OpB( arg( IVP2 ), IVP2, mc::FFODESLV::SHALLOW );     // another solver, on the same variables
+    auto const FC = OpC( arg( IVP ),  IVP,  mc::FFODESLV::COPY );        // the first solver again, from another handle
+    check( OpA.pSolver() && OpA.pSolver() != IVP, "COPY: pSolver() is the DAG's copy, not the caller's solver" );
+    check( OpB.pSolver() == IVP2, "SHALLOW: pSolver() is the caller's solver" );
+    check( FC[0].id() == FA[0].id() && OpC.pSolver() == OpA.pSolver(), "a second handle on the same solver and maps: the same operation, the same copy" );
+    auto ext = [&]( std::vector<mc::FFVar> const& d, mc::ODESLVS_CVODES const*& grad ){          // the external operations under d
+      std::string ops;  grad = nullptr;
+      for( auto const& op : NLP.subgraph( d ).l_op ){
+        if( op->type < mc::FFOp::EXTERN ) continue;
+        std::string const n = op->name();  ops += n.substr( 0, n.find('[') ) + " ";
+        if( auto const* g = dynamic_cast<mc::FFGradODESLV const*>( op ) ) grad = g->pSolver(); }
+      return ops; };
+    auto worst = [&]( std::vector<mc::FFVar> const& d ){ std::vector<double> v( d.size() );  NLP.eval( d, v, P, P0 );
+      double w = 0.;  for( size_t k=0;k<nf;++k ) for( size_t i=0;i<np;++i ) w = std::max( w, rel( v[k*np+i], G0[i][k] ) );  return w; };
+    try{
+      mc::ODESLVS_CVODES const* gA = nullptr, *gB = nullptr;
+      auto const dA = NLP.FAD( FA, P );  std::string const opsA = ext( dA, gA );
+      check( gA && gA == OpA.pSolver(), "the gradient operation integrates with the solver of the value operation (" + opsA + ")" );
+      OpB.options.SYMDIFF = P;                                           // set AFTER the insertion, for OpB's operation only
+      auto const dA2 = NLP.FAD( FA, P ), dB = NLP.FAD( FB, P );
+      std::string const opsA2 = ext( dA2, gA ), opsB = ext( dB, gB );
+      check( opsA2.find( "GRAD_" ) != std::string::npos && opsB.find( "GRAD_" ) == std::string::npos && !opsB.empty(),
+             "options per operation, after the insertion: numeric for one (" + opsA2 + "), symbolic for the other (" + opsB + ")" );
+      std::ostringstream o; o << "both derivatives == solve_sensitivity (worst rel " << worst( dA2 ) << ", " << worst( dB ) << ")";
+      check( worst( dA2 ) < 1e-6 && worst( dB ) < 1e-6, o.str() );
+    } catch( std::exception& e ){ check( false, std::string( "home of the solver: threw: " ) + e.what() ); }
+    delete IVP2; }
   delete IVP;
   std::cout << "\n  test10_ff: " << npass << " passed, " << nfail << " failed -- " << (nfail? "FAILURES":"ALL PASS") << "\n";
   return nfail? 1: 0;

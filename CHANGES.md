@@ -22,6 +22,32 @@
   SuiteSparse BTF is found and linked (`-lbtf` in `makeoptions.mk`). `ffblock.hpp` is installed, and `test/BLOCK`
   is built and registered with CTest under `ENABLE_EXAMPLES`.
 
+### FFODESLV / FFDAESLV on mc::FFHOME: one solver per DAG, options per operation, pSolver()
+
+* **`FFDE<SOLVER>` and `FFGradDE<SOLVER>` derive from `mc::FFHOME<SOLVER, FFDE_OPTIONS<SOLVER>>`** (MC++ 5.2.0,
+  `ffhome.hpp`): the solver has one home per DAG -- the copy made for that DAG (`COPY`) or the solver given
+  (`SHALLOW`, `TRANSFER`) -- shared by every operation on it there. The gradient operation joins the home of the
+  operation it differentiates: it integrates with the same solver, where it held a copy of its own, set up again at
+  each differentiation (three set-ups for an insertion, a forward and a backward differentiation; now one).
+* **Options per operation, not per class** (source change). `FFODESLV::options` / `FFDAESLV::options` were static;
+  `options` is now a member of the handle: `FFODESLV Op; ... Op( maps, &IVP ); Op.options.SYMDIFF = ...;`. They are
+  the options of the solver's home in the DAG: changed after the insertion, they change every operation on that
+  solver in that DAG, the gradient included, from the next evaluation or differentiation; two operations in one DAG
+  may have different ones. A handle that inserts a solver which another handle inserted first reaches its options
+  with `home_options()`. In Python: `op.options` on the handle (`op = FFODESLV()`), no longer `FFODESLV.options`.
+* **`pSolver()`** replaces `pODESLV()`, on `FFDE` and `FFGradDE`: the solver of the operation in the DAG -- under
+  `COPY`, the copy. `FFOCFERES`, `FFGradOCFERES` and `FFOCFESLV` have `pSolver()` for `pOCFESLV()` (a rename only:
+  these operations are otherwise as they were).
+* **`BASE_DE::uid()`**: the stamp of the content of a solver -- its model as set up and the sensitivity directions of
+  its registered controls -- by which a DAG that holds a copy finds it again. An embedding repeated with the same
+  solver and the same map 1 is the same operation on the same copy; a one-map and a two-map embedding, or a `COPY`
+  and a `SHALLOW` one, of the same solver stay different operations.
+* **Another DAG** (`FFGraph::insert`, the per-thread copies of `veval`): each DAG has its own copy of the solver, one
+  for the value and the gradient operation (two before). A `SHALLOW` solver is copied there as before.
+* **Gates:** `ODESLV_test10` (the gradient operation's solver is the value operation's; a second handle finds the
+  same operation and copy; two operations in one DAG, one differentiated numerically and one symbolically by the
+  options of their own handles, set after the insertion), `check_ffodeslv.py`, `check_ffdaeslv.py` (G).
+
 ### The solution read at a point: eval_solution on DAESLV, the physical coordinate on a moving mesh
 
 * **`DAESLV_IDAS::eval_solution( state, pt [, side, reference_frame] )`**, the call `OCFESLV` has. `pt` holds the time

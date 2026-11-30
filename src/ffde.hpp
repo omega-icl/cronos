@@ -6,6 +6,7 @@
 #ifndef CRONOS__FFDE_HPP
 #define CRONOS__FFDE_HPP
 
+#include "ffhome.hpp"
 #include "ffexpr.hpp"
 #include "ffdep.hpp"
 #include "slift.hpp"
@@ -15,22 +16,75 @@
 namespace mc
 {
 
-//! @brief C++ class defining IVP in parametric ODEs as external DAG operations in MC++.
+//! @brief How a DAG copies a solver (policy COPY, and the copies of a DAG): an independent solver, set up from the
+//! description and the options of the original -- mc::ffhome_traits for the solvers of the operations below.
+template <class SOLVER>
+struct ffde_copy
+{
+  static std::shared_ptr<SOLVER> copy
+    ( SOLVER const& IVP )
+    {
+#ifdef CRONOS__FFODESLV_TRACE
+      std::cerr << "FFDE: solver copied for a DAG\n";
+#endif
+      auto pIVP = std::make_shared<SOLVER>();
+      if( !pIVP->setup( IVP ) )
+        throw std::runtime_error( "FFODESLV ** the copy of the solver for the DAG failed to set up: " + pIVP->extract_error() + "\n" );
+      return pIVP;
+    }
+};
+template <> struct ffhome_traits<ODESLV_CVODES> : ffde_copy<ODESLV_CVODES> {};
+template <> struct ffhome_traits<DAESLV_IDAS>   : ffde_copy<DAESLV_IDAS>   {};
+
+//! @brief Options of the operations mc::FFDE<SOLVER> and mc::FFGradDE<SOLVER> on a solver in a DAG.  They belong to
+//! the home of the solver in that DAG (mc::FFHOME): the member options of the handle that made the insertion, which
+//! may be changed afterwards -- every operation on that solver in that DAG follows, the derivatives included.
+template <class SOLVER>
+struct FFDE_OPTIONS
+{
+  //! @brief Variable selection for symbolic differentiation - needs to be participating parameters or constants. Applies numerical differentiation w.r.t. parameters if empty
+  std::vector<FFVar>        SYMDIFF;
+  //! @brief parameter-to-function-size ratio above which the AUTO gradient uses adjoint instead of forward sensitivity
+  double                    NP2NF = 3;
+  //! @brief sensitivity mode (FORWARD / ADJOINT / AUTO) for FFDE<SOLVER> / FFGradDE<SOLVER>
+  int                       GRADIENT = 2;
+};
+
+//! @brief C++ base class of the external DAG operations on an IVP solver in MC++.
 ////////////////////////////////////////////////////////////////////////
-//! mc::FFBASEODE is a C++ base class for defining the options in an
-//! IVP in parametric ODEs as external DAG operations in MC++.
+//! mc::FFBaseDE<SOLVER> is the base of mc::FFDE<SOLVER> and mc::FFGradDE<SOLVER>.  It derives from
+//! mc::FFHOME<SOLVER,FFDE_OPTIONS<SOLVER>>, which gives the solver ONE home per DAG: the solver -- a copy made for
+//! that DAG (COPY), or the one given (SHALLOW, TRANSFER) -- and the options of the operations on it, shared by every
+//! operation on that solver in that DAG, the gradient operation included.  Hence pSolver() and options after the
+//! insertion, and one solver however many operations use it.
 ////////////////////////////////////////////////////////////////////////
 template <class SOLVER>
 class FFBaseDE
-: public FFOp
+: public FFHOME<SOLVER,FFDE_OPTIONS<SOLVER>>
 {
+
+public:
+
+  //! @brief The home mechanism this class is built on
+  typedef FFHOME<SOLVER,FFDE_OPTIONS<SOLVER>> t_Home;
+  using t_Home::options;
+
+  //! @brief Enumeration type for the copy policy of the solver
+  enum POLICY_TYPE{
+    SHALLOW=0,  //!< The DAG refers to the solver given, which it does not own
+    COPY=1,     //!< The DAG holds a copy of the solver: one per DAG
+    TRANSFER=-1 //!< The DAG refers to the solver given, and deletes it in the end
+  };
+
+  //! @brief Sensitivity mode for FFDE<SOLVER> / FFGradDE<SOLVER> (as FFBaseOCFE::GRADIENT_TYPE): FORWARD uses forward
+  //! sensitivities (one direction per parameter); ADJOINT uses adjoint sensitivities (one backward sweep per output
+  //! function); AUTO picks adjoint when np > NP2NF * nf -- the rule FFDE<SOLVER> always applied.
+  enum GRADIENT_TYPE{ FORWARD=0, ADJOINT=1, AUTO=2 };
 
 protected:
 
-  //! @brief Pointer to ODE solver
-  SOLVER*     _pODESLV;
-  //! @brief Whether this class owns _pODESLV
-  bool                _ownODESLV;
+  using t_Home::_ptrObj;
+
   //! @brief Number of parameters
   size_t              _nPar;
   //! @brief Number of constants
@@ -43,49 +97,82 @@ protected:
   //! @brief The other parameters, ascending: op input nDir+j is parameter _ndxRest[j] (map 2 of the call).
   std::vector<size_t> _ndxRest;
 
-public:
-
-  //! @brief Ordering of the operation in the DAG.  lt_FFOp has already compared the type, info and operands; then:
-  //! (1) the solver (data), (2) whether the op owns a copy of it (COPY) or refers to it (SHALLOW), (3) the
-  //! differentiated set _ndxRec (map 1, in gradient-column order).  The OUTPUT INDEX is NOT compared, so calls that
-  //! differ only by idep share one operation; a one-map and a two-map embedding of the same solver over the same
-  //! variables are two operations (their derivatives differ).
-  //! @brief Is an FFVar evaluation re-inserting this operation into ANOTHER DAG (FFGraph::insert -- e.g. the
-  //! per-thread copies of FFGraph::veval)?  Then the copy must own a deep copy of the solver, or threads would share
-  //! one SOLVER and integrate concurrently (2026-10-03, as FFBaseOCFE::_into_other_dag).
-  bool _into_other_dag
-    ( unsigned const nVar, FFVar const* vVar )
+  //! @brief Home in @p dag for a COPY of the solver of this operation, which its own home only refers to (SHALLOW):
+  //! found by the stamp of the solver, or made on the first visit, with a copy of the options.
+  std::shared_ptr<typename t_Home::Home> _home_copy
+    ( FFBase const* dag )
     const
     {
-      if( _ownODESLV || !nVar || varin.empty() ) return false;
-      auto const* tgt = vVar[0].dag();
-      for( unsigned i = 1; !tgt && i < nVar; ++i ) tgt = vVar[i].dag();
-      decltype( tgt ) src = nullptr;
-      for( auto const* v : varin ) if( v && v->dag() ){ src = v->dag(); break; }
-      return tgt && src && tgt != src;
+      auto const key = t_Home::_key( _ptrObj, true );
+      std::lock_guard<std::recursive_mutex> lock( t_Home::_mutex() );
+      auto home = t_Home::_home_find( dag, key );
+      if( home ) return home;
+      std::shared_ptr<SOLVER> copy = ffhome_traits<SOLVER>::copy( *_ptrObj );
+      return t_Home::_home_make( dag, key, copy.get(), copy, std::make_shared<FFDE_OPTIONS<SOLVER>>( *this->_home->popt ), nullptr );
     }
 
+  //! @brief Take the home of @p parent and its layout of the operands: for the operation that differentiates it
+  void _join_layout
+    ( FFBaseDE const& parent )
+    {
+      this->_join( parent );
+      _nPar    = parent._nPar;
+      _nCst    = parent._nCst;
+      _name    = parent._name;
+      _ndxRec  = parent._ndxRec;
+      _ndxRest = parent._ndxRest;
+    }
+
+  //! @brief Insert the operation @p self, this one, on other operands -- as its evaluation in the arithmetic of DAG
+  //! variables does.  Where the operands belong to ANOTHER DAG (FFGraph::insert, the per-thread copies of
+  //! FFGraph::veval) the operation takes the home of its solver there: a solver that its home owns (COPY, TRANSFER) is
+  //! copied by mc::FFHOME, and one that it only refers to (SHALLOW) is copied here too, once per DAG -- or the DAGs,
+  //! that is the threads, would integrate with one solver.
+  template <typename ExtOp>
+  FFVar** _insert
+    ( ExtOp const& self, unsigned const nRes, unsigned const nVar, FFVar const* vVar )
+    const
+    {
+      auto ins = [&]( ExtOp const& op ){
+        return _nCst? op.insert_external_operation( op, nRes, _nPar, vVar, _nCst, vVar+_nPar ):
+                      op.insert_external_operation( op, nRes, _nPar, vVar ); };
+      FFBase const* dag = t_Home::_dag_of( nVar, vVar );
+      if( !this->_home || !dag || this->_home->dag == dag ) return ins( self );
+      ExtOp other( self );
+      other._set_home( this->_home->hold? t_Home::_home_image( this->_home, dag ): _home_copy( dag ) );
+      return ins( other );
+    }
+
+public:
+
+  //! @brief The solver of the operation: after an insertion, the one of its home in the DAG -- the copy that the DAG
+  //! holds (COPY) or the solver given (SHALLOW, TRANSFER) -- shared by every operation on it in that DAG, the
+  //! gradient operation included.  Null before any insertion.
+  SOLVER* pSolver
+    ()
+    const
+    { return _ptrObj; }
+
+  //! @brief Ordering of the operation in the DAG.  lt_FFOp has already compared the type, info and operands; then:
+  //! (1) the home of the solver in the DAG (mc::FFHOME::lt) -- a copy (COPY) is filed by the stamp of the solver, so a
+  //! COPY and a SHALLOW embedding of one solver, or two copies with different registered controls, are different
+  //! homes; (2) the differentiated set _ndxRec (map 1, in gradient-column order).  The OUTPUT INDEX is NOT compared,
+  //! so calls that differ only by idep share one operation; a one-map and a two-map embedding of the same solver over
+  //! the same variables are two operations (their derivatives differ).
   bool lt
     ( FFOp const* op )
     const
     {
-      if( data != op->data ) return data < op->data;
-      auto const* o = dynamic_cast<FFBaseDE const*>( op );
-      if( !o ) return false;
-      if( _ownODESLV != o->_ownODESLV ) return _ownODESLV < o->_ownODESLV;
+      auto const* o = static_cast<FFBaseDE const*>( op );   // lt_FFOp compares operations of the same class only
+      if( t_Home::lt( op ) ) return true;
+      if( o->t_Home::lt( this ) ) return false;
       return _ndxRec < o->_ndxRec;
     }
-
-protected:
-
-public:
 
   //! @brief Default constructor
   FFBaseDE
     ()
-    : FFOp( EXTERN ),
-      _pODESLV( nullptr ),
-      _ownODESLV( false ),
+    : t_Home(),
       _nPar( 0 ),
       _nCst( 0 ),
       _name( "" )
@@ -98,14 +185,12 @@ public:
 #ifdef CRONOS__FFODESLV_TRACE
       std::cout << "FFBaseDE::destructor\n";
 #endif
-      if( _ownODESLV && _pODESLV )
-        delete _pODESLV;
     }
 
-  //! @brief Copy constructor
+  //! @brief Copy constructor: the copy of an operation in a DAG shares the home of its solver (mc::FFHOME)
   FFBaseDE
     ( FFBaseDE const& Op )
-    : FFOp( Op ),
+    : t_Home( Op ),
       _nPar( Op._nPar ),
       _nCst( Op._nCst ),
       _name( Op._name ),
@@ -115,22 +200,6 @@ public:
 #ifdef CRONOS__FFODESLV_TRACE
       std::cout << "FFBaseDE::copy constructor\n";
 #endif
-      if( !Op._pODESLV )
-        throw std::runtime_error( "FFBaseDE::copy constructor ** Null pointer to ODE solver\n" );
-
-      _ownODESLV = Op._ownODESLV;      
-      if( _ownODESLV ){
-        _pODESLV = new SOLVER;
-        if( !_pODESLV->setup( *Op._pODESLV ) ){   // an independent copy: same description, full setup
-          delete _pODESLV;  _pODESLV = nullptr;
-          throw std::runtime_error( "FFBaseDE::copy constructor ** Setup of the ODE solver copy failed\n" );
-        }
-#ifdef CRONOS__FFODESLV_TRACE
-        std::cerr << "ODE address copied: " << _pODESLV << std::endl;
-#endif
-      }
-      else
-        _pODESLV   = Op._pODESLV;
     }
 
   //! @brief d f_k / d p_i from the solver's last sensitivity solve.  Since the control registry (2026-09-24) the
@@ -142,7 +211,7 @@ public:
     const
     {
       _check_directions();
-      return _pODESLV->val_function_gradient()[i][k];     // row i IS op input i: the registry is the op's inputs
+      return _ptrObj->val_function_gradient()[i][k];     // row i IS op input i: the registry is the op's inputs
     }
 
   //! @brief Record the op's contract on the solver it is built on: its directions and the rest.
@@ -171,7 +240,7 @@ public:
     ()
     const
     {
-      if( _pODESLV->sensitivity_index() != _ndxRec )
+      if( _ptrObj->sensitivity_index() != _ndxRec )
         throw std::runtime_error( "FFODESLV ** the ODE solver's registered controls changed after this operation was built"
           " (SHALLOW policy): its inputs no longer match the solver's sensitivity directions."
           " Rebuild the operation, or embed with COPY.\n" );
@@ -280,47 +349,21 @@ public:
     ( SOLVER* pODESLV, std::vector<FFVar> const& saved )
     { pODESLV->clear_controls();  for( auto const& u : saved ) pODESLV->register_control( u ); }
 
-  //! @brief Sensitivity mode for FFDE<SOLVER> / FFGradDE<SOLVER> (as FFBaseOCFE::GRADIENT_TYPE): FORWARD uses forward
-  //! sensitivities (one direction per parameter); ADJOINT uses adjoint sensitivities (one backward sweep per output
-  //! function); AUTO picks adjoint when np > NP2NF * nf -- the rule FFDE<SOLVER> always applied.
-  enum GRADIENT_TYPE{ FORWARD=0, ADJOINT=1, AUTO=2 };
-  //! @brief FFDE<SOLVER> options - static so that can still be accessed/modified after setup
-  static struct Options
-  {
-    //! @brief Constructor
-    Options():
-      SYMDIFF (),
-      NP2NF   (3),
-      GRADIENT( AUTO )
-      {}
-    //! @brief Assignment operator
-    Options& operator= ( Options const& options ){
-        SYMDIFF   = options.SYMDIFF;
-        NP2NF     = options.NP2NF;
-        GRADIENT  = options.GRADIENT;
-        return *this;
-      }
-    //! @brief Variable selection for symbolic differentiation - needs to be participating parameters or constants. Applies numerical differentiation w.r.t. parameters if empty
-    std::vector<FFVar>        SYMDIFF;
-    //! @brief parameter-to-function-size ratio above which the AUTO gradient uses adjoint instead of forward sensitivity
-    double                    NP2NF;
-    //! @brief sensitivity mode (FORWARD / ADJOINT / AUTO) for FFDE<SOLVER> / FFGradDE<SOLVER>
-    int                       GRADIENT;
-  } options;
   //! @brief Whether a derivative with @p np parameters and @p nf functions uses ADJOINT sensitivities (options.GRADIENT;
-  //! AUTO: np > NP2NF * nf).  The single rule of both FFDE<SOLVER> and FFGradDE<SOLVER>.
-  static bool _use_adjoint
+  //! AUTO: np > NP2NF * nf).  The single rule of both FFDE<SOLVER> and FFGradDE<SOLVER>, read from the options of the
+  //! home at each evaluation.
+  bool _use_adjoint
     ( size_t const np, size_t const nf )
+    const
     { return options.GRADIENT == ADJOINT || ( options.GRADIENT == AUTO && (double)np > options.NP2NF * (double)nf ); }
 };
-
-template <class SOLVER>
-inline typename FFBaseDE<SOLVER>::Options FFBaseDE<SOLVER>::options;
 
 //! @brief C++ class defining IVP in parametric ODEs as external DAG operations in MC++.
 ////////////////////////////////////////////////////////////////////////
 //! mc::FFDE<SOLVER> is a C++ class for defining an IVP in parametric ODEs as
-//! external DAG operations in MC++.
+//! external DAG operations in MC++.  After an insertion, the handle gives the solver of the
+//! operation in the DAG (pSolver(): the copy under COPY) and its options (options: SYMDIFF,
+//! GRADIENT, NP2NF), which may be changed there -- see mc::FFBaseDE and mc::FFHOME.
 ////////////////////////////////////////////////////////////////////////
 template <class SOLVER>
 class FFDE
@@ -336,12 +379,14 @@ class FFDE
  public:
   using FFOp::data;       // FFOp's, PUBLIC there -- a using in a protected block would narrow it,
   using FFOp::owndata;    // and MC++ reads Op.data from outside
-  using FFBaseDE<SOLVER>::options;   // public static there; drivers set FFODESLV::options.GRADIENT
+  using FFBaseDE<SOLVER>::options;   // those of the home of the solver in the DAG (mc::FFHOME): Op.options.GRADIENT
+  using FFBaseDE<SOLVER>::pSolver;
+  using typename FFBaseDE<SOLVER>::t_Home;
  protected:
   using FFBaseDE<SOLVER>::_bind_maps;
   using FFBaseDE<SOLVER>::_check_directions;
   using FFBaseDE<SOLVER>::_dfdp;
-  using FFBaseDE<SOLVER>::_into_other_dag;
+  using FFBaseDE<SOLVER>::_insert;
   using FFBaseDE<SOLVER>::_nDir;
   using FFBaseDE<SOLVER>::_param_of_input;
   using FFBaseDE<SOLVER>::_params;
@@ -353,19 +398,17 @@ class FFDE
   using FFBaseDE<SOLVER>::_name;
   using FFBaseDE<SOLVER>::_ndxRec;
   using FFBaseDE<SOLVER>::_ndxRest;
-  using FFBaseDE<SOLVER>::_ownODESLV;
-  using FFBaseDE<SOLVER>::_pODESLV;
+  using FFBaseDE<SOLVER>::_ptrObj;
 
  public:
 
 public:
 
-  //! @brief Enumeration type for ODE copy policy
-  enum POLICY_TYPE{
-    SHALLOW=0,  //!< Shallow copy of ODE system in FFGraph (without ownership)
-    COPY=1,     //!< Deep copy of ODE system in FFGraph (with ownership)
-    TRANSFER=-1 //!< Shallow copy of ODE system in FFGraph (with ownership transfer)
-  };
+  //! @brief The copy policy of the solver (SHALLOW, COPY, TRANSFER): FFBaseDE<SOLVER>::POLICY_TYPE
+  using typename FFBaseDE<SOLVER>::POLICY_TYPE;
+  using FFBaseDE<SOLVER>::SHALLOW;
+  using FFBaseDE<SOLVER>::COPY;
+  using FFBaseDE<SOLVER>::TRANSFER;
 
   // Default constructor
   FFDE
@@ -389,7 +432,8 @@ public:
   //! is a flat vector in input_dofs() order or a generator called per DofIndex; a constant takes one variable.
   //! Every declared input (except a fixed one) and every constant must appear in exactly one map.  SYMDIFF may
   //! name any op input or constant for a SYMBOLIC derivative.  COPY leaves the caller's registry as it was;
-  //! SHALLOW and TRANSFER keep the new one.  Returns the nf outputs.
+  //! SHALLOW and TRANSFER keep the new one.  Returns the nf outputs.  After the call, pSolver() is the solver of the
+  //! operation in the DAG -- the copy under COPY -- and options are those of its operations there.
   std::vector<FFVar> operator()
     ( std::vector<FFModel::InputArg> const& vDiff, std::vector<FFModel::InputArg> const& vRest,
       SOLVER* pODESLV, int policy=COPY, std::string const& name="" )
@@ -422,12 +466,6 @@ public:
     ( unsigned const idep, std::vector<FFModel::InputArg> const& vDiff, SOLVER* pODESLV,
       int policy=COPY, std::string const& name="" )
     { return (*this)( idep, vDiff, std::vector<FFModel::InputArg>(), pODESLV, policy, name ); }
-
-  SOLVER* pODESLV
-    ()
-    const
-    { //std::cerr << "ODE address retreived: " << _pODESLV << std::endl;
-      return _pODESLV; }
 
   // Evaluation overloads
   virtual void feval
@@ -488,7 +526,7 @@ public:
     ( unsigned const nRes, FFVar const* vRes, unsigned const nVar, FFVar const* vVar, FFVar** vDer )
     const;
 
-  // Ordering in the DAG: FFBaseDE::lt (solver, policy, differentiated set -- not the output index)
+  // Ordering in the DAG: FFBaseDE::lt (home of the solver, differentiated set -- not the output index)
 
   // Properties
   std::string name
@@ -496,7 +534,7 @@ public:
     const
     { std::ostringstream oss;
       if( !_name.empty() ) oss << _name;
-      else                  oss << _pODESLV;
+      else                  oss << _ptrObj;
       return std::string( SOLVER::FFTAG ) + "[" + oss.str() + "]"; }
 
   //! @brief Return whether or not operation is commutative
@@ -507,15 +545,10 @@ public:
 
 protected:
 
-  FFVar** _set
-    ( unsigned const nPar, FFVar const* pPar, unsigned const nCst, FFVar const* pCst,
-      SOLVER* pODESLV, int policy, std::string const& name,
-      bool const named=false )
-//    const
+  //! @brief Checks of an insertion on @p pODESLV, shared by the two forms of _set
+  static void _check_set
+    ( unsigned const nPar, SOLVER const* pODESLV, bool const named )
     {
-#ifdef CRONOS__FFODESLV_CHECK
-      assert( pODESLV && ( !pCst || nCst == pODESLV->var_constant().size() ) );
-#endif
       // The op's inputs are every parameter, laid out [ directions (the registry) | the other parameters ];
       // the positional form (named=false) means parameter order, so it needs NO control registered.
       if( !pODESLV ) throw std::runtime_error( "FFODESLV ** Null pointer to ODE solver\n" );
@@ -525,32 +558,56 @@ protected:
       if( !named && pODESLV->sensitivity_index().size() != pODESLV->np() )
         throw std::runtime_error( "FFODESLV ** the solver has registered controls, so its inputs are not in parameter order:"
           " use the two-map form, which sets the registered controls from map 1\n" );
-      if( _ownODESLV && _pODESLV )
-        delete _pODESLV;
-      _ownODESLV = ( policy>0? true: false ); //copy;
-      _pODESLV = pODESLV;
+    }
+
+  //! @brief Insert the operation on the operands, once this handle has the home of its solver
+  FFVar** _insert_set
+    ( unsigned const nPar, FFVar const* pPar, unsigned const nCst, FFVar const* pCst, std::string const& name )
+    {
       _nPar = nPar;
       _nCst = nCst;
       _name = name;
-      _record( pODESLV );
-
-      this->data = pODESLV;
+      _record( _ptrObj );
       this->owndata = false;
-      size_t const nFun = pODESLV->nf();
-      FFVar** ppRes = ( pCst? this->insert_external_operation( *this, nFun, nPar, pPar, nCst, pCst ):
-                              this->insert_external_operation( *this, nFun, nPar, pPar ) );
+      size_t const nFun = _ptrObj->nf();
+      return ( pCst? this->insert_external_operation( *this, nFun, nPar, pPar, nCst, pCst ):
+                     this->insert_external_operation( *this, nFun, nPar, pPar ) );
+    }
 
-      _ownODESLV = false;
-      FFOp* pOp = (*ppRes)->opdef().first;
-      if( policy > 0 )
-        _pODESLV = dynamic_cast<FFDE<SOLVER>*>(pOp)->_pODESLV; // set pointer to DAG copy
-      else if( policy < 0 )
-        dynamic_cast<FFDE<SOLVER>*>(pOp)->_ownODESLV = true;   // transfer ownership
+  //! @brief Set the operation on the solver @p pODESLV: the home of the solver in the DAG of the operands is made on
+  //! its first insertion there -- with a copy (@p policy > 0), the solver itself (0), or the solver itself, deleted
+  //! with the home (< 0) -- and found again afterwards (mc::FFHOME::_attach): under COPY by the stamp of the solver
+  //! (BASE_DE::uid: its model and its registered controls), otherwise by its address.
+  FFVar** _set
+    ( unsigned const nPar, FFVar const* pPar, unsigned const nCst, FFVar const* pCst,
+      SOLVER* pODESLV, int policy, std::string const& name,
+      bool const named=false )
+    {
+#ifdef CRONOS__FFODESLV_CHECK
+      assert( pODESLV && ( !pCst || nCst == pODESLV->var_constant().size() ) );
+#endif
+      _check_set( nPar, pODESLV, named );
+      FFBase* dag = t_Home::_dag_of( nPar, pPar );
+      if( !dag && pCst ) dag = t_Home::_dag_of( nCst, pCst );
+      this->_attach( dag, pODESLV, policy );
+      FFVar** ppRes = _insert_set( nPar, pPar, nCst, pCst, name );
 #ifdef CRONOS__FFODESLV_TRACE
       std::cerr << "ODE operation address: " << this << std::endl;
-      std::cerr << "ODE address in DAG: " << _pODESLV << std::endl;
+      std::cerr << "ODE address in DAG: " << _ptrObj << std::endl;
 #endif
       return ppRes;
+    }
+
+  //! @brief Set the operation on @p pODESLV, a solver made from the solver of @p parent -- its forward-differentiated
+  //! model -- and deleted with its home: in the DAG of the parent, with its options, and keeping its home alive
+  //! (mc::FFHOME::_attach_derived).
+  FFVar** _set
+    ( unsigned const nPar, FFVar const* pPar, unsigned const nCst, FFVar const* pCst,
+      FFBaseDE<SOLVER> const& parent, SOLVER* pODESLV, std::string const& name )
+    {
+      _check_set( nPar, pODESLV, true );
+      this->_attach_derived( parent, pODESLV );
+      return _insert_set( nPar, pPar, nCst, pCst, name );
     }
 };
 
@@ -573,12 +630,14 @@ class FFGradDE
  public:
   using FFOp::data;       // FFOp's, PUBLIC there -- a using in a protected block would narrow it,
   using FFOp::owndata;    // and MC++ reads Op.data from outside
-  using FFBaseDE<SOLVER>::options;   // public static there; drivers set FFODESLV::options.GRADIENT
+  using FFBaseDE<SOLVER>::options;   // those of the home of the solver in the DAG (mc::FFHOME): Op.options.GRADIENT
+  using FFBaseDE<SOLVER>::pSolver;
+  using typename FFBaseDE<SOLVER>::t_Home;
  protected:
   using FFBaseDE<SOLVER>::_bind_maps;
   using FFBaseDE<SOLVER>::_check_directions;
   using FFBaseDE<SOLVER>::_dfdp;
-  using FFBaseDE<SOLVER>::_into_other_dag;
+  using FFBaseDE<SOLVER>::_insert;
   using FFBaseDE<SOLVER>::_nDir;
   using FFBaseDE<SOLVER>::_param_of_input;
   using FFBaseDE<SOLVER>::_params;
@@ -590,19 +649,12 @@ class FFGradDE
   using FFBaseDE<SOLVER>::_name;
   using FFBaseDE<SOLVER>::_ndxRec;
   using FFBaseDE<SOLVER>::_ndxRest;
-  using FFBaseDE<SOLVER>::_ownODESLV;
-  using FFBaseDE<SOLVER>::_pODESLV;
+  using FFBaseDE<SOLVER>::_ptrObj;
 
  public:
   friend class FFDE<SOLVER>;
 
 public:
-
-  //! @brief Enumeration type for ODE copy policy
-  enum POLICY_TYPE{
-    SHALLOW=0,  //!< Shallow copy of ODE system in FFGraph (without ownership)
-    COPY=1      //!< Deep copy of ODE system in FFGraph (with ownership)
-  };
 
   // Constructors
   FFGradDE
@@ -658,7 +710,7 @@ public:
     ( unsigned const nRes, FFExpr* vRes, unsigned const nVar, FFExpr const* vVar, unsigned const* mVar )
     const;
 
-  // Ordering in the DAG: FFBaseDE::lt (solver, policy, differentiated set -- not the output index)
+  // Ordering in the DAG: FFBaseDE::lt (home of the solver, differentiated set -- not the output index)
 
   // Properties
   std::string name
@@ -666,7 +718,7 @@ public:
     const
     { std::ostringstream oss;
       if( !_name.empty() ) oss << _name;
-      else                  oss << _pODESLV;
+      else                  oss << _ptrObj;
       return "GRAD_" + std::string( SOLVER::FFTAG ) + "[" + oss.str() + "]"; }
 
   //! @brief Return whether or not operation is commutative
@@ -677,46 +729,17 @@ public:
 
 protected:
 
+  //! @brief Set the gradient of the operation @p parent on the same operands: it shares the home of its solver in
+  //! the DAG (mc::FFHOME::_join) -- the same solver, the same options -- and has its layout of the operands.
   FFVar** _set
     ( unsigned const nPar, FFVar const* pPar, unsigned const nCst, FFVar const* pCst,
-      SOLVER* pODESLV, int policy, std::string const& name="",
-      bool const named=false )
+      FFBaseDE<SOLVER> const& parent )
     {
-#ifdef CRONOS__FFODESLV_CHECK
-  assert( pODESLV && ( !pCst || nCst == pODESLV->var_constant().size() ) );
-#endif
-      // The op's inputs are every parameter, laid out [ directions (the registry) | the other parameters ];
-      // the positional form (named=false) means parameter order, so it needs NO control registered.
-      if( !pODESLV ) throw std::runtime_error( "FFODESLV ** Null pointer to ODE solver\n" );
-      if( nPar != pODESLV->np() )
-        throw std::runtime_error( "FFODESLV ** the operation must receive all " + std::to_string( pODESLV->np() )
-          + " parameters of the solver, " + std::to_string( nPar ) + " given\n" );
-      if( !named && pODESLV->sensitivity_index().size() != pODESLV->np() )
-        throw std::runtime_error( "FFODESLV ** the solver has registered controls, so its inputs are not in parameter order:"
-          " use the two-map form, which sets the registered controls from map 1\n" );
-      if( _ownODESLV && _pODESLV )
-        delete _pODESLV;
-      _ownODESLV = ( policy!=0? true: false );
-      _pODESLV = pODESLV;
-      _nPar = nPar;
-      _nCst = nCst;
-      _name = name;
-      _record( pODESLV );
-
-      this->data = pODESLV;
+      this->_join_layout( parent );
       this->owndata = false;
-      size_t const nFun = pODESLV->nf(), nDir = _nDir();   // the gradient w.r.t. map 1 only
-      FFVar** ppRes = ( pCst? this->insert_external_operation( *this, nFun*nDir, nPar, pPar, nCst, pCst ):
-                              this->insert_external_operation( *this, nFun*nDir, nPar, pPar ) );
-
-      _ownODESLV = false;
-      FFOp* pOp = (*ppRes)->opdef().first;
-      if( policy > 0 )
-        _pODESLV = dynamic_cast<FFGradDE<SOLVER>*>(pOp)->_pODESLV; // set pointer to DAG copy
-#ifdef CRONOS__FFODESLV_TRACE
-      std::cerr << "FFGradDE<SOLVER> address in DAG: " << _pODESLV << std::endl;
-#endif
-      return ppRes;
+      size_t const nFun = _ptrObj->nf(), nDir = _nDir();   // the gradient w.r.t. map 1 only
+      return ( nCst? this->insert_external_operation( *this, nFun*nDir, nPar, pPar, nCst, pCst ):
+                     this->insert_external_operation( *this, nFun*nDir, nPar, pPar ) );
     }
 };
 
@@ -744,24 +767,13 @@ const
 #ifdef CRONOS__FFODESLV_TRACE
   std::cout << "FFODESLV::eval: FFVar\n";
   std::cerr << "ODE operation address: " << this << std::endl;
-  std::cerr << "ODE address in DAG: " << _pODESLV << std::endl;
+  std::cerr << "ODE address in DAG: " << _ptrObj << std::endl;
 #endif
 #ifdef CRONOS__FFODESLV_CHECK
-  assert( _pODESLV && nRes == _pODESLV->nf() && nVar == _nPar+_nCst );
+  assert( _ptrObj && nRes == _ptrObj->nf() && nVar == _nPar+_nCst );
 #endif
 
-  FFVar** ppRes = nullptr;
-  if( _into_other_dag( nVar, vVar ) ){
-    auto op = *this;                  // shares the solver ...
-    op._ownODESLV = true;             // ... so that the INSERTED copy deep-copies it (FFBaseDE copy constructor)
-    ppRes = ( _nCst? this->insert_external_operation( op, nRes, _nPar, vVar, _nCst, vVar+_nPar ):
-                     this->insert_external_operation( op, nRes, _nPar, vVar ) );
-    op._ownODESLV = false;            // the temporary must not delete the shared solver
-  }
-  else
-    ppRes = ( _nCst? this->insert_external_operation( *this, nRes, _nPar, vVar, _nCst, vVar+_nPar ):
-                     this->insert_external_operation( *this, nRes, _nPar, vVar ) );
-  //FFVar** ppRes = _set( _nPar, vVar, _nCst, vVar+_nPar, static_cast<SOLVER*>(data), _ownODESLV );
+  FFVar** ppRes = _insert( *this, nRes, nVar, vVar );   // in this DAG, or with the home of the solver in another
   for( unsigned j=0; j<nRes; ++j )
     vRes[j] = *(ppRes[j]);
 }
@@ -777,7 +789,7 @@ const
   std::cout << "FFODESLV::eval: FFDep\n";
 #endif
 #ifdef CRONOS__FFODESLV_CHECK
-  assert( _pODESLV && nRes == _pODESLV->nf() && nVar == _nPar+_nCst );
+  assert( _ptrObj && nRes == _ptrObj->nf() && nVar == _nPar+_nCst );
 #endif
 
   vRes[0] = 0;
@@ -797,7 +809,7 @@ const
   std::cout << "FFODESLV::eval: FFExpr\n";
 #endif
 #ifdef CRONOS__FFODESLV_CHECK
-  assert( _pODESLV && nVar == _nPar+_nCst && nRes == _pODESLV->nf() );
+  assert( _ptrObj && nVar == _nPar+_nCst && nRes == _ptrObj->nf() );
 #endif
 
   switch( FFExpr::options.LANG ){
@@ -821,22 +833,22 @@ FFDE<SOLVER>::eval
 const
 {
 #ifdef CRONOS__FFODESLV_TRACE
-  std::cerr << "FFODESLV::eval: double w/ ODE address " << _pODESLV << std::endl;
+  std::cerr << "FFODESLV::eval: double w/ ODE address " << _ptrObj << std::endl;
   for( unsigned i=0; i<nVar; ++i ) std::cout << "vVar[" << i << "] = " << vVar[i] << std::endl;
 #endif
 #ifdef CRONOS__FFODESLV_CHECK
-  assert( _pODESLV && nRes == _pODESLV->nf() && nVar == _nPar+_nCst );
+  assert( _ptrObj && nRes == _ptrObj->nf() && nVar == _nPar+_nCst );
 #endif
 
   _check_directions();
   std::vector<double> P;  _params( vVar, P );
-  if( _pODESLV->solve( P.data(), _nCst? vVar+_nPar: nullptr ) != SOLVER::NORMAL ){
+  if( _ptrObj->solve( P.data(), _nCst? vVar+_nPar: nullptr ) != SOLVER::NORMAL ){
     //for( unsigned i=0; i<nVar; ++i ) std::cout << "vVar[" << i << "] = " << vVar[i] << std::endl;
     throw std::runtime_error( "FFODESLV::eval double ** State integration failure\n" );
   }
 
   for( unsigned i=0; i<nRes; ++i )
-    vRes[i] = _pODESLV->val_function()[i];
+    vRes[i] = _ptrObj->val_function()[i];
 }
 
 template <class SOLVER>
@@ -850,7 +862,7 @@ const
   std::cout << "FFODESLV::eval: FADType<double>\n";
 #endif
 #ifdef CRONOS__FFODESLV_CHECK
-  assert( _pODESLV && nRes == _pODESLV->nf() && nVar == _nPar+_nCst );
+  assert( _ptrObj && nRes == _ptrObj->nf() && nVar == _nPar+_nCst );
 #endif
 
   std::vector<double> vVarVal( nVar );
@@ -858,16 +870,16 @@ const
   _check_directions();
   std::vector<double> P;  _params( vVarVal.data(), P );
   if( !_use_adjoint( _nPar, nRes ) ){
-    if( _pODESLV->solve_fsens( P.data(), _nCst? vVarVal.data()+_nPar: nullptr ) != SOLVER::NORMAL )
+    if( _ptrObj->solve_fsens( P.data(), _nCst? vVarVal.data()+_nPar: nullptr ) != SOLVER::NORMAL )
       throw std::runtime_error( "FFODESLV::eval FADType<double> ** Forward sensitivity integration failure\n" );
   }
   else{
-    if( _pODESLV->solve_asens( P.data(), _nCst? vVarVal.data()+_nPar: nullptr ) != SOLVER::NORMAL )
+    if( _ptrObj->solve_asens( P.data(), _nCst? vVarVal.data()+_nPar: nullptr ) != SOLVER::NORMAL )
       throw std::runtime_error( "FFODESLV::eval FADType<double> ** Adjoint sensitivity integration failure\n" );
   }
 
   for( unsigned k=0; k<nRes; ++k ){
-    vRes[k] = _pODESLV->val_function()[k];
+    vRes[k] = _ptrObj->val_function()[k];
     for( unsigned i=0; i<_nPar; ++i )
       vRes[k].setDepend( vVar[i] );
     for( unsigned j=0; j<vRes[k].size(); ++j ){
@@ -891,23 +903,18 @@ const
   std::cout << "FFODESLV::eval: FADType<FFVar>\n";
 #endif
 #ifdef CRONOS__FFODESLV_CHECK
-  assert( _pODESLV && nRes == _pODESLV->nf() && nVar >= _pODESLV->np() );
+  assert( _ptrObj && nRes == _ptrObj->nf() && nVar >= _ptrObj->np() );
 #endif
 
   std::vector<FFVar> vVarVal( nVar );
   for( unsigned i=0; i<nVar; ++i )
     vVarVal[i] = vVar[i].val();
-  FFVar const*const* vResVal = ( _nCst? this->insert_external_operation( *this, nRes, _nPar, vVarVal.data(), _nCst, vVarVal.data()+_nPar ):
-                                        this->insert_external_operation( *this, nRes, _nPar, vVarVal.data() ) );
+  FFVar const*const* vResVal = _insert( *this, nRes, nVar, vVarVal.data() );
 
   if( options.SYMDIFF.empty() ){
     FFGradDE<SOLVER> ResDer;
-    // No DAG copy of ODE - reuse FFDE<SOLVER> DAG copy
-    // Caveat is that passing a pointer to the orginal ODESLV object will create a separate object
-    // FFVar const*const* vResDer = ResDer( nVar, vVarVal.data(), _pODESLV, false );
-    // DAG copy of ODE - no resuse of FFDE<SOLVER> DAG copy
-    // Caveat is external data pointer may change
-    FFVar const*const* vResDer = ResDer._set( _nPar, vVarVal.data(), _nCst, vVarVal.data()+_nPar, _pODESLV, _ownODESLV, _name, true );   // the op's OWN solver: a COPY's registry is not the caller's
+    // the gradient operation shares the home of this one: the same solver in the DAG, the same options
+    FFVar const*const* vResDer = ResDer._set( _nPar, vVarVal.data(), _nCst, vVarVal.data()+_nPar, *this );
     for( unsigned k=0; k<nRes; ++k ){
       vRes[k] = *vResVal[k];
       for( unsigned i=0; i<_nPar; ++i )
@@ -934,7 +941,7 @@ const
 #ifdef CRONOS__FFODESLV_CHECK
         std::cout << "Sensitivity parameter #" << i << ": " << dVar << std::endl;
 #endif
-        vPar.push_back( i<_nPar? _pODESLV->var_parameter()[ _param_of_input( i ) ]: _pODESLV->var_constant()[i-_nPar] );
+        vPar.push_back( i<_nPar? _ptrObj->var_parameter()[ _param_of_input( i ) ]: _ptrObj->var_constant()[i-_nPar] );
         ndxPar.push_back( i );
         break;
       }
@@ -943,7 +950,7 @@ const
     FFDE<SOLVER> ResDer;
     // fdiff refuses a model it cannot differentiate (an expression with no derivative, say): its reason, not a null product
     std::string whyd;
-    auto pODESLVSEN = _pODESLV->fdiff( vPar.size(), vPar.data(), whyd );
+    auto pODESLVSEN = _ptrObj->fdiff( vPar.size(), vPar.data(), whyd );
     if( !pODESLVSEN )
       throw std::runtime_error( "FFODESLV ** SYMDIFF: the model cannot be forward-differentiated: " + whyd + "\n" );
     if( !pODESLVSEN->setup() ){
@@ -952,8 +959,8 @@ const
     }
     // the product has exactly the original parameters; give it the original's registry so its op takes the
     // same inputs, in the same order, with the same baseline
-    for( auto const& [u,spec] : _pODESLV->controls() ) pODESLVSEN->register_control( u );
-    FFVar const*const* vResDer = ResDer._set( _nPar, vVarVal.data(), _nCst, vVarVal.data()+_nPar, pODESLVSEN, -1, _name, true ); // transfer ownership of ODE data to DAG
+    for( auto const& [u,spec] : _ptrObj->controls() ) pODESLVSEN->register_control( u );
+    FFVar const*const* vResDer = ResDer._set( _nPar, vVarVal.data(), _nCst, vVarVal.data()+_nPar, *this, pODESLVSEN, _name ); // the product: a home of its own, derived from this one's, which owns it
     for( unsigned k=0; k<nRes; ++k ){
       vRes[k] = *vResVal[k];
       for( unsigned ii=0; ii<ndxPar.size(); ++ii )
@@ -979,17 +986,13 @@ const
   std::cout << "FFODESLV::deriv\n";
 #endif
 #ifdef CRONOS__FFODESLV_CHECK
-  assert( _pODESLV && nRes == _pODESLV->nf() && nVar == _nPar+_nCst );
+  assert( _ptrObj && nRes == _ptrObj->nf() && nVar == _nPar+_nCst );
 #endif
 
   if( options.SYMDIFF.empty() ){
     FFGradDE<SOLVER> ResDer;
-    // No DAG copy of ODE - reuse FFDE<SOLVER> DAG copy
-    // Caveat is that passing a pointer to the orginal ODESLV object will create a separate object
-    // FFVar const*const* vResDer = ResDer( nVar, vVar, _pODESLV, false ); // no copy of ODE data
-    // DAG copy of ODE - no resuse of FFDE<SOLVER> DAG copy
-    // Caveat is external data pointer may change
-    FFVar const*const* vResDer = ResDer._set( _nPar, vVar, _nCst, vVar+_nPar, _pODESLV, _ownODESLV, _name, true );   // the op's OWN solver: a COPY's registry is not the caller's
+    // the gradient operation shares the home of this one: the same solver in the DAG, the same options
+    FFVar const*const* vResDer = ResDer._set( _nPar, vVar, _nCst, vVar+_nPar, *this );
     for( unsigned k=0; k<nRes; ++k )
       for( unsigned i=0; i<nVar; ++i )
         vDer[k][i] = i<_nDir()? *vResDer[k+nRes*i]: 0;    // map 2 and constants: zero by contract
@@ -1007,7 +1010,7 @@ const
 #ifdef CRONOS__FFODESLV_CHECK
         std::cout << "Sensitivity parameter #" << i << ": " << dVar << std::endl;
 #endif
-        vPar.push_back( i<_nPar? _pODESLV->var_parameter()[ _param_of_input( i ) ]: _pODESLV->var_constant()[i-_nPar] );
+        vPar.push_back( i<_nPar? _ptrObj->var_parameter()[ _param_of_input( i ) ]: _ptrObj->var_constant()[i-_nPar] );
         ndxPar.push_back( i );
         break;
       }
@@ -1016,7 +1019,7 @@ const
     FFDE<SOLVER> ResDer;
     // fdiff refuses a model it cannot differentiate (an expression with no derivative, say): its reason, not a null product
     std::string whyd;
-    auto pODESLVSEN = _pODESLV->fdiff( vPar.size(), vPar.data(), whyd );
+    auto pODESLVSEN = _ptrObj->fdiff( vPar.size(), vPar.data(), whyd );
     if( !pODESLVSEN )
       throw std::runtime_error( "FFODESLV ** SYMDIFF: the model cannot be forward-differentiated: " + whyd + "\n" );
     if( !pODESLVSEN->setup() ){
@@ -1025,8 +1028,8 @@ const
     }
     // the product has exactly the original parameters; give it the original's registry so its op takes the
     // same inputs, in the same order, with the same baseline
-    for( auto const& [u,spec] : _pODESLV->controls() ) pODESLVSEN->register_control( u );
-    FFVar const*const* vResDer = ResDer._set( _nPar, vVar, _nCst, vVar+_nPar, pODESLVSEN, -1, _name, true ); // transfer ownership of ODE data to DAG
+    for( auto const& [u,spec] : _ptrObj->controls() ) pODESLVSEN->register_control( u );
+    FFVar const*const* vResDer = ResDer._set( _nPar, vVar, _nCst, vVar+_nPar, *this, pODESLVSEN, _name ); // the product: a home of its own, derived from this one's, which owns it
     for( unsigned k=0; k<nRes; ++k ){
       for( unsigned i=0; i<nVar; ++i )
         vDer[k][i] = 0;
@@ -1047,7 +1050,7 @@ const
   std::cout << "FFODESLV::eval: SLiftVar\n";
 #endif
 #ifdef CRONOS__FFODESLV_CHECK
-  assert( _pODESLV && nRes == _pODESLV->nf() && nVar == _nPar+_nCst );
+  assert( _ptrObj && nRes == _ptrObj->nf() && nVar == _nPar+_nCst );
 #endif
 
   vVar->env()->lift( nRes, vRes, nVar, vVar );
@@ -1064,21 +1067,10 @@ const
   std::cout << "FFGradDE<SOLVER>::eval: FFVar\n";
 #endif
 #ifdef CRONOS__FFODESLV_CHECK
-  assert( _pODESLV && nVar == _nPar+_nCst && nRes == _pODESLV->nf()*_nDir() );
+  assert( _ptrObj && nVar == _nPar+_nCst && nRes == _ptrObj->nf()*_nDir() );
 #endif
 
-  FFVar** ppRes = nullptr;
-  if( _into_other_dag( nVar, vVar ) ){
-    auto op = *this;                  // shares the solver ...
-    op._ownODESLV = true;             // ... so that the INSERTED copy deep-copies it (FFBaseDE copy constructor)
-    ppRes = ( _nCst? this->insert_external_operation( op, nRes, _nPar, vVar, _nCst, vVar+_nPar ):
-                     this->insert_external_operation( op, nRes, _nPar, vVar ) );
-    op._ownODESLV = false;            // the temporary must not delete the shared solver
-  }
-  else
-    ppRes = ( _nCst? this->insert_external_operation( *this, nRes, _nPar, vVar, _nCst, vVar+_nPar ):
-                     this->insert_external_operation( *this, nRes, _nPar, vVar ) );
-  //FFVar** ppRes = _set( _nPar, vVar, _nCst, vVar+_nPar, static_cast<SOLVER*>(data), _ownODESLV );
+  FFVar** ppRes = _insert( *this, nRes, nVar, vVar );   // in this DAG, or with the home of the solver in another
   for( unsigned j=0; j<nRes; ++j ) vRes[j] = *(ppRes[j]);
 }
 
@@ -1093,7 +1085,7 @@ const
   std::cout << "FFGradDE<SOLVER>::eval: FFDep\n";
 #endif
 #ifdef CRONOS__FFODESLV_CHECK
-  assert( _pODESLV && nVar == _nPar+_nCst && nRes == _pODESLV->nf()*_nDir() );
+  assert( _ptrObj && nVar == _nPar+_nCst && nRes == _ptrObj->nf()*_nDir() );
 #endif
 
   vRes[0] = 0;
@@ -1113,7 +1105,7 @@ const
   std::cout << "FFGradDE<SOLVER>::eval: FFExpr\n";
 #endif
 #ifdef CRONOS__FFODESLV_CHECK
-  assert( _pODESLV && nVar == _nPar+_nCst && nRes == _pODESLV->nf()*_nDir() );
+  assert( _ptrObj && nVar == _nPar+_nCst && nRes == _ptrObj->nf()*_nDir() );
 #endif
 
   switch( FFExpr::options.LANG ){
@@ -1140,22 +1132,22 @@ const
   std::cout << "FFGradDE<SOLVER>::eval: double\n";
 #endif
 #ifdef CRONOS__FFODESLV_CHECK
-  assert( _pODESLV && nVar == _nPar+_nCst && nRes == _pODESLV->nf()*_nDir() );
+  assert( _ptrObj && nVar == _nPar+_nCst && nRes == _ptrObj->nf()*_nDir() );
 #endif
 
   _check_directions();
   std::vector<double> P;  _params( vVar, P );
-  if( !_use_adjoint( _nPar, _pODESLV->nf() ) ){
-    if( _pODESLV->solve_fsens( P.data(), _nCst? vVar+_nPar: nullptr ) != SOLVER::NORMAL )
+  if( !_use_adjoint( _nPar, _ptrObj->nf() ) ){
+    if( _ptrObj->solve_fsens( P.data(), _nCst? vVar+_nPar: nullptr ) != SOLVER::NORMAL )
       throw std::runtime_error( "FFGradDE<SOLVER>::eval double ** Forward sensitivity integration failure\n" );
   }
   else{
-    if( _pODESLV->solve_asens( P.data(), _nCst? vVar+_nPar: nullptr ) != SOLVER::NORMAL )
+    if( _ptrObj->solve_asens( P.data(), _nCst? vVar+_nPar: nullptr ) != SOLVER::NORMAL )
       throw std::runtime_error( "FFGradDE<SOLVER>::eval double ** Adjoint sensitivity integration failure\n" );
   }
 
   for( unsigned i=0, k=0; i<_nDir(); ++i )
-    for( unsigned j=0; j<_pODESLV->nf(); ++j, ++k )
+    for( unsigned j=0; j<_ptrObj->nf(); ++j, ++k )
       vRes[k] = _dfdp( i, j );
 }
 
@@ -1170,7 +1162,7 @@ const
   std::cout << "FFGradDE<SOLVER>::eval: SLiftVar\n";
 #endif
 #ifdef CRONOS__FFODESLV_CHECK
-  assert( _pODESLV && nVar == _nPar+_nCst && nRes == _pODESLV->nf()*_nDir() );
+  assert( _ptrObj && nVar == _nPar+_nCst && nRes == _ptrObj->nf()*_nDir() );
 #endif
 
   vVar->env()->lift( nRes, vRes, nVar, vVar );

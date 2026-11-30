@@ -120,15 +120,15 @@ int main(){
       std::vector<FFModel::InputArg> arg;
       for( auto const& [w,dom] : m.I.var_declared_input() ){ std::vector<FFVar> dv; for( size_t i : m.I.parameter_index( w ) ) dv.push_back( V[i] ); arg.emplace_back( w, dv ); }
       FFODESLV OpODE;  std::vector<FFVar> const F = OpODE( arg, &m.I, FFODESLV::SHALLOW );
-      FFODESLV::options.SYMDIFF.clear();                                      // NUMERIC: the forward sensitivities, across the jump
+      OpODE.options.SYMDIFF.clear();                                          // NUMERIC: the forward sensitivities, across the jump
       try{ auto const dF = NLP.FAD( F, V );  std::vector<double> dv( dF.size() );  NLP.eval( dF, dv, V, P );
            wn = 0.;  for( size_t j = 0; ok && j < F.size(); ++j ) for( size_t i = 0; i < V.size(); ++i ) wn = std::max( wn, std::fabs( dv[j*V.size()+i] - G[i][j] ) ); }
       catch( std::exception const& ){ wn = 1.; }
-      FFODESLV::options.SYMDIFF = V;                                          // SYMBOLIC: fdiff, the transition carried into the product
+      OpODE.options.SYMDIFF = V;                                              // SYMBOLIC: fdiff, the transition carried into the product
       try{ auto const dF = NLP.FAD( F, V );  std::vector<double> dv( dF.size() );  NLP.eval( dF, dv, V, P );
            ws = 0.;  for( size_t j = 0; ok && j < F.size(); ++j ) for( size_t i = 0; i < V.size(); ++i ) ws = std::max( ws, std::fabs( dv[j*V.size()+i] - G[i][j] ) ); }
       catch( std::exception const& e ){ ws = 1.;  std::printf( "  SYMDIFF threw: %s\n", e.what() ); }
-      FFODESLV::options.SYMDIFF.clear(); }
+      OpODE.options.SYMDIFF.clear(); }
     check( su && wn < 1e-9, "as a DAG operation: the NUMERIC derivative (SYMDIFF empty) == solve_fsens", su? wn: 1. );
     check( su && ws < 1e-9, "as a DAG operation: the SYMBOLIC derivative (SYMDIFF = all) == solve_fsens (was refused)", su? ws: 1. ); }
   for( bool lift : { false, true } ){                                         // FFModel::fdiff carries the transition: the product holds

@@ -142,11 +142,11 @@ Example -- x(1) for x' = -p x, x(0) = 1, as a DAG variable of P:
              "ADJOINT when np > NP2NF * nf, else FORWARD (default)")
       .export_values();
 
-  // --- FFODESLV Options (static: shared by every FFODESLV and FFGradODESLV)
-  // ---
-  py::class_<mc::FFODESLV::FFBaseDE_t::Options>(pyFFODESLV, "Options", R"doc(
-Options of FFODESLV and FFGradODESLV, shared by all operations (class-level:
-``FFODESLV.options``).
+  // --- FFODESLV Options: those of the operations on a solver in a DAG (its home,
+  // mc::FFHOME), reached from the handle that made the insertion ---
+  py::class_<mc::FFODESLV::FFBaseDE_t::Options, std::shared_ptr<mc::FFODESLV::FFBaseDE_t::Options>>(pyFFODESLV, "Options", R"doc(
+Options of the FFODESLV and FFGradODESLV operations on a solver in a DAG
+(``op.options``, where ``op = FFODESLV()`` made the insertion).
 )doc")
       .def_readwrite("SYMDIFF", &mc::FFODESLV::FFBaseDE_t::Options::SYMDIFF, R"doc(
 Inputs or constants of the operation differentiated SYMBOLICALLY; the others
@@ -158,12 +158,14 @@ Parameter-to-output ratio above which AUTO uses adjoint sensitivities.
       .def_readwrite("GRADIENT", &mc::FFODESLV::FFBaseDE_t::Options::GRADIENT, R"doc(
 Sensitivity mode: FFODESLV.FORWARD, ADJOINT or AUTO.
 )doc");
-  pyFFODESLV.def_property_static(
-      "options", [](py::object) -> mc::FFODESLV::FFBaseDE_t::Options&
-      { return mc::FFODESLV::FFBaseDE_t::options; },
-      [](py::object, mc::FFODESLV::FFBaseDE_t::Options const& o)
-      { mc::FFODESLV::FFBaseDE_t::options = o; }, py::return_value_policy::reference,
-      "Options shared by every FFODESLV and FFGradODESLV operation.");
+  pyFFODESLV.def_property(
+      "options", [](mc::FFODESLV& self) { return self.share_options(); },
+      [](mc::FFODESLV& self, mc::FFODESLV::FFBaseDE_t::Options const& o) { self.home_options() = o; },
+      R"doc(
+Options of the operations this handle inserts: those of the solver's home in
+the DAG, shared by every operation on that solver there (the gradient operation
+included). They may be changed after the insertion, and the operations follow.
+)doc");
 
   // --- FFODESLV Main Class ---
   pyFFODESLV.def(py::init<>(), "Default constructor.")

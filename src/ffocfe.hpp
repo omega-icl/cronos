@@ -339,7 +339,8 @@ public:
       return *(_set( nStaColl, pStaColl, nInpColl, pInpColl, nCst, pCst, pOCFESLV, policy, name )[iDep]);
     }
 
-  OCFESLV* pOCFESLV
+  //! @brief The solver of the operation: the copy that the operation holds (COPY) or the solver given
+  OCFESLV* pSolver
     ()
     const
     { //std::cerr << "OCFESLV address retreived: " << _pOCFESLV << std::endl;
@@ -563,7 +564,8 @@ public:
       return *(_set( nStaColl, pStaColl, nInpColl, pInpColl, nCst, pCst, pOCFESLV, policy, name )[iDep]);
     }
 
-  OCFESLV* pOCFESLV
+  //! @brief The solver of the operation: the copy that the operation holds (COPY) or the solver given
+  OCFESLV* pSolver
     ()
     const
     { //std::cerr << "OCFESLV address retreived: " << _pOCFESLV << std::endl;
@@ -1516,7 +1518,8 @@ public:
     const
     { return _L.nIn(); }
 
-  OCFESLV* pOCFESLV
+  //! @brief The solver of the operation: the copy that the operation holds (COPY) or the solver given
+  OCFESLV* pSolver
     ()
     const
     { return _pOCFESLV; }

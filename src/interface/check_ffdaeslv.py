@@ -81,11 +81,11 @@ y = OpODE({p: [P]}, B)                                # one-map form
 check(len(y) == 1, "one output: x(1)  [%s]" % y[0])
 check(close(G.eval(y, [P], [0.7]), [math.exp(-0.7)], 1e-8), "eval: x(1) == exp(-0.7)")
 for mode in (FFDAESLV.FORWARD, FFDAESLV.ADJOINT):
-    FFDAESLV.options.GRADIENT = mode
+    OpODE.options.GRADIENT = mode
     for d in ("fdiff", "bdiff"):
         J = jacobian(G, y, [P], [0.7], d)
         check(close(J, [[-math.exp(-0.7)]], 1e-7), "%s, %s: dx(1)/dP == -exp(-0.7)" % (mode.name, d))
-FFDAESLV.options.GRADIENT = FFDAESLV.AUTO
+OpODE.options.GRADIENT = FFDAESLV.AUTO
 
 # %% [markdown]
 # ## B. The model of `ODESLV_test1`, against the C++ driver
@@ -274,23 +274,31 @@ RA, E6 = math.sqrt(XV * math.exp(-.4 * KV) + DV), math.exp(-.6 * KV)
 J_REF = [[-.2 * XV * math.exp(-KV) / RA - .6 * RA * E6, .5 * E6 / RA, .5 * math.exp(-KV) / RA]]
 check(close(G5.eval(y5, V5, [KV, DV, XV]), [RA * E6], 1e-8), "eval: x(1) == closed form, across the stop")
 check(close(jacobian(G5, y5, V5, [KV, DV, XV]), J_REF, 1e-7), "numeric (SYMDIFF empty): dx(1)/d(k, d, x0) == closed form")
-FFDAESLV.options.SYMDIFF = V5
+OpODE.options.SYMDIFF = V5
 try:
     for dd in ("fdiff", "bdiff"):
         check(close(jacobian(G5, y5, V5, [KV, DV, XV], dd), J_REF, 1e-7),
               "symbolic (SYMDIFF = all), %s: dx(1)/d(k, d, x0) == closed form" % dd)
 except RuntimeError as e:
     check(False, "symbolic (SYMDIFF = all): %s" % str(e)[:80])
-FFDAESLV.options.SYMDIFF = []
+OpODE.options.SYMDIFF = []
 
 # %% [markdown]
-# ## G. Options (class-level)
+# ## G. Options (of the operation handle)
+#
+# The options belong to the operations a handle inserts -- to the home of the solver in the DAG -- and may be changed
+# after the insertion; another handle has its own.
 
 # %%
-print("  FFDAESLV.options: GRADIENT", FFDAESLV.options.GRADIENT, "| NP2NF", FFDAESLV.options.NP2NF)
-FFDAESLV.options.NP2NF = 5.
-check(FFDAESLV.options.NP2NF == 5., "options are shared and writable")
-FFDAESLV.options.NP2NF = 3.
+print("  OpODE.options: GRADIENT", OpODE.options.GRADIENT, "| NP2NF", OpODE.options.NP2NF)
+OpODE.options.NP2NF = 5.
+check(OpODE.options.NP2NF == 5., "the options of the handle are writable")
+check(FFDAESLV().options.NP2NF == 3., "another handle has its own options")
+OpODE.options.NP2NF = 3.
+o_keep = OpODE.options
+o_keep.GRADIENT = FFDAESLV.FORWARD
+check(OpODE.options.GRADIENT == FFDAESLV.FORWARD, "options is a reference to the handle's options, not a copy")
+OpODE.options.GRADIENT = FFDAESLV.AUTO
 
 # %% [markdown]
 # ## Summary

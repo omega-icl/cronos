@@ -103,17 +103,17 @@ int main()
       std::vector<FFVar> vFT = OpDAE( vA, &MT, FFDAESLV::SHALLOW );
       // x(1) = ( a e^{-k/2} + d ) e^{-k/2}
       double const eh = std::exp( -0.5*K ), dFdd = eh;
-      FFDAESLV::options.SYMDIFF.clear();
+      OpDAE.options.SYMDIFF.clear();
       std::vector<FFVar> const dFT = GT.FAD( vFT, vP );
       std::vector<double> dGT( dFT.size(), 0. );
       GT.eval( dFT.size(), dFT.data(), dGT.data(), vP.size(), vP.data(), dPT.data() );
       check( "numeric d x(1)/dd through the DAG", dGT[2], dFdd, 1e-7 );
       std::vector<double> dST( 3, 1e30 );  bool sym = true;
-      FFDAESLV::options.SYMDIFF = vP;
+      OpDAE.options.SYMDIFF = vP;
       try{ std::vector<FFVar> const dFS = GT.FAD( vFT, vP );
            GT.eval( dFS.size(), dFS.data(), dST.data(), vP.size(), vP.data(), dPT.data() ); }
       catch( std::exception const& e ){ sym = false;  std::cout << "    SYMDIFF threw: " << e.what() << "\n"; }
-      FFDAESLV::options.SYMDIFF.clear();
+      OpDAE.options.SYMDIFF.clear();
       check_bool( "SYMDIFF differentiates across the transition (was refused)", sym );
       check( "symbolic d x(1)/dk", dST[0], -A*eh*eh - 0.5*DV*eh, 1e-7 );
       check( "symbolic d x(1)/da", dST[1], eh*eh,                1e-7 );

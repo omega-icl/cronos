@@ -16,6 +16,7 @@
 #include "ffblock.hpp"
 #include "ffinv.hpp"
 #include "ffmodel.hpp"
+#include "ffhome.hpp"
 
 namespace mc
 {
@@ -224,6 +225,25 @@ class BASE_DE
     { if( _dag ) _resolve_sensitivity_index(); }
 
   bool _resolve_sensitivity_index();
+
+  //! @brief Stamps of the content of the solver, for the DAG operations that hold a copy of it (mc::FFHOME, see
+  //! uid()): one per set of sensitivity directions resolved since the last setup.
+  std::map<std::vector<size_t>,size_t> _uidOfDir;
+  size_t _uid = 0;
+  //! @brief The stamp of the directions just resolved: drawn on their first occurrence since the last setup.
+  void _uid_stamp
+    ()
+    { auto it = _uidOfDir.find( _ndxSEN );
+      if( it == _uidOfDir.end() ) it = _uidOfDir.emplace( _ndxSEN, ffhome_uid() ).first;
+      _uid = it->second; }
+  //! @brief A setup of the model: another content, other stamps.
+  void _uid_reset
+    ()
+    { _uidOfDir.clear(); _uid = 0; }
+  //! @brief An independent copy of @p IVP -- the same description, options and registered controls: its stamps.
+  void _uid_from
+    ( BASE_DE const& IVP )
+    { _uidOfDir = IVP._uidOfDir; _uid_stamp(); }
 
   //! @brief Worst |hidden level| at the last stop that carried a declared jump; 0 where none applies.
   double                               _icHidRes = 0.;
@@ -669,6 +689,14 @@ class BASE_DE
   std::vector<size_t> const& sensitivity_index
     () const override
     { return _ndxSEN; }
+
+  //! @brief Stamp of the content of the solver -- the model as set up and the sensitivity directions that its
+  //! registered controls make -- by which a DAG that holds a COPY of the solver finds it again (mc::FFHOME,
+  //! mc::ffhome_uid): drawn at setup for each set of directions, found again when the controls return to a set
+  //! they had, and kept by a copy (setup( other )).  0 before setup.
+  size_t uid
+    () const
+    { return _uid; }
 
   //! @brief One recorded point of a trajectory: a time and a flat value block.  Hoisted from
   //! ODESLV_BASE on 2026-10-21 so DAESLV records the SAME way rather than in parallel -- both
@@ -2798,10 +2826,12 @@ BASE_DE::_resolve_sensitivity_index
 ()
 {
   _ndxSEN.clear();
+  _uid = 0;                                       // no stamp until the directions are resolved
   if( controls().empty() ){                       // nothing registered: differentiate w.r.t. everything
     _ndxSEN.resize( _np );
     for( size_t i=0; i<_np; ++i ) _ndxSEN[i] = i;
     _nsen = _np;
+    _uid_stamp();
     return true;
   }
   // A control's DOFs are its parameters, parameter_index() -- the one map from a declared input to the extracted
@@ -2822,6 +2852,7 @@ BASE_DE::_resolve_sensitivity_index
     _ndxSEN.insert( _ndxSEN.end(), ndx.begin(), ndx.end() );
   }
   _nsen = _ndxSEN.size();
+  _uid_stamp();
   return true;
 }
 

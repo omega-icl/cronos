@@ -122,7 +122,6 @@ int main()
     F.assign( 2, 0. );  o.NLP.eval( o.F, F, std::vector<mc::FFVar>{ o.pp }, std::vector<double>{ p } );
     auto const d = o.NLP.FAD( o.F, std::vector<mc::FFVar>{ o.pp } );
     dF.assign( d.size(), 0. );  o.NLP.eval( d, dF, std::vector<mc::FFVar>{ o.pp }, std::vector<double>{ p } ); };
-  mc::FFODESLV::options.SYMDIFF.clear();                                // numeric route in the threads
   std::vector<std::vector<double>> Ft( NTH ), dFt( NTH ), Fs( NTH ), dFs( NTH );
   { std::vector<std::thread> th( NTH );
     for( unsigned i = 0; i < NTH; ++i ) th[i] = std::thread( value_and_numeric, std::ref( ops[i] ), pv[i], std::ref( Ft[i] ), std::ref( dFt[i] ) );
@@ -132,10 +131,10 @@ int main()
   check( bit, "B1 " + std::to_string( NTH ) + " ops evaluated in threads: value and numeric derivative BITWISE EQUAL to serial" );
   double wsn = 0., wfd = 0.;
   for( unsigned i = 0; i < NTH; ++i ){
-    mc::FFODESLV::options.SYMDIFF = { ops[i].pp };
+    ops[i].op.options.SYMDIFF = { ops[i].pp };                           // the options of this operation, in its DAG
     auto const d = ops[i].NLP.FAD( ops[i].F, std::vector<mc::FFVar>{ ops[i].pp } );
     std::vector<double> dS( d.size() );  ops[i].NLP.eval( d, dS, std::vector<mc::FFVar>{ ops[i].pp }, std::vector<double>{ pv[i] } );
-    mc::FFODESLV::options.SYMDIFF.clear();
+    ops[i].op.options.SYMDIFF.clear();
     double const h = 1e-6 * pv[i];  std::vector<double> Fp( 2 ), Fm( 2 );
     ops[i].NLP.eval( ops[i].F, Fp, std::vector<mc::FFVar>{ ops[i].pp }, std::vector<double>{ pv[i] + h } );
     ops[i].NLP.eval( ops[i].F, Fm, std::vector<mc::FFVar>{ ops[i].pp }, std::vector<double>{ pv[i] - h } );

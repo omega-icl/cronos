@@ -152,9 +152,9 @@ int main()
     std::ostringstream o; o << "B1 op value == solve_state (worst rel " << w << ")"; check( w < 1e-9, o.str() ); }
 
   auto jac = [&]( std::vector<mc::FFVar> const& sym ){                         // d[k*nX + col]
-    mc::FFODESLV::options.SYMDIFF = sym;
+    op.options.SYMDIFF = sym;                                                // the options of the operation in the DAG
     auto const dF = NLP.FAD( Fop, vX );  std::vector<double> d( dF.size() );  NLP.eval( dF, d, vX, vXv );
-    mc::FFODESLV::options.SYMDIFF.clear();  return d; };
+    op.options.SYMDIFF.clear();  return d; };
   // scaled error of the op's column for parameter i against the reference row i
   auto col_err = [&]( std::vector<double> const& d, std::vector<size_t> const& cols ){
     double w = 0.;

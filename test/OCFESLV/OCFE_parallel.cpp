@@ -264,7 +264,7 @@ static bool print_identity_diagnostics
 
   std::cout << "\n" << title << " external-operation identity diagnostics:\n";
   std::cout << "  source op=" << src_op
-            << "  pOCFESLV=" << src_op->pOCFESLV()
+            << "  pSolver=" << src_op->pSolver()
             << "  FFOp::data=" << src_op->data << "\n";
 
   bool ok = true;
@@ -276,14 +276,14 @@ static bool print_identity_diagnostics
     }
 
     // every copy must execute on its OWN solver (a deep copy), whatever the source's policy
-    bool const unique_exec_oc = op->pOCFESLV() && op->pOCFESLV() != src_op->pOCFESLV();
-    bool const shared_exec_oc = op->pOCFESLV() && op->pOCFESLV() == src_op->pOCFESLV();
+    bool const unique_exec_oc = op->pSolver() && op->pSolver() != src_op->pSolver();
+    bool const shared_exec_oc = op->pSolver() && op->pSolver() == src_op->pSolver();
     bool const exec_policy_ok = unique_exec_oc;
     bool const same_identity  = op->data == src_op->data;
-    bool const identity_not_exec = op->data != static_cast<void const*>( op->pOCFESLV() );
+    bool const identity_not_exec = op->data != static_cast<void const*>( op->pSolver() );
 
     std::cout << "  copy[" << i << "] op=" << op
-              << "  pOCFESLV=" << op->pOCFESLV()
+              << "  pSolver=" << op->pSolver()
               << "  FFOp::data=" << op->data
               << "  unique_exec_oc=" << ( unique_exec_oc ? "yes" : "NO" )
               << "  shared_exec_oc=" << ( shared_exec_oc ? "yes" : "NO" )

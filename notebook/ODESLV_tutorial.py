@@ -399,7 +399,7 @@ ax.view_init(elev=25, azim=200)
 plt.show()
 
 
-# We can also evaluate the derivatives of the two outputs $x_{C,1}, x_{B,2}$ with respect to any of the inputs $\tau_1,T_1,\tau_2,T_2$. The derivatives of the `FFODESLV` operations are computed by forward or adjoint sensitivity analysis (`FFODESLV.options.GRADIENT`):
+# We can also evaluate the derivatives of the two outputs $x_{C,1}, x_{B,2}$ with respect to any of the inputs $\tau_1,T_1,\tau_2,T_2$. The derivatives of the `FFODESLV` operations are computed by forward or adjoint sensitivity analysis (`OpIVP.options.GRADIENT`, the options of the handle that embedded the solver):
 
 # In[20]:
 

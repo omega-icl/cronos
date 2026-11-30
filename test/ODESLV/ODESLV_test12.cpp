@@ -189,11 +189,12 @@ int main()
   size_t const nf = REF->nf();
   std::vector<double> P1 = P0; P1[1] *= 1.3;  REF->solve( P1 ); auto const F1 = REF->val_function();  delete REF;
 
-  auto dcol = [&]( mc::FFGraph& NLP, std::vector<mc::FFVar> const& F, std::vector<mc::FFVar> const& vX,
+  // the derivative with SYMDIFF = sym in the options of the operation Op made -- those of its solver in the DAG
+  auto dcol = [&]( mc::FFODESLV& Op, mc::FFGraph& NLP, std::vector<mc::FFVar> const& F, std::vector<mc::FFVar> const& vX,
                    std::vector<double> const& vXv, std::vector<mc::FFVar> const& sym ){
-    mc::FFODESLV::options.SYMDIFF = sym;
+    Op.options.SYMDIFF = sym;
     auto const dF = NLP.FAD( F, vX ); std::vector<double> dFv( dF.size() ); NLP.eval( dF, dFv, vX, vXv );
-    mc::FFODESLV::options.SYMDIFF.clear();  return dFv; };                                   // [k*nX + u]
+    Op.options.SYMDIFF.clear();  return dFv; };                                              // [k*nX + u]
 
   for( int policy : { (int)mc::FFODESLV::SHALLOW, (int)mc::FFODESLV::COPY } ){
     std::string const pn = policy? "COPY": "SHALLOW";
@@ -221,15 +222,15 @@ int main()
     w = 0.; for( size_t k=0;k<nf;++k ) w = std::max( w, rel( Fv[k], F1[k] ) );
     { std::ostringstream o; o << pn << ": x10 driven through the DAG (x1.3, same op) == solve_state (worst rel " << w << ")"; check( w < 1e-8, o.str() ); }
     try{
-      auto const dN = dcol( NLP, F, vX, vXv, {} );                          // numeric
+      auto const dN = dcol( OpODE, NLP, F, vX, vXv, {} );                          // numeric
       double wn = 0., z = 0.;
       for( size_t k=0;k<nf;++k ){ for( size_t u=0;u<4;++u ) wn = std::max( wn, rel( dN[k*nX+u], G0[pcol[u]][k] ) ); z = std::max( z, std::fabs( dN[k*nX+4] ) ); }
       { std::ostringstream o; o << pn << " numeric: dF/d(map 1) (worst rel " << wn << ")"; check( wn < 1e-6, o.str() ); }
       { std::ostringstream o; o << pn << " numeric: dF/dx10 (map 2) is ZERO by contract (max |.| " << z << ")"; check( z == 0., o.str() ); }
-      auto const dS = dcol( NLP, F, vX, vXv, std::vector<mc::FFVar>( vX.begin(), vX.begin()+4 ) );
+      auto const dS = dcol( OpODE, NLP, F, vX, vXv, std::vector<mc::FFVar>( vX.begin(), vX.begin()+4 ) );
       double ws = 0.; for( size_t k=0;k<nf;++k ) for( size_t u=0;u<4;++u ) ws = std::max( ws, rel( dS[k*nX+u], G0[pcol[u]][k] ) );
       { std::ostringstream o; o << pn << " symbolic SYMDIFF=map 1: (worst rel " << ws << ")"; check( ws < 1e-6, o.str() ); }
-      auto const dX = dcol( NLP, F, vX, vXv, { x10 } );                    // SYMDIFF reaches into map 2
+      auto const dX = dcol( OpODE, NLP, F, vX, vXv, { x10 } );                    // SYMDIFF reaches into map 2
       double wx = 0.; for( size_t k=0;k<nf;++k ) wx = std::max( wx, rel( dX[k*nX+4], G0[1][k] ) );
       { std::ostringstream o; o << pn << " symbolic SYMDIFF={x10}: a map-2 input differentiated symbolically (worst rel " << wx << ")"; check( wx < 1e-6, o.str() ); }
     } catch( std::exception& e ){ check( false, pn + " derivatives threw: " + e.what() ); }
@@ -287,13 +288,13 @@ int main()
     double w = 0.; for( size_t j=0;j<nf;++j ) w = std::max( w, rel( Fv[j], FK[j] ) );
     { std::ostringstream o; o << "value, K passed through the DAG as a constant (worst rel " << w << ")"; check( w < 1e-8, o.str() ); }
     try{
-      auto const dN = dcol( NLP, F, vX, vXv, {} );
+      auto const dN = dcol( Op, NLP, F, vX, vXv, {} );
       double z = 0.; for( size_t j=0;j<nf;++j ) z = std::max( z, std::fabs( dN[j*nX+5] ) );
       { std::ostringstream o; o << "numeric: dF/dK is ZERO by contract (max |.| " << z << ")"; check( z == 0., o.str() ); }
-      auto const dK = dcol( NLP, F, vX, vXv, { k } );
+      auto const dK = dcol( Op, NLP, F, vX, vXv, { k } );
       double wk = 0.; for( size_t j=0;j<nf;++j ) wk = std::max( wk, rel( dK[j*nX+5], GK[iK][j] ) );
       { std::ostringstream o; o << "SYMDIFF={K}: symbolic derivative along a CONSTANT == FSA with K as an input (worst rel " << wk << ")"; check( wk < 1e-6, o.str() ); }
-      auto const dB = dcol( NLP, F, vX, vXv, { tf, k } );
+      auto const dB = dcol( Op, NLP, F, vX, vXv, { tf, k } );
       double wb = 0.; for( size_t j=0;j<nf;++j ){ wb = std::max( wb, rel( dB[j*nX+0], GK[ 0 ][j] ) ); wb = std::max( wb, rel( dB[j*nX+5], GK[iK][j] ) ); }
       { std::ostringstream o; o << "SYMDIFF={TF,K}: an input and a constant together (worst rel " << wb << ")"; check( wb < 1e-6, o.str() ); }
     } catch( std::exception& e ){ check( false, std::string("constant derivatives threw: ") + e.what() ); }
@@ -324,7 +325,7 @@ int main()
                                 { h.X10, {x10} }, { h.TF, {tf} } }, IVP, mc::FFODESLV::COPY );
       std::vector<mc::FFVar> one{ F1 }; std::vector<double> v1( 1 ); NLP.eval( one, v1, vX, vXv );
       std::ostringstream o; o << "one-map, idep=1: the single output == F[1] (rel " << rel( v1[0], F2[1] ) << ")"; check( rel( v1[0], F2[1] ) < 1e-8, o.str() ); }
-    auto const dS = dcol( NLP, F, vX, vXv, vX ); size_t const nX = vX.size();
+    auto const dS = dcol( Op, NLP, F, vX, vXv, vX ); size_t const nX = vX.size();
     double ws = 0.; for( size_t j=0;j<nf;++j ) for( size_t u=0;u<nX;++u ) ws = std::max( ws, rel( dS[j*nX+u], G2[pc[u]][j] ) );
     { std::ostringstream o; o << "n_node=2 symbolic: dF/d(8 inputs) (worst rel " << ws << ")"; check( ws < 1e-6, o.str() ); }
     delete IVP; }

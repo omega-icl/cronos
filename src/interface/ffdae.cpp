@@ -142,11 +142,11 @@ as a DAG variable of P:
              "ADJOINT when np > NP2NF * nf, else FORWARD (default)")
       .export_values();
 
-  // --- FFDAESLV Options (static: shared by every FFDAESLV and FFGradDAESLV)
-  // ---
-  py::class_<mc::FFDAESLV::FFBaseDE_t::Options>(pyFFDAESLV, "Options", R"doc(
-Options of FFDAESLV and FFGradDAESLV, shared by all operations (class-level:
-``FFDAESLV.options``).
+  // --- FFDAESLV Options: those of the operations on a solver in a DAG (its home,
+  // mc::FFHOME), reached from the handle that made the insertion ---
+  py::class_<mc::FFDAESLV::FFBaseDE_t::Options, std::shared_ptr<mc::FFDAESLV::FFBaseDE_t::Options>>(pyFFDAESLV, "Options", R"doc(
+Options of the FFDAESLV and FFGradDAESLV operations on a solver in a DAG
+(``op.options``, where ``op = FFDAESLV()`` made the insertion).
 )doc")
       .def_readwrite("SYMDIFF", &mc::FFDAESLV::FFBaseDE_t::Options::SYMDIFF, R"doc(
 Inputs or constants of the operation differentiated SYMBOLICALLY; the others
@@ -158,12 +158,14 @@ Parameter-to-output ratio above which AUTO uses adjoint sensitivities.
       .def_readwrite("GRADIENT", &mc::FFDAESLV::FFBaseDE_t::Options::GRADIENT, R"doc(
 Sensitivity mode: FFDAESLV.FORWARD, ADJOINT or AUTO.
 )doc");
-  pyFFDAESLV.def_property_static(
-      "options", [](py::object) -> mc::FFDAESLV::FFBaseDE_t::Options&
-      { return mc::FFDAESLV::FFBaseDE_t::options; },
-      [](py::object, mc::FFDAESLV::FFBaseDE_t::Options const& o)
-      { mc::FFDAESLV::FFBaseDE_t::options = o; }, py::return_value_policy::reference,
-      "Options shared by every FFDAESLV and FFGradDAESLV operation.");
+  pyFFDAESLV.def_property(
+      "options", [](mc::FFDAESLV& self) { return self.share_options(); },
+      [](mc::FFDAESLV& self, mc::FFDAESLV::FFBaseDE_t::Options const& o) { self.home_options() = o; },
+      R"doc(
+Options of the operations this handle inserts: those of the solver's home in
+the DAG, shared by every operation on that solver there (the gradient operation
+included). They may be changed after the insertion, and the operations follow.
+)doc");
 
   // --- FFDAESLV Main Class ---
   pyFFDAESLV.def(py::init<>(), "Default constructor.")

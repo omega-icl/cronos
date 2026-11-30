@@ -466,7 +466,10 @@ public:
   bool setup
     ( DAESLV_IDAS const& IVP )
     { std::lock_guard<std::recursive_mutex> dag_lock_( dag_mutex() );  _copy_description( IVP );
-      options = IVP.options;  return setup(); }
+      options = IVP.options;
+      if( !setup() ) return false;
+      _uid_from( IVP );            // the same content: the stamps of the original (BASE_DE::uid)
+      return true; }
 
   //! @brief Pointer forms of the sensitivity solves, which the FF operations call.  They forward to
   //! the vector forms; the sizes are np() and the number of constants.
@@ -1703,12 +1706,13 @@ DAESLV_IDAS::setup
   // Serialise the EXTRACTION, as ODESLV_CVODES::setup() does.  FFModel::dag_mutex() states the
   // contract: setups are locked -- recursively, because they nest -- while solves are not, each
   // solver evaluating on its own working DAG afterwards.  A DAG operation builds one solver per
-  // thread (FFBaseDE's copy constructor: new SOLVER, then setup( *Op._pODESLV )), and every one of
+  // thread (the copy of its home in each DAG, mc::ffde_copy: a new SOLVER, then setup( other )), and every one of
   // those setups extracts into the user DAG the threads SHARE.  DAESLV took this lock in
   // setup( IVP ) only, so the nested setup() ran unserialised and a multi-threaded veval of an
   // FFDAESLV raced -- fine at MAXTHREAD=1, throwing above it, where the same sweep over an
   // FFODESLV was fine (reported 2026-10-24).
   std::lock_guard<std::recursive_mutex> dag_lock_( dag_mutex() );   // see FFModel::dag_mutex()
+  _uid_reset();                    // another setup: another content for the DAG operations (BASE_DE::uid)
   if( !_molSetupRunning ){
     _mol.reset();  _molDag.reset();  _molXc.clear();  _molParam.clear();
     if( distributed_in_space() ) return _setup_mol();                // the method of lines

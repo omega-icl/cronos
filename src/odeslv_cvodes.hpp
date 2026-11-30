@@ -570,6 +570,7 @@ private:
   bool setup
     ()
     { std::lock_guard<std::recursive_mutex> dag_lock_( dag_mutex() );   // see FFModel::dag_mutex()
+      _uid_reset();                // another setup: another content for the DAG operations (BASE_DE::uid)
       // as ODESLV_CVODES::setup(): split `options` (inherited from ODESLV_CVODES) into the two parents, set the
       // model up if it has not been, then take the local copy of the description.
       _apply_options();            // the split, via the hook; see the note there on why it is called here too
@@ -586,7 +587,10 @@ private:
   //! options, then a full setup().  The user DAG @p IVP was declared on must outlive this solver.
   bool setup
     ( ODESLV_CVODES const& IVP )
-    { std::lock_guard<std::recursive_mutex> dag_lock_( dag_mutex() );  _copy_description( IVP ); options = IVP.options; return setup(); }
+    { std::lock_guard<std::recursive_mutex> dag_lock_( dag_mutex() );  _copy_description( IVP ); options = IVP.options;
+      if( !setup() ) return false;
+      _uid_from( IVP );            // the same content: the stamps of the original (BASE_DE::uid)
+      return true; }
 
 
   //! @brief The forward SENSITIVITY MODEL of this problem along the controls @p vU, as a new solver on the same

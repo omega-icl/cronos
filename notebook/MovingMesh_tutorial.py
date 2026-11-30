@@ -52,7 +52,7 @@ from cronos import FFDom, FFModel, DAESLV, CollocationOptions
 TF, NT = 0.5, 50                    # the horizon, and the output times: the ends of the NT elements in t
 
 def burger(eps, N=10, moving=False, at_rest=False):
-    """Burgers' equation by the method of lines, on N elements of 8 nodes: returns the solver, x and u.
+    """Burgers' equation by the method of lines, on N elements of 8 nodes: returns the solver, and t, x and u.
     at_rest: the moving mesh starts at rest for the initial profile, instead of on the declared elements"""
     G = FFGraph()
     t, x, u, Eps = G.add_var("t"), G.add_var("x"), G.add_var("u"), G.add_var("eps")
@@ -88,66 +88,85 @@ def burger(eps, N=10, moving=False, at_rest=False):
     S.setup()
     status = S.solve({})
     print("%s mesh, eps = %g, %d elements, %d unknowns: %s" % ("moving" if moving else "fixed", eps, N, S.nx(), status))
-    return S, x, u
+    return S, t, x, u
 
 
 # In[3]:
 
 
 eps = 1e-2
-Sf, x, u   = burger(eps)
-Sm, xm, um = burger(eps, moving=True)
+Sf, t,  x,  u  = burger(eps)
+Sm, tm, xm, um = burger(eps, moving=True)
 
 
 # ## Reading the results
 # 
-# `val_state()` has one row per output time and one column per unknown of the semi-discrete system;
-# `semidiscrete_nodes(u)` says which column holds each node of $u$, with the node's place on the **declared**
-# mesh. On the moving mesh, `moving_mesh(x)` gives the element boundaries: a number where a boundary is fixed
-# (the two ends), its state where it moves. A node keeps its place within its element, so where it is at a time
-# follows from the boundaries then.
+# `S.eval_solution(u, {t: tk, x: xv})` is the value of $u$ at the time `tk` and the place `xv`. The time is a stage
+# time, which `S.val_time()` lists: here the ends of the 50 elements in $t$. The place is the physical $x$, on
+# the fixed mesh and on the moving one alike: $u$ is interpolated within the element that holds `xv` at that time.
+# 
+# Two more calls say where the mesh is:
+# 
+# * `S.moving_mesh(x)` lists the element boundaries, lowest first: a number where a boundary is fixed (the two
+#   ends), its state where it moves, and `S.eval_solution(s, {t: tk})` is where a moving boundary `s` is at `tk`.
+#   On a fixed mesh the list is empty.
+# * `S.semidiscrete_nodes(u)` lists the nodes of $u$ as pairs `(column, coordinates)`: the node's column in
+#   `val_state()`, and where the node was **declared**, `coordinates[x]`. On the moving mesh a node keeps its
+#   declared coordinate as a label while it moves: `S.eval_coordinate_map(x, {t: tk, x: z})` is where the node
+#   declared at `z` is at `tk`, and `S.eval_solution(u, {t: tk, x: z}, reference_frame=True)` is $u$ at that node --
+#   `reference_frame=True` says that `z` is the declared coordinate, not the place.
 
 # In[4]:
 
 
-def results(S, x, u):
-    """The nodal values at each output time {t: (x, u)}, and the element boundaries (rows t, s_0 .. s_N)"""
-    V     = np.array(S.val_state())
-    times = np.round(np.linspace(0., TF, len(V)), 10)
-    nodes = S.semidiscrete_nodes(u)
-    cols  = [col for col, _ in nodes]
-    xi    = np.array([c[x] for _, c in nodes])                 # where each node is on the declared mesh
-    s     = S.moving_mesh(x)                                    # empty on a fixed mesh
+def profile(S, t, x, u, tk, xs):
+    """u at the time tk, at the places xs"""
+    return np.array([S.eval_solution(u, {t: tk, x: xv}) for xv in xs])
 
-    N = len(s) - 1 if s else int(round(1 / np.diff(np.unique(xi)).max()))
-    if not s:
-        s = list(np.linspace(0., 1., N + 1))
-    mesh = np.array([[b if isinstance(b, float) else row[S.semidiscrete_nodes(b)[0][0]] for b in s] for row in V])
-    e    = np.clip(np.floor(N*xi - 1e-9).astype(int), 0, N - 1)    # the element of each node
-    sol  = {t: (mesh[k, e] + (mesh[k, e+1] - mesh[k, e])*(N*xi - e), V[k, cols]) for k, t in enumerate(times)}
+def nodes(S, t, x, u, tk):
+    """Where the nodes of u are at the time tk, and u there"""
+    declared = [coordinates[x] for _, coordinates in S.semidiscrete_nodes(u)]          # where each node was declared
+    xk = [S.eval_coordinate_map(x, {t: tk, x: z}) for z in declared]                    # where it is at tk
+    uk = [S.eval_solution(u, {t: tk, x: z}, reference_frame=True) for z in declared]    # u at the node
+    return np.array(xk), np.array(uk)
 
-    return sol, np.column_stack([times, mesh])
+def boundaries(S, t, x, tk):
+    """The element boundaries at the time tk, lowest first (none on a fixed mesh)"""
+    return [s if isinstance(s, float) else S.eval_solution(s, {t: tk}) for s in S.moving_mesh(x)]
 
-fixed, _     = results(Sf, x, u)
-moving, mesh = results(Sm, xm, um)
+def results(S, t, x, u):
+    """The nodes at each output time, {tk: (x, u)}, and the element boundaries, one row (tk, s_0, .., s_N) per time"""
+    times = [round(tk, 10) for tk in S.val_time()]             # rounded: they are the keys of the dictionary
+    sol   = {tk: nodes(S, t, x, u, tk) for tk in times}
+    mesh  = np.array([[tk] + boundaries(S, t, x, tk) for tk in times])
+    return sol, mesh
+
+fixed, _     = results(Sf, t, x, u)
+moving, mesh = results(Sm, tm, xm, um)
 times = sorted(fixed)
 print(len(times), "output times;", len(fixed[times[0]][0]), "nodes;", mesh.shape[1] - 1, "element boundaries")
 
 
 # ## The solutions
 # 
-# The profiles every 0.1: the front forms near $x = 0.6$ and steepens. The dots are the nodes.
+# The profiles every 0.1: the front forms near $x = 0.6$ and steepens. The lines are $u$ read on 400 places
+# (`profile`), the dots are the nodes.
 
 # In[5]:
 
 
-show = [t for t in times if np.isclose(t * 10, round(t * 10))]     # t = 0, 0.1, ..., 0.5
+show = [tk for tk in times if np.isclose(tk * 10, round(tk * 10))]     # t = 0, 0.1, ..., 0.5
+xs = np.linspace(0., 1., 400)
 fig, axes = plt.subplots(1, 2, figsize=(12, 4), sharey=True)
-for ax, sol, title in [(axes[0], fixed, "fixed mesh"), (axes[1], moving, "moving mesh")]:
-    for t in show:
-        ax.plot(*sol[t], ".-", ms=3, lw=1, label="t = %.1f" % t)
-    ax.set_title(title); ax.set_xlabel("x")
-axes[0].set_ylabel("u"); axes[1].legend()
+for ax, model, sol, title in [(axes[0], (Sf, t, x, u), fixed, "fixed mesh"), (axes[1], (Sm, tm, xm, um), moving, "moving mesh")]:
+    for k, tk in enumerate(show):
+        ax.plot(xs, profile(*model, tk, xs), "-", lw=1, color="C%d" % k, label="t = %.1f" % tk)
+        ax.plot(*sol[tk], ".", ms=3, color="C%d" % k)
+    ax.set_title(title)
+    ax.set_xlabel("x")
+axes[0].set_ylabel("u")
+axes[1].legend()
+
 plt.show()
 
 
@@ -169,10 +188,13 @@ def plot_mesh(ax, sol, mesh):
     plt.colorbar(cs, ax=ax, label="u")
     for j in range(1, mesh.shape[1]):
         ax.plot(mesh[:, j], mesh[:, 0], "k-", lw=1)
-    ax.set_xlabel("x"); ax.set_ylabel("t"); ax.set_title("element boundaries of the moving mesh")
+    ax.set_xlabel("x")
+    ax.set_ylabel("t")
+    ax.set_title("element boundaries of the moving mesh")
 
 fig, ax = plt.subplots(figsize=(6, 4.5))
 plot_mesh(ax, moving, mesh)
+
 plt.show()
 
 
@@ -202,20 +224,24 @@ def max_error(sol, t, eps):
     x, u = sol[t]
     return max(abs(ui - exact(t, xi, eps)) for xi, ui in zip(x, u))
 
-err_fixed  = [max_error(fixed, t, eps)  for t in times]
-err_moving = [max_error(moving, t, eps) for t in times]
-for t in (0.25, 0.5):
-    k = times.index(t)
-    print("t = %.2f   max |u - exact|:  fixed %.1e   moving %.1e" % (t, err_fixed[k], err_moving[k]))
+err_fixed  = [max_error(fixed, tk, eps)  for tk in times]
+err_moving = [max_error(moving, tk, eps) for tk in times]
+for tk in (0.25, 0.5):
+    k = times.index(tk)
+    print("t = %.2f   max |u - exact|:  fixed %.1e   moving %.1e" % (tk, err_fixed[k], err_moving[k]))
 
 
 # In[8]:
 
 
 fig, ax = plt.subplots(figsize=(6, 4))
+
 ax.semilogy(times[1:], err_fixed[1:], label="fixed mesh")
 ax.semilogy(times[1:], err_moving[1:], label="moving mesh")
-ax.set_xlabel("t"); ax.set_ylabel("max |u - exact| at the nodes"); ax.legend()
+ax.set_xlabel("t")
+ax.set_ylabel("max |u - exact| at the nodes")
+ax.legend()
+
 plt.show()
 
 
@@ -223,27 +249,37 @@ plt.show()
 # crosses an element; on the moving mesh it stays near $10^{-6}$.
 # 
 # A closer look at $t = 0.3$, near the fixed mesh's worst: the moving mesh has put its nodes in the front, and
-# the error at each node shows what that buys.
+# the error at each node shows what that buys. The thin lines are the two solutions between their nodes.
 
 # In[9]:
 
 
-t = 0.3
+tk = 0.3
 xf = np.linspace(0.45, 0.75, 400)
 fig, axes = plt.subplots(1, 2, figsize=(13, 4))
-axes[0].plot(xf, [exact(t, xi, eps) for xi in xf], "k-", lw=1, label="exact")
-axes[0].plot(*fixed[t],  "o", ms=5, mfc="none", label="fixed mesh nodes")
-axes[0].plot(*moving[t], ".", ms=6, label="moving mesh nodes")
-axes[0].set_xlim(0.45, 0.75); axes[0].set_ylabel("u"); axes[0].set_title("t = 0.3: the front")
+
+axes[0].plot(xf, [exact(tk, xv, eps) for xv in xf], "k-", lw=1, label="exact")
+axes[0].plot(xf, profile(Sf, t, x, u, tk, xf),     "C0-", lw=0.6)
+axes[0].plot(xf, profile(Sm, tm, xm, um, tk, xf),  "C1-", lw=0.6)
+axes[0].plot(*fixed[tk],  "o", ms=5, mfc="none", color="C0", label="fixed mesh nodes")
+axes[0].plot(*moving[tk], ".", ms=6, color="C1", label="moving mesh nodes")
+axes[0].set_xlim(0.45, 0.75)
+axes[0].set_ylabel("u")
+axes[0].set_title("t = 0.3: the front")
+
 for sol, mk, name in [(fixed, "o", "fixed mesh"), (moving, ".", "moving mesh")]:
-    x, u = sol[t]
-    axes[1].semilogy(x, [abs(ui - exact(t, xi, eps)) + 1e-16 for xi, ui in zip(x, u)], mk, ms=4, label=name)
-axes[1].set_ylim(1e-11, 1e-1); axes[1].set_ylabel("|u - exact| at the node"); axes[1].set_title("t = 0.3: the error at each node")
-k = times.index(t)
+    xn, un = sol[tk]
+    axes[1].semilogy(xn, [abs(ui - exact(tk, xi, eps)) + 1e-16 for xi, ui in zip(xn, un)], mk, ms=4, label=name)
+
+axes[1].set_ylim(1e-11, 1e-1); axes[1].set_ylabel("|u - exact| at the node")
+axes[1].set_title("t = 0.3: the error at each node")
+
 for ax in axes:
-    for s in mesh[k, 1:]:
+    for s in boundaries(Sm, tm, xm, tk):
         ax.axvline(s, color="C1", lw=0.5, ls="--")      # the moving element boundaries
-    ax.set_xlabel("x"); ax.legend()
+    ax.set_xlabel("x")
+    ax.legend()
+
 plt.show()
 
 
@@ -261,25 +297,28 @@ plt.show()
 # In[10]:
 
 
-Se, xe, ue = burger(eps, moving=True, at_rest=True)
-rest, mesh_rest = results(Se, xe, ue)
+Se, te, xe, ue = burger(eps, moving=True, at_rest=True)
+rest, mesh_rest = results(Se, te, xe, ue)
 
 print("boundaries at t = 0:", " ".join("%.3f" % s for s in mesh_rest[0, 1:]))
 for name, S, m in [("declared start", Sm, mesh), ("start at rest ", Se, mesh_rest)]:
     speed = np.abs(m[1, 1:] - m[0, 1:]).max() / (m[1, 0] - m[0, 0])
     print("%s: %d integration steps; largest boundary speed over [0, 0.01]: %.2f" % (name, S.stats_solve.numSteps, speed))
-for t in (0.25, 0.5):
-    print("t = %.2f   max |u - exact|:  declared start %.1e   start at rest %.1e" % (t, max_error(moving, t, eps), max_error(rest, t, eps)))
+for tk in (0.25, 0.5):
+    print("t = %.2f   max |u - exact|:  declared start %.1e   start at rest %.1e" % (tk, max_error(moving, tk, eps), max_error(rest, tk, eps)))
 
 
 # In[11]:
 
 
 fig, axes = plt.subplots(1, 2, figsize=(13, 4.5), sharey=True)
+
 plot_mesh(axes[0], moving, mesh)
 axes[0].set_title("declared start")
+
 plot_mesh(axes[1], rest, mesh_rest)
 axes[1].set_title("start at rest")
+
 plt.show()
 
 
@@ -298,26 +337,35 @@ plt.show()
 # mesh cannot carry it at all: the integrator stops shortly after $t = 0.2$, as the front forms (IDAS says
 # so in its message, and `solve` returns a failure). The moving mesh carries on to $t = 0.5$.
 
-# In[14]:
+# In[12]:
 
 
 eps2 = 2e-3
-Sf2, x2, u2   = burger(eps2)
-Sm2, xm2, um2 = burger(eps2, moving=True, at_rest=True)
+Sf2, t2,  x2,  u2  = burger(eps2)
+Se2, te2, xe2, ue2 = burger(eps2, moving=True, at_rest=True)
+print("the fixed mesh: the solve reached t = %.2f, of the stage times up to %.2f" % (Sf2.val_time()[len(Sf2.val_state()) - 1], Sf2.val_time()[-1]))
 
-moving2, mesh2 = results(Sm2, xm2, um2)
-for t in (0.25, 0.5):
-    print("t = %.2f   max |u - exact| on the moving mesh: %.1e" % (t, max_error(moving2, t, eps2)))
+moving2, mesh2 = results(Se2, te2, xe2, ue2)
+for tk in (0.25, 0.5):
+    print("t = %.2f   max |u - exact| on the moving mesh: %.1e" % (tk, max_error(moving2, tk, eps2)))
 
 
-# In[15]:
+# In[13]:
 
 
 fig, axes = plt.subplots(1, 2, figsize=(13, 4.5))
-for t in show:
-    axes[0].plot(*moving2[t], ".-", ms=3, lw=1, label="t = %.1f" % t)
-axes[0].set_xlabel("x"); axes[0].set_ylabel("u"); axes[0].set_title("moving mesh, eps = 0.002"); axes[0].legend()
+
+for k, tk in enumerate(show):
+    axes[0].plot(xs, profile(Se2, te2, xe2, ue2, tk, xs), "-", lw=1, color="C%d" % k, label="t = %.1f" % tk)
+    axes[0].plot(*moving2[tk], ".", ms=3, color="C%d" % k)
+
+axes[0].set_xlabel("x")
+axes[0].set_ylabel("u")
+axes[0].set_title("moving mesh, eps = 0.002")
+axes[0].legend()
+
 plot_mesh(axes[1], moving2, mesh2)
+
 plt.show()
 
 

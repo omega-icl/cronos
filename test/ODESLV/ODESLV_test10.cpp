@@ -287,6 +287,42 @@ int main()
       std::ostringstream o; o << "both derivatives == solve_sensitivity (worst rel " << worst( dA2 ) << ", " << worst( dB ) << ")";
       check( worst( dA2 ) < 1e-6 && worst( dB ) < 1e-6, o.str() );
     } catch( std::exception& e ){ check( false, std::string( "home of the solver: threw: " ) + e.what() ); }
+
+    // A LIBRARY THAT RECEIVES THE DAG and holds none of its handles (MAGNUS's EXPDES, PAREST): the outputs inserted in a
+    // DAG of its own, the options of the operations there reached with dag_options -- symbolic along the parameters for
+    // the first derivative (an operation that can be differentiated again), numeric for the next.
+    std::cout << "\n--- a library's DAG: the options of its operations reached without a handle (dag_options)\n";
+    try{
+      mc::FFGraph LIB;  std::vector<mc::FFVar> PL( np ), FL( nf );
+      LIB.insert( &NLP, np, P.data(), PL.data() );  LIB.insert( &NLP, nf, FA.data(), FL.data() );
+      auto under = [&]( std::vector<mc::FFVar> const& d ){ std::string ops;
+        for( auto const& op : LIB.subgraph( d ).l_op ) if( op->type >= mc::FFOp::EXTERN ){ std::string const n = op->name(); ops += n.substr( 0, n.find('[') ) + " "; }
+        return ops; };
+      auto const lib = mc::FFODESLV::dag_options( &LIB );
+      check( lib.size() == 1 && mc::FFODESLV::dag_options( &NLP ).size() == 2,
+             "dag_options: one set of options in the library's DAG, two (two solvers) in the user's" );
+      check( !lib.empty() && lib[0].get() != &OpA.options, "the library's DAG has its own options, a copy of the user's" );
+      std::vector<mc::FFVar> const par( PL.begin(), PL.begin()+2 ), con( PL.begin()+2, PL.end() );
+      for( auto const& o : lib ) o->SYMDIFF = par;
+      auto const yp = LIB.FAD( FL, par );                                // first order, symbolic
+      for( auto const& o : mc::FFODESLV::dag_options( &LIB ) ) o->SYMDIFF.clear();
+      auto const ypu = LIB.FAD( yp, con );                               // second order, numeric through the product
+      std::string const o1 = under( yp ), o2 = under( ypu );
+      check( o1.find( "GRAD_" ) == std::string::npos && !o1.empty() && o2.find( "GRAD_" ) != std::string::npos,
+             "first derivative symbolic (" + o1 + "), second numeric (" + o2 + ")" );
+      check( mc::FFODESLV::dag_options( &LIB ).size() == 1, "the operation on the differentiated model shares the options of its parent" );
+      std::vector<double> v1( yp.size() ), v2( ypu.size() ), vp( yp.size() ), vm( yp.size() );
+      LIB.eval( yp, v1, PL, P0 );  LIB.eval( ypu, v2, PL, P0 );
+      double w1 = 0., w2 = 0.;
+      for( size_t k=0;k<nf;++k ) for( size_t i=0;i<2;++i ) w1 = std::max( w1, rel( v1[k*2+i], G0[i][k] ) );
+      for( size_t j=0; j<con.size(); ++j ){ double const hh = 1e-5; std::vector<double> Pp = P0, Pm = P0; Pp[2+j] += hh; Pm[2+j] -= hh;
+        LIB.eval( yp, vp, PL, Pp );  LIB.eval( yp, vm, PL, Pm );
+        for( size_t k=0; k<yp.size(); ++k ){ double const fd = ( vp[k] - vm[k] ) / ( 2.*hh );
+          w2 = std::max( w2, std::fabs( v2[k*con.size()+j] - fd ) / std::max( 1e-3, std::fabs( fd ) ) ); } }
+      std::ostringstream o; o << "first derivative == solve_sensitivity (worst rel " << w1 << "), second == central differences of the first (" << w2 << ")";
+      check( w1 < 1e-6 && w2 < 1e-5, o.str() );
+      check( OpA.options.SYMDIFF.empty(), "the options of the user's handle were not touched" );
+    } catch( std::exception& e ){ check( false, std::string( "library's DAG: threw: " ) + e.what() ); }
     delete IVP2; }
   delete IVP;
   std::cout << "\n  test10_ff: " << npass << " passed, " << nfail << " failed -- " << (nfail? "FAILURES":"ALL PASS") << "\n";

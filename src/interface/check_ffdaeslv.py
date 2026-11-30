@@ -299,6 +299,11 @@ o_keep = OpODE.options
 o_keep.GRADIENT = FFDAESLV.FORWARD
 check(OpODE.options.GRADIENT == FFDAESLV.FORWARD, "options is a reference to the handle's options, not a copy")
 OpODE.options.GRADIENT = FFDAESLV.AUTO
+opts5 = FFDAESLV.dag_options(G5)
+check(len(opts5) == 1, "dag_options: the options of the operations of a DAG, without the handle")
+opts5[0].NP2NF = 7.
+check(OpODE.options.NP2NF == 7., "... they are the handle's (it made the insertion)")
+opts5[0].NP2NF = 3.
 
 # %% [markdown]
 # ## Summary

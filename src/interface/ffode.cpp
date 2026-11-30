@@ -166,6 +166,13 @@ Options of the operations this handle inserts: those of the solver's home in
 the DAG, shared by every operation on that solver there (the gradient operation
 included). They may be changed after the insertion, and the operations follow.
 )doc");
+  pyFFODESLV.def_static(
+      "dag_options", [](mc::FFGraph const* dag) { return mc::FFODESLV::dag_options(dag); },
+      py::arg("dag"), R"doc(
+The options of the FFODESLV and FFGradFFODESLV operations of a DAG, one entry per
+solver embedded there: for code that receives a DAG and does not hold the
+handles that built it.
+)doc");
 
   // --- FFODESLV Main Class ---
   pyFFODESLV.def(py::init<>(), "Default constructor.")

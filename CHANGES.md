@@ -42,11 +42,18 @@
   its registered controls -- by which a DAG that holds a copy finds it again. An embedding repeated with the same
   solver and the same map 1 is the same operation on the same copy; a one-map and a two-map embedding, or a `COPY`
   and a `SHALLOW` one, of the same solver stay different operations.
+* **`FFODESLV::dag_options( &DAG )`** (`FFDAESLV` likewise; Python: `FFODESLV.dag_options(dag)`): the options of the
+  operations of the class in a DAG, one entry per set of options -- for a library that receives a DAG and does not
+  hold the handles that built it. The call is `mc::FFHOME`'s (MC++, `ffhome.hpp`: `FFHOME<O, OPT>::dag_options`),
+  inherited: CRONOS needs an MC++ that has it. A DAG made by `FFGraph::insert` has its own options, copies of the source's, so such
+  a library sets `SYMDIFF` there for a first, symbolic differentiation and clears it for the next without touching
+  the user's operations (where the static options were shared by every DAG).
 * **Another DAG** (`FFGraph::insert`, the per-thread copies of `veval`): each DAG has its own copy of the solver, one
   for the value and the gradient operation (two before). A `SHALLOW` solver is copied there as before.
 * **Gates:** `ODESLV_test10` (the gradient operation's solver is the value operation's; a second handle finds the
   same operation and copy; two operations in one DAG, one differentiated numerically and one symbolically by the
-  options of their own handles, set after the insertion), `check_ffodeslv.py`, `check_ffdaeslv.py` (G).
+  options of their own handles, set after the insertion; a library's DAG: options reached with `dag_options`, first
+  derivative symbolic, second numeric), `check_ffodeslv.py`, `check_ffdaeslv.py` (G).
 
 ### The solution read at a point: eval_solution on DAESLV, the physical coordinate on a moving mesh
 

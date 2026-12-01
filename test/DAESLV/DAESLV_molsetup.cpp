@@ -1,5 +1,7 @@
 // DAESLV_molsetup -- MoL phase 3 (P3e): OCFEMOL::setup on the heated rod and BZ.  The peel, the working model without
 // t, the shared spatial layout and plan, the DOF audit; the semi-discrete shape asserted.  No integration yet.
+#include <set>
+#include <memory>
 #include <iomanip>
 #include <iostream>
 #include <random>
@@ -480,6 +482,7 @@ int main()
     FFGraph H; std::vector<FFVar> xc( n ); for( auto& v : xc ) v = H.add_var(); FFVar tt = H.add_var("t");
     FFMOLRES RES; std::vector<FFVar> rc = RES( xc, tt, &oc );
     check( "op: n_rows outputs inserted", rc.size() == m );
+    check( "op: the handle after the insertion is attached to the home of the solver in the DAG: pSolver() is the solver given (SHALLOW)", RES.attached() && RES.pSolver() == &oc );
     std::mt19937 rng( 3 ); std::uniform_real_distribution<double> U( 0., 1. );
     std::vector<double> x( n+1 ); for( auto& v : x ) v = U( rng );
     std::vector<FFVar> leaves = xc; leaves.push_back( tt );
@@ -527,6 +530,47 @@ int main()
       check( "op: a derivative in ONE independent (t alone) is a tangent sweep too", Jte.size() == m && sw.tangent == 1 && sw.jacobian == 0 && et <= 1e-13 );
       oc.reset_sweeps();  H.eval( Je, jv, leaves, x );  sw = oc.sweeps();
       check( "op: the Jacobian in all of [xc, t] is still ONE Jacobian sweep, no tangent", sw.jacobian == 1 && sw.tangent == 0 ); }
+    // ONE home for the solver in a DAG (mc::FFHOME): the operations that differentiation made are on the solver of the
+    // residual's; a DAG may hold a COPY of the solver (OCFEMOL::copy_from), found again by its stamp (OCFEMOL::uid)
+    auto census = []( FFGraph const& D, size_t& nRes, size_t& nGrad, size_t& nTan ){
+      std::set<OCFEMOL const*> sol;  nRes = nGrad = nTan = 0;
+      for( FFOp const* op : D.Ops() ){
+        auto const* b = dynamic_cast<FFBaseMOL const*>( op );  if( !b ) continue;
+        sol.insert( b->pSolver() );
+        nRes += bool( dynamic_cast<FFMOLRES const*>( op ) );  nGrad += bool( dynamic_cast<FFGradMOLRES const*>( op ) );  nTan += bool( dynamic_cast<FFTanMOLRES const*>( op ) );
+      }
+      return sol; };
+    { size_t nR, nG, nT;  auto const sol = census( H, nR, nG, nT );
+      std::cout << "      the integrator's DAG: " << nR << " residual, " << nG << " gradient, " << nT << " tangent operations on " << sol.size() << " solver\n";
+      check( "home: the gradient and the tangent operations are on the solver of the residual's -- one solver in the DAG, the one given",
+             nR == 1 && nG >= 1 && nT >= 1 && sol.size() == 1 && *sol.begin() == &oc ); }
+    { auto src = std::make_unique<OCFEMOL>();
+      check( "home: OCFEMOL::copy_from sets up a copy with the stamp of its source", src->copy_from( oc ) && oc.uid() && src->uid() == oc.uid() && src->semi_discrete().n_states == n );
+      FFGraph HC; std::vector<FFVar> xk( n ); for( auto& v : xk ) v = HC.add_var(); FFVar tk = HC.add_var("t");
+      std::vector<FFVar> lk = xk; lk.push_back( tk );
+      FFMOLRES RC; std::vector<FFVar> rk = RC( xk, tk, src.get(), FFMOLRES::COPY );
+      OCFEMOL const* const held = RC.pSolver();
+      check( "home, COPY: the DAG holds its own solver, not the one given", held && held != src.get() && held != &oc && held->uid() == oc.uid() );
+      std::vector<FFVar> xs( xk.rbegin(), xk.rend() );
+      FFMOLRES RC2; std::vector<FFVar> rk2 = RC2( xs, tk, &oc, FFMOLRES::COPY );
+      check( "home, COPY: another insertion of the same content -- other operands, the source of the copy -- finds the solver the DAG holds", RC2.pSolver() == held );
+      check( "home, COPY: ... and a solver set up again is another content, with a copy of its own", src->setup() && src->uid() != oc.uid() );
+      FFMOLRES RC3; std::vector<FFVar> rk3 = RC3( xk, tk, src.get(), FFMOLRES::COPY );
+      check( "home, COPY: ... (the DAG then holds two solvers)", RC3.pSolver() != held && RC3.pSolver() != src.get() );
+      src.reset();                                                 // the solver given is destroyed: the DAG has its own
+      std::vector<double> rc1( m ), rc3( m ); HC.eval( rk, rc1, lk, x ); HC.eval( rk3, rc3, lk, x );
+      double dc = 0.; for( size_t i = 0; i < m; ++i ) dc = std::max( { dc, std::fabs( rc1[i] - r2[i] ), std::fabs( rc3[i] - r2[i] ) } );
+      check( "home, COPY: the residual through the DAG equals the source's eval_residual to the bit, the solver given destroyed", dc == 0. );
+      // each DAG inserted into another one: a solver that is referred to is shared, a solver that the DAG holds is copied
+      FFGraph K; std::vector<FFVar> lK( n+1 ), rK( m ); K.insert( &H, n+1, leaves.data(), lK.data() ); K.insert( &H, m, rc.data(), rK.data() );
+      FFGraph KC; std::vector<FFVar> lKC( n+1 ), rKC( m ); KC.insert( &HC, n+1, lk.data(), lKC.data() ); KC.insert( &HC, m, rk.data(), rKC.data() );
+      size_t nR, nG, nT;  auto const solK = census( K, nR, nG, nT );  size_t nRC;  auto const solKC = census( KC, nRC, nG, nT );
+      std::vector<double> v1( m ), v2( m ); K.eval( rK, v1, lK, x ); KC.eval( rKC, v2, lKC, x );
+      double dk = 0.; for( size_t i = 0; i < m; ++i ) dk = std::max( { dk, std::fabs( v1[i] - r2[i] ), std::fabs( v2[i] - r2[i] ) } );
+      check( "home, another DAG: the solver referred to (SHALLOW) is shared with it", nR == 1 && solK.size() == 1 && *solK.begin() == &oc );
+      check( "home, another DAG: the solver the DAG holds (COPY) is copied for it -- its own, with the same stamp",
+             nRC == 1 && solKC.size() == 1 && *solKC.begin() != held && *solKC.begin() != &oc && (*solKC.begin())->uid() == oc.uid() );
+      check( "home, another DAG: the same residual to the bit in both", dk == 0. ); }
     // the Ini stream as pointwise expressions in the same DAG (initial_expression -- the vectorised FFMOLINI was retired,
     // the integrator peels INITIAL rows one at a time): each evaluates like eval_initial, and its derivative on the rod
     // (u - 0) is the identity on the target

@@ -7,6 +7,7 @@
 #define CRONOS__OCFEMOL_HPP
 
 #include <functional>
+#include "ffhome.hpp"     // mc::ffhome_uid: the stamp of uid()
 #include "ocfebase.hpp"
 
 namespace mc
@@ -103,6 +104,31 @@ public:
       _reset();
       FFModel::set( dag );
     }
+
+  //! @brief Set this solver up as a copy of @p src, a solver that is set up: on the DAG of @p src, with its options
+  //! and its declarations (FFModel::copy_declarations_from), by a setup of its own -- the same semi-discrete system,
+  //! evaluating to the bit as that of @p src, at the cost of one setup -- and with the stamp of @p src (uid()).
+  //! False where @p src is not set up or the setup fails.  How a DAG takes a copy of a solver (mc::FFMOLRES, COPY).
+  bool copy_from
+    ( OCFEMOL const& src )
+    {
+      if( this == &src ) return _issetup;
+      if( !src.semi_discrete().ran ) return false;
+      set( src.dag() );
+      options = src.options;
+      copy_declarations_from( src );
+      if( !setup() ) return false;
+      _uid = src._uid;
+      return true;
+    }
+
+  //! @brief Stamp of what the solver holds since its last setup(), by which a DAG that holds a COPY of the solver
+  //! finds it again (mc::FFHOME, mc::ffhome_uid): drawn by each setup, and kept by a copy (copy_from).  0 before any
+  //! setup.
+  size_t uid
+    ()
+    const
+    { return _uid; }
 
   //! @brief The semi-discrete system's shape after setup: what the integrator will see.
   struct t_SemiDiscrete
@@ -678,6 +704,7 @@ protected:
   bool _split_output_time
     ( FFVar const& t );
   std::string                  _setupError;       //!< see setup_error()
+  size_t                       _uid = 0;          //!< see uid()
   std::vector<t_InputLayout>   _inpLayout;        //!< see inputs_layout()
   void _build_input_layout
     ();
@@ -798,6 +825,7 @@ protected:
     {
       _reset_model();
       _reset_colloc_state();
+      _uid = 0;
       _peel = t_Peel();
       _iniEqn.clear();
       _massByEqn.clear(); _mass.clear(); _colDiff.clear(); _rowAlg.clear(); _iniStream.clear();
@@ -1135,6 +1163,7 @@ OCFEMOL::_on_model_ready
     _setupStatus = SetupStatus::INCONSISTENT_MODEL;
     return false;
   }
+  _uid = ffhome_uid();     // another content: see uid()
   return true;
 }
 

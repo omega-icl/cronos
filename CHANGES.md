@@ -82,6 +82,24 @@
   copy; two operations in one DAG, one differentiated symbolically and one numerically by the options of their own
   handles; `dag_options`), `check_ffocfe.py`.
 
+### FFMOLRES on mc::FFHOME: one solver per DAG, a COPY that copies
+
+* **`FFMOLRES`, `FFGradMOLRES` and `FFTanMOLRES` derive from `mc::FFHOME<OCFEMOL>`** through a base `FFBaseMOL`
+  (`ffocfemol.hpp`), as the integrators' and the collocation operations do: the solver has one home per DAG, shared
+  by the residual and the outputs on whichever operands and by the gradient and tangent operations, which join the
+  home of the operation they differentiate. The operations have no options.
+* **`pSolver()`** replaces `solver()` (source change). `FFMOLRES::Policy` is `FFBaseMOL::POLICY_TYPE`; the
+  enumerators (`FFMOLRES::SHALLOW`, `COPY`, `TRANSFER`, `RESIDUAL`, `OUTPUTS`) are unchanged.
+* **`COPY` copies** (it took the pointer given, and deleted it with the operation -- what `TRANSFER` does). The DAG
+  holds a solver of its own, made by **`OCFEMOL::copy_from( src )`**: a new solver on the DAG of `src`, with its
+  options and declarations, set up -- the same semi-discrete system, the residual equal to the bit, at the cost of
+  one setup. **`OCFEMOL::uid()`** is the stamp of a solver's content, drawn by each `setup()` and kept by a copy:
+  a `COPY` insertion repeated with the same content finds the solver the DAG holds; a solver set up again is another.
+* **Another DAG** (`FFGraph::insert`): a solver that its home owns (`COPY`, `TRANSFER`) is copied for that DAG, where
+  the operation referred to the solver the first DAG owned; a `SHALLOW` solver is shared with it, as before.
+* **Gate:** `DAESLV_molsetup` L (113 checks, was 102). The method of lines of `DAESLV` (`declare_semidiscrete`,
+  `SHALLOW` on the integrator's own solver) is unchanged.
+
 ### The solution read at a point: eval_solution on DAESLV, the physical coordinate on a moving mesh
 
 * **`DAESLV_IDAS::eval_solution( state, pt [, side, reference_frame] )`**, the call `OCFESLV` has. `pt` holds the time

@@ -186,6 +186,14 @@ public:
       return BASE_DE::parameter_index( w );
     }
 
+  //! @brief With no control registered the gradient's rows are every parameter in the DECLARED DOFs' order: for a model
+  //! distributed in space the bijection of _setup_mol (declared DOF -> working parameter), the parameters' own otherwise.
+  std::vector<size_t> _sensitivity_default
+    ()
+    const override
+    { if( _mol && !_molSetupRunning && _molGradRow.size() == _np ) return _molGradRow;
+      return BASE_DE::_sensitivity_default(); }
+
   //! @brief The by-name values @p vIn as the working model's parameters @p P and constants @p C -- ONE resolution for
   //! solve, solve_fsens and solve_asens.  For a model distributed in space each declared input maps to its working
   //! parameters (_molParam), which setup lays out in the declared inputs' DOF order (checked there), so P and the
@@ -387,7 +395,9 @@ public:
     const
     { return _qpk; }
 
-  //! @brief Gradient of the outputs w.r.t. the parameters, _nf rows of _np, after solve_fsens().
+  //! @brief Gradient of the outputs, [ direction ][ function ], after solve_fsens() or solve_asens(): row r is the
+  //! parameter sensitivity_index()[r] -- the registered controls' DOFs in the control vector's order, n_control_dof()
+  //! rows; every parameter where no control is registered.
   std::vector< std::vector<double> > const& val_function_gradient
     ()
     const
@@ -663,12 +673,16 @@ protected:
   //! k; an entry is empty where no output reads that side of that stage time.
   std::vector< std::vector<FFVar> > _vFCTp, _vFJacP;
   std::vector< std::vector<int> >   _rFJp, _cFJp;
-  std::vector<double> _dFGrad;               //!< the accumulated gradient, _nf x _np row-major (internal)
+  std::vector<double> _dFGrad;               //!< the accumulated gradient, row-major: _nf x _nsen (the directions) after a forward sensitivity solve, _nf x _np after an adjoint one (internal)
   std::vector< std::vector<double> > _fp;    //!< the same as [ parameter ][ function ], the shape
                                              //!< ODESLV exposes and the FF operations index
 
   size_t              _nFp = 0, _offFp = 0;  //!< this stage's dF/dp block within _vEVAL
   std::vector<int>    _rFp, _cFp, _rJy, _cJy, _rJyp, _cJyp;
+  //! @brief The sensitivity direction of each parameter, -1 where it is none: the inverse of sensitivity_index(), set
+  //! by the forward sensitivity solve.  The forward sensitivities run over the DIRECTIONS (_nsen), not the parameters.
+  std::vector<int>    _dirOfPar;
+  int _dir_of( int const par ) const { return par >= 0 && (size_t)par < _dirOfPar.size()? _dirOfPar[par]: -1; }
   size_t              _nQy = 0, _nQyp = 0, _nQp = 0, _offQy = 0, _offQyp = 0, _offQp = 0;
   std::vector<int>    _rQy, _cQy, _rQyp, _cQyp, _rQp, _cQp;
 
@@ -1096,6 +1110,8 @@ protected:
   //! @brief Forward sensitivity is phase 5.
   //! @brief The FORWARD SENSITIVITY residual, one per direction:
   //!     F_s,j = dF/dy . s_j  +  dF/dy' . s'_j  +  dF/dp_j
+  //! One system per sensitivity DIRECTION -- the registered controls' DOFs, BASE_DE::sensitivity_index(), every
+  //! parameter where none is registered -- p_j the parameter of direction j.
   //! All three blocks are SFAD entries of the SAME stage plan the state residual uses, evaluated in one
   //! pass -- so the sensitivity equations cannot drift from the equations they differentiate, which is
   //! the failure mode this module has already paid for once on the initial conditions.
@@ -1113,7 +1129,11 @@ protected:
         for( size_t i = 0; i < nr; ++i ) rj[i] = 0.;
         for( size_t e = 0; e < _nJy;  ++e ) rj[ _rJy[e]  ] += _dEVAL[ _offJy  + e ] * sj [ _cJy[e]  ];
         for( size_t e = 0; e < _nJyp; ++e ) rj[ _rJyp[e] ] += _dEVAL[ _offJyp + e ] * spj[ _cJyp[e] ];
-        for( size_t e = 0; e < _nFp;  ++e ) if( _cFp[e] == j ) rj[ _rFp[e] ] += _dEVAL[ _offFp + e ];
+      }
+      // dF/dp_j, j the PARAMETER of the direction (_dirOfPar): one pass over the entries, each to its direction if any
+      for( size_t e = 0; e < _nFp; ++e ){
+        int const d = _dir_of( _cFp[e] );
+        if( d >= 0 && d < Ns ) N_VGetArrayPointer( resvalS[d] )[ _rFp[e] ] += _dEVAL[ _offFp + e ];
       }
       return 0;
     }
@@ -1138,7 +1158,10 @@ protected:
         for( size_t i = 0; i < _nq; ++i ) rj[i] = 0.;
         for( size_t e = 0; e < _nQy;  ++e ) rj[ _rQy[e]  ] += _dEVAL[ _offQy  + e ] * sj [ _cQy[e]  ];
         for( size_t e = 0; e < _nQyp; ++e ) rj[ _rQyp[e] ] += _dEVAL[ _offQyp + e ] * spj[ _cQyp[e] ];
-        for( size_t e = 0; e < _nQp;  ++e ) if( _cQp[e] == j ) rj[ _rQp[e] ] += _dEVAL[ _offQp + e ];
+      }
+      for( size_t e = 0; e < _nQp; ++e ){
+        int const d = _dir_of( _cQp[e] );
+        if( d >= 0 && d < Ns ) N_VGetArrayPointer( rhsQS[d] )[ _rQp[e] ] += _dEVAL[ _offQp + e ];
       }
       return 0;
     }
@@ -1775,20 +1798,20 @@ DAESLV_IDAS::_eval_fct
   static double const one = 1.;
   _dag->eval( _nf, F[k].data(), _dF.data(), _vFVAR.size(), _vFVAR.data(), _dFVAR.data(), &one );
 
-  // ... and the GRADIENT, by the same accumulation: df/dp_j = df/dx . s_j + df/dq . sq_j + df/dp_j
-  if( _fsa && _np && k < Jv.size() && !Jv[k].empty() ){
+  // ... and the GRADIENT, by the same accumulation: df/dp_j = df/dx . s_j + df/dq . sq_j + df/dp_j, over the directions
+  if( _fsa && _nsen && k < Jv.size() && !Jv[k].empty() ){
     std::vector<double> dj( Jv[k].size(), 0. );
     _dag->eval( Jv[k].size(), Jv[k].data(), dj.data(),
                 _vFVAR.size(), _vFVAR.data(), _dFVAR.data() );
     for( size_t e = 0; e < dj.size(); ++e ){
       size_t const r = (size_t)rJ[k][e], c = (size_t)cJ[k][e];
       if( r >= _nf ) continue;
-      for( size_t j = 0; j < _np; ++j ){
+      for( size_t j = 0; j < _nsen; ++j ){                               // j a DIRECTION, of parameter _ndxSEN[j]
         double w = 0.;
         if( c < _nx )                 w = ( j < sfct.size() && c < sfct[j].size() )? sfct[j][c]: 0.;
         else if( c < _nx + _nq )      w = ( j < sqfct.size() && (c-_nx) < sqfct[j].size() )? sqfct[j][c-_nx]: 0.;
-        else if( c - _nx - _nq == j ) w = 1.;
-        _dFGrad[ r*_np + j ] += dj[e] * w;
+        else if( c - _nx - _nq == _ndxSEN[j] ) w = 1.;
+        _dFGrad[ r*_nsen + j ] += dj[e] * w;
       }
     }
   }
@@ -2028,19 +2051,24 @@ DAESLV_IDAS::solve
     //     ( dF/dz ) . ( dz/dp ) = - dF/dp
     // against the Jacobian the state IC solve had just factorised -- so the sensitivity initial data
     // is the derivative OF the initial data, not of some other object that resembles it.
-    if( _fsa && _np ){
+    // ONE system per sensitivity DIRECTION (BASE_DE::sensitivity_index(): the registered controls' DOFs, in the
+    // control vector's order; every parameter where none is registered), not per parameter: ic_sens answers for
+    // every parameter, and direction j takes the row of its own, _ndxSEN[j].
+    if( _fsa && _nsen ){
+      _dirOfPar.assign( _np, -1 );
+      for( size_t j = 0; j < _nsen; ++j ) if( _ndxSEN[j] < _np ) _dirOfPar[ _ndxSEN[j] ] = (int)j;
       std::vector< std::vector<double> > dxdp, ddxdp;
       if( !ic_sens( dxdp, ddxdp ) ){ ok = false; why = "ic_sens for the sensitivity initial data"; break; }
-      yS  = N_VCloneVectorArray( (int)_np, yy );
-      ypS = N_VCloneVectorArray( (int)_np, yp );
+      yS  = N_VCloneVectorArray( (int)_nsen, yy );
+      ypS = N_VCloneVectorArray( (int)_nsen, yp );
       if( !yS || !ypS ){ ok = false; why = "N_VCloneVectorArray"; break; }
-      for( size_t j = 0; j < _np; ++j )
+      for( size_t j = 0; j < _nsen; ++j )
         for( size_t i = 0; i < _nx; ++i ){
-          N_VGetArrayPointer( yS[j]  )[i] = j < dxdp.size()?  dxdp[j][i]:  0.;
-          N_VGetArrayPointer( ypS[j] )[i] = j < ddxdp.size()? ddxdp[j][i]: 0.;
+          N_VGetArrayPointer( yS[j]  )[i] = _ndxSEN[j] < dxdp.size()?  dxdp[ _ndxSEN[j] ][i]:  0.;
+          N_VGetArrayPointer( ypS[j] )[i] = _ndxSEN[j] < ddxdp.size()? ddxdp[ _ndxSEN[j] ][i]: 0.;
         }
       int const ism = ( options.SOLVE.FSACORR == BASE_IDAS::Options::SIMULTANEOUS )? IDA_SIMULTANEOUS: IDA_STAGGERED;
-      if( IDASensInit( mem, (int)_np, ism, MC_IDRESF__, yS, ypS ) != IDA_SUCCESS ){
+      if( IDASensInit( mem, (int)_nsen, ism, MC_IDRESF__, yS, ypS ) != IDA_SUCCESS ){
         ok = false; why = "IDASensInit"; break; }
       if( IDASensEEtolerances( mem ) != IDA_SUCCESS ){ ok = false; why = "IDASensEEtolerances"; break; }
       IDASetSensErrCon( mem, options.SOLVE.FSAERR );
@@ -2060,10 +2088,10 @@ DAESLV_IDAS::solve
       // Quadrature SENSITIVITIES, after IDASensInit (which allocated the sensitivity vectors this
       // reads) and after IDAQuadInit (which sized the quadrature this differentiates).  The same
       // ordering rule as everywhere else here: init against the memory the preceding call sized.
-      if( _fsa && _np ){
-        yQS = N_VCloneVectorArray( (int)_np, Nq );
+      if( _fsa && _nsen ){
+        yQS = N_VCloneVectorArray( (int)_nsen, Nq );
         if( !yQS ){ ok = false; why = "N_VCloneVectorArray for the quadrature sensitivities"; break; }
-        for( size_t j = 0; j < _np; ++j ) N_VConst( 0., yQS[j] );
+        for( size_t j = 0; j < _nsen; ++j ) N_VConst( 0., yQS[j] );
         if( IDAQuadSensInit( mem, MC_IDQUADF__, yQS ) != IDA_SUCCESS ){
           ok = false; why = "IDAQuadSensInit"; break; }
         IDASetQuadSensErrCon( mem, options.SOLVE.QERRS );
@@ -2103,17 +2131,17 @@ DAESLV_IDAS::solve
     if( _fsa ) results_fsens.clear();
     if( _asa ) results_asens.clear();
     bool const rec = options.OUTPUT.RESRECORD;     // opt-in, as in ODESLV: recording costs a copy
-    if( rec && ( _fsa || _asa ) ){ results_fsens.resize( _np );  results_asens.resize( _nf ); }
+    if( rec && ( _fsa || _asa ) ){ results_fsens.resize( _nsen );  results_asens.resize( _nf ); }
     _xpk.clear();  _xpk.push_back( _dXP0 );
     _xplus.assign( _ns, std::vector<double>() );  _xpplus.assign( _ns, std::vector<double>() );
     _qk.clear();  _qk.push_back( std::vector<double>( _nq, 0. ) );   // quadratures start at zero
     _sk.clear();  _qpk.clear();
     if( _fsa && yS ){
-      std::vector< std::vector<double> > s0( _np, std::vector<double>( _nx, 0. ) );
-      for( size_t j = 0; j < _np; ++j )
+      std::vector< std::vector<double> > s0( _nsen, std::vector<double>( _nx, 0. ) );
+      for( size_t j = 0; j < _nsen; ++j )
         for( size_t i = 0; i < _nx; ++i ) s0[j][i] = N_VGetArrayPointer( yS[j] )[i];
       _sk.push_back( s0 );
-      if( rec ) for( size_t j = 0; j < _np; ++j )
+      if( rec ) for( size_t j = 0; j < _nsen; ++j )
         results_fsens[j].push_back( Results( _dT[0], _nx, s0[j].data(),
                                              _nq, yQS? N_VGetArrayPointer( yQS[j] ): nullptr ) );
     }
@@ -2123,13 +2151,13 @@ DAESLV_IDAS::solve
       if( _nq ) _print_stage( _dT[0], _nq, _qk.back().data(), " q", os );
     }
     _dF.assign( _nf, 0. );                                           // the function accumulator
-    _dFGrad.assign( _nf * _np, 0. );
+    _dFGrad.assign( _nf * _nsen, 0. );
     { std::vector< std::vector<double> > s0, sq0;
       if( _fsa && yS ){
-        s0.assign( _np, std::vector<double>( _nx, 0. ) );
-        for( size_t j = 0; j < _np; ++j )
+        s0.assign( _nsen, std::vector<double>( _nx, 0. ) );
+        for( size_t j = 0; j < _nsen; ++j )
           for( size_t i = 0; i < _nx; ++i ) s0[j][i] = N_VGetArrayPointer( yS[j] )[i];
-        sq0.assign( _np, std::vector<double>( _nq, 0. ) );            // quadratures start at zero
+        sq0.assign( _nsen, std::vector<double>( _nq, 0. ) );            // quadratures start at zero
       }
       _eval_fct( 0, _dT[0], _dX0.data(), _qk.back().data(), s0, sq0 ); }   // the t0 contribution
 
@@ -2208,12 +2236,13 @@ DAESLV_IDAS::solve
           for( size_t j = 0; j < _np; ++j ) par[j] = _dVAR[ 1 + 2*_nx + j ];
           std::vector<double> const dxL( N_VGetArrayPointer( yp ), N_VGetArrayPointer( yp ) + _nx );
           if( _fsa && yS ){        // (s^-, s'^-): the jump law reads x^-, so its sensitivity reads s^-
+            // (the stop system reads them per PARAMETER: the directions' rows; the others are not carried, nor read)
             std::vector< std::vector<double> > sL( _np, std::vector<double>( _nx, 0. ) ),
                                                sdL( _np, std::vector<double>( _nx, 0. ) );
-            for( size_t j = 0; j < _np; ++j )
+            for( size_t j = 0; j < _nsen; ++j )
               for( size_t i = 0; i < _nx; ++i ){
-                sL[j][i]  = N_VGetArrayPointer( yS[j]  )[i];
-                sdL[j][i] = N_VGetArrayPointer( ypS[j] )[i];
+                sL[ _ndxSEN[j] ][i]  = N_VGetArrayPointer( yS[j]  )[i];
+                sdL[ _ndxSEN[j] ][i] = N_VGetArrayPointer( ypS[j] )[i];
               }
             set_ic_left_sens( sL, sdL );
           }
@@ -2236,10 +2265,10 @@ DAESLV_IDAS::solve
           if( _fsa && yS ){
             std::vector< std::vector<double> > dxdp, ddxdp;
             if( !ic_sens( dxdp, ddxdp ) ){ ok = false; why = "ic_sens at the stop"; break; }
-            for( size_t j = 0; j < _np; ++j )
+            for( size_t j = 0; j < _nsen; ++j )
               for( size_t i = 0; i < _nx; ++i ){
-                N_VGetArrayPointer( yS[j]  )[i] = j < dxdp.size()?  dxdp[j][i]:  0.;
-                N_VGetArrayPointer( ypS[j] )[i] = j < ddxdp.size()? ddxdp[j][i]: 0.;
+                N_VGetArrayPointer( yS[j]  )[i] = _ndxSEN[j] < dxdp.size()?  dxdp[ _ndxSEN[j] ][i]:  0.;
+                N_VGetArrayPointer( ypS[j] )[i] = _ndxSEN[j] < ddxdp.size()? ddxdp[ _ndxSEN[j] ][i]: 0.;
               }
             int const ism2 = ( options.SOLVE.FSACORR == BASE_IDAS::Options::SIMULTANEOUS )? IDA_SIMULTANEOUS: IDA_STAGGERED;
             if( IDASensReInit( mem, ism2, yS, ypS ) != IDA_SUCCESS ){ ok = false; why = "IDASensReInit"; break; }
@@ -2279,7 +2308,7 @@ DAESLV_IDAS::solve
         if( _fsa && yS ){
           sunrealtype ts0 = ta;
           if( IDAGetSens( mem, &ts0, yS ) == IDA_SUCCESS )
-            for( size_t j = 0; j < _np; ++j )
+            for( size_t j = 0; j < _nsen; ++j )
               results_fsens[j].push_back( Results( ta, _nx, N_VGetArrayPointer( yS[j] ),
                                                    _nq, yQS? N_VGetArrayPointer( yQS[j] ): nullptr ) );
         }
@@ -2291,8 +2320,8 @@ DAESLV_IDAS::solve
       if( ok && sg && sg < _vFCTp.size() && !_vFCTp[sg].empty() ){
         std::vector< std::vector<double> > sp, sqp;
         if( _fsa && yS ){
-          sp.assign( _np, std::vector<double>( _nx, 0. ) );  sqp.assign( _np, std::vector<double>( _nq, 0. ) );
-          for( size_t j = 0; j < _np; ++j ){
+          sp.assign( _nsen, std::vector<double>( _nx, 0. ) );  sqp.assign( _nsen, std::vector<double>( _nq, 0. ) );
+          for( size_t j = 0; j < _nsen; ++j ){
             for( size_t i = 0; i < _nx; ++i ) sp[j][i] = N_VGetArrayPointer( yS[j] )[i];
             if( yQS ) for( size_t m = 0; m < _nq; ++m ) sqp[j][m] = N_VGetArrayPointer( yQS[j] )[m];
           }
@@ -2384,7 +2413,7 @@ DAESLV_IDAS::solve
             if( ( inner? IDAGetSensDky( mem, TSTOP, 0, yS ): IDAGetSens( mem, &ts2, yS ) ) != IDA_SUCCESS ){ ok = false; why = "IDAGetSens"; break; }
             sunrealtype tq3 = TSTOP;
             if( yQS && ( inner? IDAGetQuadSensDky( mem, TSTOP, 0, yQS ): IDAGetQuadSens( mem, &tq3, yQS ) ) != IDA_SUCCESS ){ ok = false; why = "IDAGetQuadSens"; break; }
-            for( size_t j = 0; j < _np; ++j )
+            for( size_t j = 0; j < _nsen; ++j )
               results_fsens[j].push_back( Results( TSTOP, _nx, N_VGetArrayPointer( yS[j] ),
                                                    _nq, yQS? N_VGetArrayPointer( yQS[j] ): nullptr ) );
           }
@@ -2420,16 +2449,16 @@ DAESLV_IDAS::solve
       }
       if( ok && _fsa && yS ){
         if( IDAGetSens( mem, &tret, yS ) != IDA_SUCCESS ){ ok = false; why = "IDAGetSens"; break; }
-        std::vector< std::vector<double> > sk( _np, std::vector<double>( _nx, 0. ) );
-        for( size_t j = 0; j < _np; ++j )
+        std::vector< std::vector<double> > sk( _nsen, std::vector<double>( _nx, 0. ) );
+        for( size_t j = 0; j < _nsen; ++j )
           for( size_t i = 0; i < _nx; ++i ) sk[j][i] = N_VGetArrayPointer( yS[j] )[i];
         _sk.push_back( sk );
-        { std::vector< std::vector<double> > qk( _np, std::vector<double>( _nq, 0. ) );
-          if( yQS ) for( size_t j = 0; j < _np; ++j )
+        { std::vector< std::vector<double> > qk( _nsen, std::vector<double>( _nq, 0. ) );
+          if( yQS ) for( size_t j = 0; j < _nsen; ++j )
             for( size_t m = 0; m < _nq; ++m ) qk[j][m] = N_VGetArrayPointer( yQS[j] )[m];
           _qpk.push_back( qk ); }
         // the BOUNDARY row; the RESRECORD loop above records only the intermediate ones
-        if( rec ) for( size_t j = 0; j < _np; ++j )
+        if( rec ) for( size_t j = 0; j < _nsen; ++j )
           results_fsens[j].push_back( Results( tret, _nx, sk[j].data(),
                                                _nq, yQS? N_VGetArrayPointer( yQS[j] ): nullptr ) );
         // (the stale note below is what the loop does NOT cover)
@@ -2437,11 +2466,11 @@ DAESLV_IDAS::solve
       if( ok ){
         std::vector< std::vector<double> > sf, sqf;
         if( _fsa && yS ){
-          sf.assign( _np, std::vector<double>( _nx, 0. ) );
-          for( size_t j = 0; j < _np; ++j )
+          sf.assign( _nsen, std::vector<double>( _nx, 0. ) );
+          for( size_t j = 0; j < _nsen; ++j )
             for( size_t i = 0; i < _nx; ++i ) sf[j][i] = N_VGetArrayPointer( yS[j] )[i];
-          sqf.assign( _np, std::vector<double>( _nq, 0. ) );
-          if( yQS ) for( size_t j = 0; j < _np; ++j )
+          sqf.assign( _nsen, std::vector<double>( _nq, 0. ) );
+          if( yQS ) for( size_t j = 0; j < _nsen; ++j )
             for( size_t i = 0; i < _nq; ++i ) sqf[j][i] = N_VGetArrayPointer( yQS[j] )[i];
         }
         _eval_fct( sg+1, tret, N_VGetArrayPointer( yy ), _qk.back().data(), sf, sqf );
@@ -2882,13 +2911,18 @@ DAESLV_IDAS::solve
   // x(1^-) itself.  Found by tracing _sun_mat->ops, not by reading.
   SUNLinSolFree( LS );
   SUNMatDestroy( A );
-  // val_function_gradient() is [ parameter ][ function ], ODESLV's shape -- the FF operations read
-  // gradient()[ op input i ][ output k ] and both solvers must agree on which index is which
-  _fp.assign( _np, std::vector<double>( _nf, 0. ) );
-  // a model distributed in space: the gradient's rows in DECLARED DOF order (the bijection of _setup_mol)
-  if( _dFGrad.size() == _nf*_np )
-    for( size_t r = 0; r < _nf; ++r ) for( size_t j = 0; j < _np; ++j ) _fp[j][r] = _dFGrad[ r*_np + j ];
-    if( _mol && _molGradRow.size() == _np ){ auto const fw = _fp;  for( size_t r = 0; r < _np; ++r ) _fp[r] = fw[ _molGradRow[r] ]; }
+  // val_function_gradient() is [ direction ][ function ], ODESLV's shape -- the FF operations read
+  // gradient()[ op input i ][ output k ] and both solvers must agree on which index is which.  Row r is the parameter
+  // sensitivity_index()[r]: the registered controls' DOFs in the control vector's order; with none registered every
+  // parameter, in the declared DOFs' order (_sensitivity_default: for a model distributed in space the bijection of
+  // _setup_mol).  The forward pass accumulated over the directions; the adjoint's quadrature runs over every parameter
+  // and its columns are selected here.
+  _fp.assign( _nsen, std::vector<double>( _nf, 0. ) );
+  if( _asa && _dFGrad.size() == _nf*_np ){
+    for( size_t r = 0; r < _nf; ++r ) for( size_t j = 0; j < _nsen; ++j ) if( _ndxSEN[j] < _np ) _fp[j][r] = _dFGrad[ r*_np + _ndxSEN[j] ];
+  }
+  else if( !_asa && _dFGrad.size() == _nf*_nsen )
+    for( size_t r = 0; r < _nf; ++r ) for( size_t j = 0; j < _nsen; ++j ) _fp[j][r] = _dFGrad[ r*_nsen + j ];
   // file the counters under the kind of solve this was
   if     ( _asa ) stats_asens = stats;
   else if( _fsa ) stats_fsens = stats;
@@ -2897,9 +2931,9 @@ DAESLV_IDAS::solve
   N_VDestroy( yy ); N_VDestroy( yp ); N_VDestroy( id );
   if( Nq ) N_VDestroy( Nq );
   // the sensitivity vector arrays: cloned above, and freed on the ERROR paths only until now
-  if( yS )  N_VDestroyVectorArray( yS,  (int)_np );
-  if( ypS ) N_VDestroyVectorArray( ypS, (int)_np );
-  if( yQS ) N_VDestroyVectorArray( yQS, (int)_np );
+  if( yS )  N_VDestroyVectorArray( yS,  (int)_nsen );
+  if( ypS ) N_VDestroyVectorArray( ypS, (int)_nsen );
+  if( yQS ) N_VDestroyVectorArray( yQS, (int)_nsen );
   IDAFree( &mem );
   SUNContext_Free( &ctx );
   _final_stats( stats );

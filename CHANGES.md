@@ -103,6 +103,25 @@
 * **Gate:** `DAESLV_molsetup` L (113 checks, was 102). The method of lines of `DAESLV` (`declare_semidiscrete`,
   `SHALLOW` on the integrator's own solver) is unchanged.
 
+### DAESLV: the sensitivities run over the registered controls
+
+* **`DAESLV::val_function_gradient()` has one row per sensitivity direction** -- `sensitivity_index()`: the registered
+  controls' DOFs in the control vector's order, `n_control_dof()` rows; every parameter where none is registered --
+  after `solve_fsens` and after `solve_asens`, as ODESLV's and as documented. It returned one row per parameter, in
+  parameter order, whatever was registered (results change with a strict subset registered). What read it in the
+  control vector's layout then took another parameter's derivatives where the registered set was not a leading block
+  of the parameters: `val_function_gradient( control )`, and the DAG operation `FFDAESLV` with two maps under `COPY`
+  (map 1 = `{x10}` or `{TF, u}` on the gate's model: relative errors 0.9 and 8.8, no error raised).
+* **The forward pass integrates one sensitivity system per direction**, not per parameter: `val_state_sensitivity()`,
+  the quadrature sensitivities and `results_fsens` are per direction. One direction registered of 24 parameters:
+  33 -> 6 ms on a 40-state DAE, what the same solve costs with that input alone declared; nothing registered:
+  unchanged, in cost and in every digit. The adjoint's backward pass is unchanged; its columns are selected.
+* With no control registered and a model distributed in space, `sensitivity_index()` is the declared DOFs' order (the
+  rows' order, as before), no longer the working parameters' (`BASE_DE::_sensitivity_default`).
+* **Gates:** `DAESLV_registry` (new, 21 checks: `{TF, x10}`, `{TF, u}`, `{x10}`, `{u}` against the all-parameter
+  reference, forward, adjoint, by control, the number of systems integrated; `FFDAESLV` with map 1 a subset; 15 failed
+  before), `check_daeslv` (65, was 61).
+
 ### ODESLV: the adjoint with an input over time and explicit initial conditions
 
 * `ODESLV::solve_asens` returned `NORMAL` with a NaN gradient for a model with an input declared over the evolution

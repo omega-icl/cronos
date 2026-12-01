@@ -225,6 +225,13 @@ class BASE_DE
     { if( _dag ) _resolve_sensitivity_index(); }
 
   bool _resolve_sensitivity_index();
+  //! @brief The sensitivity directions where NO control is registered: every parameter, in the order in which the
+  //! gradient's rows are returned -- the parameters' own.  A solver whose working parameters are not laid out as the
+  //! declared DOFs (DAESLV, for a model distributed in space) answers with its bijection.
+  virtual std::vector<size_t> _sensitivity_default
+    ()
+    const
+    { std::vector<size_t> v( _np );  for( size_t i=0; i<_np; ++i ) v[i] = i;  return v; }
 
   //! @brief Stamps of the content of the solver, for the DAG operations that hold a copy of it (mc::FFHOME, see
   //! uid()): one per set of sensitivity directions resolved since the last setup.
@@ -2828,9 +2835,8 @@ BASE_DE::_resolve_sensitivity_index
   _ndxSEN.clear();
   _uid = 0;                                       // no stamp until the directions are resolved
   if( controls().empty() ){                       // nothing registered: differentiate w.r.t. everything
-    _ndxSEN.resize( _np );
-    for( size_t i=0; i<_np; ++i ) _ndxSEN[i] = i;
-    _nsen = _np;
+    _ndxSEN = _sensitivity_default();
+    _nsen = _ndxSEN.size();
     _uid_stamp();
     return true;
   }

@@ -244,6 +244,48 @@ except ValueError as e:
     check("input_dofs(" in str(e), "a DofIndex-style callable is refused, pointing to input_dofs")
 
 # %% [markdown]
+# ### The sensitivities run over the registered controls
+#
+# x' = 2 a + u(t), x(0) = b: dx(1)/da = 2, dx(1)/db = 1, dx(1)/du_e = 1/2 (2 elements).
+# With a strict subset registered the gradient has one row per registered DOF, in
+# the control vector's order -- forward and adjoint -- and not one per parameter:
+# b alone, which is not the first parameter, gives [[1]].
+
+# %%
+def registered(which):
+    Gr = FFGraph()
+    tr, xr, ar, br, ur = (Gr.add_var(n) for n in ("t", "x(t)", "a", "b", "u(t)"))
+    R = DAESLV(Gr)
+    R.options.SOLVE.VERBOSE = 0
+    R.add_domain(tr, FFDom(0., 1., 2, FFDom.LGR, 3))
+    R.set_evolution_domain(tr)
+    R.add_state(xr, [tr], ref=0.)
+    R.add_input(ar); R.add_input(br)
+    R.add_input(ur, [tr], type=FFDom.LG, n_node=1, ref=1.)
+    R.add_equation(OpP(xr, tr) - 2. * ar - ur, [tr], [INT])
+    R.add_equation(xr - br, [tr], [FFDom.LB], ii)
+    R.add_output(OpE(xr, tr, 1.))
+    for name in which:
+        R.register_control({"a": ar, "b": br, "u": ur}[name])
+    R.options.SOLVE.RTOL = R.options.SOLVE.ATOL = R.options.SOLVE.RTOLS = R.options.SOLVE.ATOLS = 1e-10
+    R.options.SOLVE.RTOLB = R.options.SOLVE.ATOLB = 1e-10
+    R.setup()
+    vals = {ar: [0.3], br: [0.7], ur: [1., 2.]}
+    R.solve_fsens(vals); gf = R.val_function_gradient()
+    R.solve_asens(vals); ga = R.val_function_gradient()
+    return R.n_control_dof(), gf, ga
+n_, gf_, ga_ = registered([])
+check(len(gf_) == 4 and close(gf_, [[2.], [1.], [.5], [.5]], 1e-7) and close(ga_, gf_, 1e-6),
+      "nothing registered: the 4 parameters, forward and adjoint")
+n_, gf_, ga_ = registered(["b"])
+print("  b registered: forward", gf_, "adjoint", ga_)
+check(n_ == 1 and len(gf_) == 1 and close(gf_, [[1.]], 1e-7), "b alone registered: ONE row, dx(1)/db == 1 (forward)")
+check(len(ga_) == 1 and close(ga_, [[1.]], 1e-6), "b alone registered: ONE row, dx(1)/db == 1 (adjoint)")
+n_, gf_, ga_ = registered(["a", "u"])
+check(n_ == 3 and len(gf_) == 3 and close(gf_, [[2.], [.5], [.5]], 1e-7) and len(ga_) == 3 and close(ga_, [[2.], [.5], [.5]], 1e-6),
+      "a and u registered (b skipped): 3 rows, [2, 1/2, 1/2], forward and adjoint")
+
+# %% [markdown]
 # ## E. Options
 
 # %%

@@ -76,6 +76,9 @@
 * **Another DAG** (`FFGraph::insert`, the per-thread copies of `veval`): each DAG has its own copy of the solver, one
   for an operation and its Jacobian. A `SHALLOW` solver is copied there as before. A copy that fails (a solver that
   is not set up) is refused with an error, where it gave an empty solver.
+* **`FFOCFERES` does not read `options.SYMDIFF`**: its derivative is the numeric one, through `FFGradOCFERES`,
+  whatever the option holds (it threw "Symbolic differentiation not yet implemented"; the option belongs to the home
+  and is `FFOCFESLV`'s). Gate: `OCFE_ffocfe`.
 * **Gates:** `OCFE_parallel` (in the source DAG the Jacobian operation's solver is the residual operation's, a copy
   under `COPY`, the user's under `SHALLOW`; every copied DAG its own solver with the stamp of the source),
   `OCFE_symdiff1` (4) (`FFOCFESLV`: the same for the reduced Jacobian; a second handle finds the same operation and

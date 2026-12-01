@@ -151,7 +151,8 @@ on a solver in a DAG (``op.options``, where ``op = FFOCFESLV()`` or
 )doc")
       .def_readwrite("SYMDIFF", &mc::FFBaseOCFE::Options::SYMDIFF, R"doc(
 Inputs or constants of the operation differentiated SYMBOLICALLY; the others
-numerically (sensitivities).
+numerically (sensitivities). Read by FFOCFESLV; FFOCFERES is always
+differentiated numerically.
 )doc")
       .def_readwrite("NP2NF", &mc::FFBaseOCFE::Options::NP2NF, R"doc(
 Control-to-output ratio above which AUTO uses adjoint sensitivities.

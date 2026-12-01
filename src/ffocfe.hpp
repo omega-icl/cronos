@@ -38,7 +38,8 @@ template <> struct ffhome_traits<OCFESLV>
 //! the derivatives included.
 struct FFOCFE_OPTIONS
 {
-  //! @brief Variable selection for symbolic differentiation - needs to be participating inputs or constants. Applies numerical differentiation w.r.t. states/inputs if empty
+  //! @brief Variable selection for symbolic differentiation - needs to be participating inputs or constants. Applies numerical differentiation w.r.t. states/inputs if empty.
+  //! Read by FFOCFESLV; FFOCFERES is always differentiated numerically.
   std::vector<FFVar>        SYMDIFF;
   //! @brief control-to-function ratio above which the reduced-space AUTO gradient uses adjoint instead of forward sensitivity
   double                    NP2NF = 3.;
@@ -1033,70 +1034,37 @@ const
   assert( this->sparse && nnz && colnz );
 #endif
 
-  if( options.SYMDIFF.empty() ){
-    // FFGraph sparse external differentiation expects this method to size the
-    // per-output derivative arrays.  OCFESLV::deriv(nnz,colnz) only fills user-
-    // allocated column arrays, so allocate missing row storage here.
-    if( !_ptrObj->deriv( nnz, nullptr ) )
-      throw std::runtime_error( "FFOCFERES::deriv ** Failure retrieving sparsity counts\n" );
+  // The residual is always differentiated numerically, through its Jacobian operation: options.SYMDIFF, which the
+  // home shares with the reduced operation on the same solver in the DAG, is FFOCFESLV's and is not read here.
+  // FFGraph sparse external differentiation expects this method to size the
+  // per-output derivative arrays.  OCFESLV::deriv(nnz,colnz) only fills user-
+  // allocated column arrays, so allocate missing row storage here.
+  if( !_ptrObj->deriv( nnz, nullptr ) )
+    throw std::runtime_error( "FFOCFERES::deriv ** Failure retrieving sparsity counts\n" );
 
-    if( colnz ){
-      for( size_t irow=0; irow<_nEqnColl+_nFctColl; ++irow )
-        if( !colnz[irow] ) colnz[irow] = new size_t[nnz[irow]];
-      if( !_ptrObj->deriv( nnz, colnz ) )
-        throw std::runtime_error( "FFOCFERES::deriv ** Failure retrieving sparsity columns\n" );
-    }
-
-    if( !vDer ) return;
-
+  if( colnz ){
     for( size_t irow=0; irow<_nEqnColl+_nFctColl; ++irow )
-      if( !vDer[irow] ) vDer[irow] = new FFVar[nnz[irow]];
-
-    // The Jacobian operation shares the home of this one (mc::FFHOME): the same solver in the DAG, one per DAG --
-    // a DAG copied for another thread has its own home, so its operations never share a solver with another DAG's.
-    FFGradOCFERES ResDer;
-    FFVar** vResDer = ResDer._set( _nStaColl, vVar, _nInpColl, vVar+_nStaColl,
-                                   _nCst, vVar+_nStaColl+_nInpColl, *this );
-
-    size_t iel = 0;
-    for( size_t irow=0; irow<_nEqnColl+_nFctColl; ++irow )
-      for( size_t jcol=0; jcol<nnz[irow]; ++jcol, ++iel )
-        vDer[irow][jcol] = *vResDer[iel];
-    assert( iel == _nnzEqnColl + _nnzFctColl );
-    return;
+      if( !colnz[irow] ) colnz[irow] = new size_t[nnz[irow]];
+    if( !_ptrObj->deriv( nnz, colnz ) )
+      throw std::runtime_error( "FFOCFERES::deriv ** Failure retrieving sparsity columns\n" );
   }
 
-/*
-    // Match DAG variables to IVP parameters
-    std::vector<FFVar> vPar; 
-    vPar.reserve( options.SYMDIFF.size() );
-    std::vector<unsigned> ndxPar; 
-    ndxPar.reserve( options.SYMDIFF.size() );
-    for( auto const& dVar : options.SYMDIFF ){
-      for( unsigned i=0; i<nVar; ++i ){
-        if( dVar.id() != vVar[i].id() ) continue;
-#ifdef CRONOS__FFOCFERES_CHECK
-        std::cout << "Sensitivity parameter #" << i << ": " << dVar << std::endl;
-#endif
-        vPar.push_back( i<_nPar? _pODESLV->var_parameter()[i]: _pODESLV->var_constant()[i-_nPar] );
-        ndxPar.push_back( i );
-        break;
-      }
-    }
+  if( !vDer ) return;
 
-    FFOCFERES ResDer;
-    auto pODESLVSEN = _pODESLV->fdiff( vPar );
-    pODESLVSEN->setup();
-    FFVar const*const* vResDer = ResDer._set( _nPar, vVar, _nCst, vVar+_nPar, pODESLVSEN, -1, _name ); // transfer ownership of ODE data to DAG
-    for( unsigned k=0; k<nRes; ++k ){
-      for( unsigned i=0; i<nVar; ++i )
-        vDer[k][i] = 0;
-      for( unsigned ii=0; ii<ndxPar.size(); ++ii )
-        vDer[k][ndxPar[ii]] = *vResDer[k+nRes*ii];
-    }
-*/
+  for( size_t irow=0; irow<_nEqnColl+_nFctColl; ++irow )
+    if( !vDer[irow] ) vDer[irow] = new FFVar[nnz[irow]];
 
-  throw std::runtime_error( "FFOCFERES::deriv ** Symbolic differentiation not yet implementedFailure\n" );
+  // The Jacobian operation shares the home of this one (mc::FFHOME): the same solver in the DAG, one per DAG --
+  // a DAG copied for another thread has its own home, so its operations never share a solver with another DAG's.
+  FFGradOCFERES ResDer;
+  FFVar** vResDer = ResDer._set( _nStaColl, vVar, _nInpColl, vVar+_nStaColl,
+                                 _nCst, vVar+_nStaColl+_nInpColl, *this );
+
+  size_t iel = 0;
+  for( size_t irow=0; irow<_nEqnColl+_nFctColl; ++irow )
+    for( size_t jcol=0; jcol<nnz[irow]; ++jcol, ++iel )
+      vDer[irow][jcol] = *vResDer[iel];
+  assert( iel == _nnzEqnColl + _nnzFctColl );
 }
 
 inline void

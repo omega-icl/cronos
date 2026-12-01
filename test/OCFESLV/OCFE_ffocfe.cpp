@@ -190,6 +190,24 @@ static bool run_external_policy
   print_bool_check( "SFAD sparsity pattern [" + label + "] vs OCFESLV cached pattern",
                     pattern_ok, ok );
 
+  // options.SYMDIFF is the reduced operation's (FFOCFESLV); the home shares it with every operation on the solver in
+  // the DAG.  The residual does not read it: its derivative is the numeric one whatever the option holds (it threw
+  // "Symbolic differentiation not yet implemented").
+  {
+    OpColl.options.SYMDIFF = { p[0] };
+    bool same = false;  std::string why;
+    try{
+      auto sJ2 = DAGext.SFAD( row_ext, xp );
+      std::vector<double> d2( std::get<2>( sJ2 ).size(), 0.0 );
+      DAGext.eval( std::get<2>( sJ2 ), d2, xp, xAll );
+      same = ( std::get<0>( sJ2 ) == irow && std::get<1>( sJ2 ) == jcol && d2 == dval );
+    }
+    catch( std::exception const& e ){ why = e.what(); }
+    OpColl.options.SYMDIFF.clear();
+    if( !why.empty() ) std::cout << "    threw: " << why;
+    print_bool_check( "SFAD with options.SYMDIFF set [" + label + "]: the same numeric derivative", same, ok );
+  }
+
   // Check FFDep propagation through the value operation as a separate sparsity
   // route; this does not differentiate the DAG, but catches value-op dependency
   // regressions for both OCFESLV ownership policies.

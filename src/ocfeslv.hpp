@@ -1892,12 +1892,30 @@ public:
       double const* var, double const* inp, double const* cst );
 
   //! @brief Return the sparse derivative pattern for all rows. Rows are stacked as [equations, outputs], and columns as [collocated states, collocated inputs].
+  //!
+  //! THE DERIVATIVE OF WHAT eval( eqn, fct, var, inp, cst ) COMPUTES -- this entry, deriv( gradeqn, gradfct, var, inp, cst )
+  //! and n_colloc_fct_nnz().  An output's reduction along the evolution direction (an evaluation at a time, an
+  //! integral over it) is a DEFERRED VALUE: an input that setup creates, and that a monolithic eval() writes from @p var
+  //! before it evaluates the outputs.  The outputs are then functions of the STATES, and so are these rows: the
+  //! deferred value's weights on the collocated states (an interpolation, a quadrature: constants) carry d f/d(deferred
+  //! value) to the states' columns, and the deferred input has no column.  The split deriv() above is not changed: it
+  //! returns d f/d(deferred value) in the input's column, as the solver's own sensitivities read it and chain it.
+  //! Under SOLVE.MARCHING eval() does not write the deferred values from @p var, and the rows are the split ones.
   bool deriv
     ( size_t* nnz, size_t** colnz );
 
   //! @brief Evaluate the sparse derivative values for all rows, stacked row-by-row according to deriv(nnz,colnz).
   bool deriv
     ( double* gradeqn, double* gradfct, double const* var, double const* inp, double const* cst );
+
+  //! @brief The deferred values on the collocated states: for each DOF of an input that holds one (its index in the
+  //! collocated input vector), the states it is written from and their weights -- value = sum_k w_k var[k], the
+  //! interpolation at the time of an evaluation, the quadrature of an integral over the evolution direction.  From
+  //! the transposed scatters of the adjoint (_fill_capture_sens_adjoint, _fill_capture_sens_adjoint_latch), one DOF
+  //! at a time.  Empty without deferred values.
+  std::map<size_t,std::vector<std::pair<size_t,double>>> deferred_value_weights
+    ()
+    const;
 
 #ifdef MC__OCFESLV_JAC_FD_PROBE
   //! @brief [PROBE, compile with -DMC__OCFESLV_JAC_FD_PROBE] Compare the analytic (FADBAD) equation
@@ -3287,11 +3305,36 @@ public:
     const
     { return const_cast<OCFESLV*>(this)->_ensure_deriv_cache()? _n_jac_nnz( _jacPatternEqn ): 0; }
 
-  //! @brief Number of nonzeros in the sparse derivative of output functions
+  //! @brief Number of nonzeros in the sparse derivative of output functions, as deriv( nnz, colnz ) returns it
   size_t n_colloc_fct_nnz
     ()
     const
-    { return const_cast<OCFESLV*>(this)->_ensure_deriv_cache()? _n_jac_nnz( _jacPatternFct ): 0; }
+    { auto* me = const_cast<OCFESLV*>(this);
+      if( !me->_ensure_deriv_cache() ) return 0;
+      if( !_fct_map_active() ) return _n_jac_nnz( _jacPatternFct );
+      return me->_ensure_fct_map()? _fctMap.nnz: 0; }
+
+protected:
+  //! @brief The outputs' rows of the derivative of what eval() computes (see deriv( nnz, colnz )), built from the
+  //! derivative cache and rebuilt with it (_jacStamp).
+  struct t_FctMap
+  {
+    struct t_Fold { size_t raw, dst;  double w; };            //!< entry raw of the split row, times w, into entry dst
+    bool                                built = false;
+    size_t                              stamp = 0;            //!< the _jacStamp it was built for
+    size_t                              nnz   = 0;
+    std::vector<std::vector<size_t>>    pattern;              //!< per output row: its columns
+    std::vector<std::vector<t_Fold>>    fold;                 //!< per output row: where the split row's entries go
+  };
+  mutable t_FctMap _fctMap;
+  //! @brief Whether eval() writes the deferred values from the states: a monolithic solver that has any
+  bool _fct_map_active
+    ()
+    const
+    { return !_deferredValue.empty() && _nCollInp && _nCollFct && !is_marching(); }
+  bool _ensure_fct_map
+    ();
+public:
 
   //! @brief Number of nonzeros in the full sparse derivative returned by deriv()
   size_t n_colloc_nnz
@@ -4551,6 +4594,7 @@ OCFESLV::deep_copy_from
   _jacColor          = src._jacColor;
   _jacNColor         = src._jacNColor;
   _jacReady          = src._jacReady;
+  _fctMap            = t_FctMap();   // derived from the cache: rebuilt on demand
   _jacInterfaceType  = src._jacInterfaceType;
   _jacImpositionType = src._jacImpositionType;
   _jacClassified     = src._jacClassified;
@@ -10644,7 +10688,7 @@ OCFESLV::eval
         _jacInterfaceType  = options.INTERFACE.TYPE;
         _jacImpositionType = options.INTERFACE.IMPOSITION;
         _jacClassified     = _classified;
-        _jacReady          = true;
+        _jacReady          = true;  ++_jacStamp;
         // Match _ensure_deriv_cache(): if a canonical eval<FFDep>() built the
         // cache, the compressed FAD work arrays must be resized to the new
         // color count before deriv() reuses this cache.
@@ -10657,6 +10701,19 @@ OCFESLV::eval
         _linFct.clear();
         _linCstVal.clear();
       }
+    }
+
+    // The outputs as eval() in double computes them (see deriv( nnz, colnz )): where it writes the deferred values
+    // from the states, they depend on those states -- linearly -- and not on the deferred inputs.  After the
+    // derivative cache has taken the split rows above.
+    if( fct && inp && _fct_map_active() ){
+      std::vector<FFDep> inpMap( inp, inp + _nCollInp );
+      for( auto const& [dof, row] : deferred_value_weights() ){
+        FFDep d;
+        for( auto const& kw : row ) d += kw.second * var[ kw.first ];
+        inpMap[dof] = d;
+      }
+      _eval_fct( fct, var, inpMap.data(), _OCDepEqn, _OCDepVar, _OCDepInp, _OCDepDom, _OCDepCst, _wrkOCDep );
     }
 
     return true;
@@ -11088,11 +11145,78 @@ OCFESLV::deriv
 
   // All-row pattern wrapper around the split derivative API.  Rows are stacked
   // as [equation residuals, scalar outputs].
-  return deriv( nullptr, nullptr, nnz, colnz,
-                nullptr, nullptr,
-                nnz   ? nnz   + _nCollEqn : nullptr,
-                colnz ? colnz + _nCollEqn : nullptr,
-                nullptr, nullptr, nullptr );
+  bool const map = _fct_map_active();
+  if( !deriv( nullptr, nullptr, nnz, colnz,
+              nullptr, nullptr,
+              nnz   && !map ? nnz   + _nCollEqn : nullptr,
+              colnz && !map ? colnz + _nCollEqn : nullptr,
+              nullptr, nullptr, nullptr ) ) return false;
+  // the outputs' rows through the deferred values, on the states (see the declaration)
+  if( map ){
+    if( !_ensure_fct_map() ) return false;
+    _deriv_copy_pattern( _fctMap.pattern, nnz? nnz + _nCollEqn: nullptr, colnz? colnz + _nCollEqn: nullptr );
+  }
+  return true;
+}
+
+inline std::map<size_t,std::vector<std::pair<size_t,double>>>
+OCFESLV::deferred_value_weights
+()
+const
+{
+  std::map<size_t,std::vector<std::pair<size_t,double>>> rows;
+  if( _deferredValue.empty() || !_nCollInp ) return rows;
+  std::vector<double> dummy( _nCollInp, 0. ), ls( _nCollVar, 0. );
+  for( auto const& C : _deferredValue ){
+    if( !C.input.dag() || !C.source.dag() ) continue;
+    auto itblk = _blkInp.find( C.input );
+    if( itblk == _blkInp.end() ) continue;
+    size_t const off = std::get<0>( itblk->second ), tot = get_input_values( C.input, dummy.data() ).size();
+    for( size_t j = 0; j < tot; ++j ){
+      std::vector<double> lam( tot, 0. );  lam[j] = 1.;
+      std::fill( ls.begin(), ls.end(), 0. );
+      if( C.accumulate ) _fill_capture_sens_adjoint( std::map<FFVar,std::vector<double>,lt_FFVar>{ { C.source, lam } }, ls.data() );
+      else               _fill_capture_sens_adjoint_latch( C.source, C.tau, lam, ls.data(), C.side );
+      auto& row = rows[ off + j ];
+      for( size_t k = 0; k < _nCollVar; ++k ) if( ls[k] != 0. ) row.emplace_back( k, ls[k] );
+    }
+  }
+  return rows;
+}
+
+inline bool
+OCFESLV::_ensure_fct_map
+()
+{
+  if( !_ensure_deriv_cache() ) return false;
+  if( _fctMap.built && _fctMap.stamp == _jacStamp ) return true;
+  _fctMap = t_FctMap();
+  auto const rows = deferred_value_weights();
+  _fctMap.pattern.assign( _nCollFct, std::vector<size_t>() );
+  _fctMap.fold.assign( _nCollFct, std::vector<t_FctMap::t_Fold>() );
+  for( size_t r = 0; r < _nCollFct; ++r ){
+    auto const& raw = _jacPatternFct[r];
+    // a column of a deferred input: its states' columns in its place; any other column: itself
+    auto deferred = [&]( size_t c ){ return c >= _nCollVar? rows.find( c - _nCollVar ): rows.end(); };
+    std::set<size_t> cols;
+    for( size_t c : raw ){
+      auto it = deferred( c );
+      if( it == rows.end() ) cols.insert( c );
+      else for( auto const& kw : it->second ) cols.insert( kw.first );
+    }
+    auto& pat = _fctMap.pattern[r];
+    pat.assign( cols.begin(), cols.end() );
+    auto pos = [&]( size_t c ){ return (size_t)( std::lower_bound( pat.begin(), pat.end(), c ) - pat.begin() ); };
+    for( size_t i = 0; i < raw.size(); ++i ){
+      auto it = deferred( raw[i] );
+      if( it == rows.end() ) _fctMap.fold[r].push_back( { i, pos( raw[i] ), 1. } );
+      else for( auto const& kw : it->second ) _fctMap.fold[r].push_back( { i, pos( kw.first ), kw.second } );
+    }
+    _fctMap.nnz += pat.size();
+  }
+  _fctMap.stamp = _jacStamp;
+  _fctMap.built = true;
+  return true;
 }
 
 inline bool
@@ -11120,8 +11244,13 @@ OCFESLV::deriv
       }
     }
 
+    // The outputs' rows: the split rows as they are, or -- where eval() writes the deferred values from the states --
+    // evaluated aside and carried to the states' columns (see the declaration of deriv( nnz, colnz )).
+    bool const map = _fct_map_active();
+    if( map && !_ensure_fct_map() ) throw Exceptions( Exceptions::SETUP );
+    std::vector<double> rawfct( map? _n_jac_nnz( _jacPatternFct ): 0, 0. );
     std::vector<double*> vgradfct( _nCollFct, nullptr );
-    double* row_gradfct = gradfct;
+    double* row_gradfct = map? rawfct.data(): gradfct;
     for( size_t k = 0; k < _nCollFct; ++k ){
       if( !_jacPatternFct[k].empty() ){
         vgradfct[k] = row_gradfct;
@@ -11129,9 +11258,19 @@ OCFESLV::deriv
       }
     }
 
-    return deriv( nullptr, _nCollEqn ? vgradeqn.data() : nullptr, nullptr, nullptr,
-                  nullptr, _nCollFct ? vgradfct.data() : nullptr, nullptr, nullptr,
-                  var, inp, cst );
+    if( !deriv( nullptr, _nCollEqn ? vgradeqn.data() : nullptr, nullptr, nullptr,
+                nullptr, _nCollFct ? vgradfct.data() : nullptr, nullptr, nullptr,
+                var, inp, cst ) ) return false;
+    if( map ){
+      double* dst = gradfct;
+      for( size_t k = 0; k < _nCollFct; ++k ){
+        size_t const n = _fctMap.pattern[k].size();
+        std::fill( dst, dst + n, 0. );
+        for( auto const& f : _fctMap.fold[k] ) dst[ f.dst ] += f.w * vgradfct[k][ f.raw ];
+        dst += n;
+      }
+    }
+    return true;
   }
   catch(...){
     return false;

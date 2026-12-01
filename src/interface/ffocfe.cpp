@@ -226,6 +226,13 @@ values are the collocation residuals (``n_colloc_eqn()``) followed by the
 outputs (``n_colloc_fct()``) -- the constraints and objective terms of a
 full-discretisation formulation. Its derivatives are the sparse collocation
 Jacobian, through FFGradOCFERES.
+
+The solver is to be monolithic (``options.SOLVE.MARCHING = False`` before
+``setup()``). An output with an evaluation at a time or an integral over the
+evolution direction is held in an input that setup creates (``Evt_x_L``,
+``Intt_x_Q``): the value of such an output row is computed from the state
+coefficients, and so is its derivative -- the created input is an operand
+with no effect and no derivative.
 )doc");
 
   py::enum_<mc::FFOCFERES::POLICY_TYPE>(pyFFOCFERES, "POLICY_TYPE",

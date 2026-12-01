@@ -198,6 +198,30 @@ for i, j, w in zip(rows, cols, dv):
 xh = list(var); xh[k] += h
 fd = (np.array(G.eval(R, X + U, xh + list(inp))) - vals) / h
 check(np.allclose(col, fd, atol=1e-5), "Jacobian column %d == finite difference (max diff %.1e)" % (k, np.abs(col - fd).max()))
+# the whole Jacobian, every row and every column, against central differences: the output x(1) is an evaluation along
+# the evolution direction, held in an input that setup creates and writes from the states -- its row's derivative is
+# on the STATES (it was 1 on that input and 0 on the states: the column above is one the output does not read)
+Z = X + U
+z0 = np.array(list(var) + list(inp))
+rows, cols, dR = G.fdiff(R, Z)
+J = np.zeros((ne + nf, len(Z)))
+for i, j, w in zip(rows, cols, G.eval(dR, Z, list(z0)) if dR else []):
+    J[i, j] = w
+FD = np.zeros_like(J)
+for j in range(len(Z)):
+    zp, zm = z0.copy(), z0.copy()
+    zp[j] += 1e-6
+    zm[j] -= 1e-6
+    FD[:, j] = (np.array(G.eval(R, Z, list(zp))) - np.array(G.eval(R, Z, list(zm)))) / 2e-6
+check(np.abs(J[:ne] - FD[:ne]).max() < 1e-6, "residual rows: the Jacobian == central differences, every column (max diff %.1e)"
+      % np.abs(J[:ne] - FD[:ne]).max())
+check(np.abs(J[ne:] - FD[ne:]).max() < 1e-6, "output row x(1): the Jacobian == central differences, every column (max diff %.1e)"
+      % np.abs(J[ne:] - FD[ne:]).max())
+inputs = [str(u) for u in S.var_input]          # p, q and the input that setup created: one coefficient each
+created = [j for j, u in enumerate(inputs) if u.startswith("Ev")]
+check(len(inputs) == len(U) and len(created) == 1 and np.abs(J[ne:, len(X) + created[0]]).max() == 0.
+      and np.abs(J[ne:, :len(X)]).max() > 0.,
+      "... on the states, none with respect to the input that holds x(1) (%s)" % (inputs[created[0]] if created else "?"))
 try:
     FFOCFERES()(X[:-1], U, S)
     check(False, "a wrong-size state vector refused")

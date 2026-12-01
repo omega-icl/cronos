@@ -111,6 +111,35 @@
 * **Gate:** `DAESLV_molsetup` L (113 checks, was 102). The method of lines of `DAESLV` (`declare_semidiscrete`,
   `SHALLOW` on the integrator's own solver) is unchanged.
 
+### FFOCFERES: the derivative of an output with a reduction along the evolution direction
+
+* An output's evaluation at a time, or its integral over the evolution direction, is held in an input that setup
+  creates (`Evt_x_L`, `Intt_x_Q`) and that a monolithic `OCFESLV::eval` writes from the states before it evaluates
+  the outputs. The VALUE of such an output row of `FFOCFERES` was a function of the states; its DERIVATIVE was
+  d f/d(that input) in the input's column and nothing on the states. For `x(1)`: 1 on `Evt_x_L` where finite
+  differences have 1 on the last state; for an integral over time: 1 on `Intt_x_Q` where they have the quadrature
+  weights on every state -- in every mode (forward, reverse, the Jacobian operation `FFGradOCFERES`), and in the
+  dependencies. The residual rows were right, and so were the solver's own gradients (`solve_fsens`, `solve_asens`,
+  `FFOCFESLV`), which add that chain themselves.
+* **`OCFESLV::deriv( nnz, colnz )`, `OCFESLV::deriv( gradeqn, gradfct, var, inp, cst )` and `n_colloc_fct_nnz()`**
+  are the derivative of what `eval( eqn, fct, var, inp, cst )` computes -- what `FFOCFERES` reads. Where `eval`
+  writes such values from the states (a monolithic solver), the output rows now carry d f/d(value) to the states'
+  columns through the value's weights (the interpolation at the time, the quadrature of the integral: constants),
+  and the created input has no column. `OCFESLV::eval` in `FFDep` arithmetic gives the same dependencies. The split
+  `deriv` (11 arguments) is not changed: it returns d f/d(value) in the input's column, as the solver's own
+  sensitivities read it. `FFOCFERES` and `FFGradOCFERES` themselves are not changed.
+* **`OCFESLV::deferred_value_weights()`** (new): for each DOF of such an input, the states it is written from and
+  their weights.
+* **Source change** for a caller of the two all-row entries on a model with such outputs: the output rows have other
+  columns, and another count.
+* `FFOCFERES` on a solver set up with `SOLVE.MARCHING` on is not this map: the solver's layout is then one element of
+  the evolution direction, whose position the last solve leaves behind, and the output rows return the created
+  inputs as given. Set `SOLVE.MARCHING = false` before `setup()`; nothing refuses it yet.
+* **Gates:** `OCFE_ffocfe` (21 checks, was 15: outputs x(1), x(0.25), int x dt, p x(1)^2 -- the forward and
+  the reverse derivative of every row against central differences, no derivative with respect to the created inputs,
+  the dependencies; 4 failed before); `check_ffocfe.py` (25 checks, was 22: the whole Jacobian against central
+  differences, where one column the output does not read was compared).
+
 ### OCFESLV: Gauss nodes along the evolution direction in a monolithic solve
 
 * On Gauss nodes (`FFDom::LG`, the family `FFDom`'s constructors default to) an element has no node at its start. The

@@ -234,6 +234,84 @@ static bool run_external_policy
   return ok;
 }
 
+// Outputs with a reduction along the evolution direction: an evaluation at a time, an integral over it.  Such a value
+// is held in an input that setup creates and that a monolithic eval() writes from the states, so the output rows of
+// FFOCFERES are functions of the STATES -- and their derivative must be: it was d f/d(that input) in the input's
+// column and nothing on the states, for every such output.  x' = -p x, x(0) = 1 on [0,1], 2 elements of 3 Lobatto
+// nodes; outputs x(1), x(0.25), int x dt, p x(1)^2; the derivative against central differences of the value.
+static bool outputs_along_t
+()
+{
+  bool ok = true;
+  std::cout << "\n-- FFOCFERES: outputs with a reduction along the evolution direction --\n";
+  FFGraph M;  OCFESLV oc( &M );  FFPartial OpP;  FFEval OpE;  FFIntegral OpI;
+  FFVar t = M.add_var( "t" ), x = M.add_var( "x" ), p = M.add_var( "p" );
+  oc.add_domain( t, FFDom( 0., 1., 2, FFDom::LGL, 3 ) );  oc.set_evolution_domain( t );
+  oc.add_state( x, {t} );  oc.update_ref( x, 1. );  oc.add_input( p, {} );  oc.update_ref( p, .7 );
+  oc.add_equation( OpP( x, t ) + p * x, {t}, {FFDom::ALL - FFDom::LB}, OCFESLV::EqnOptions( OCFESLV::EqnRole::INTERIOR, 0 ) );
+  oc.add_equation( x - 1., {t}, {FFDom::LB}, OCFESLV::EqnOptions( OCFESLV::EqnRole::INITIAL, 0 ) );
+  oc.add_output( OpE( x, t, 1. ) );  oc.add_output( OpE( x, t, .25 ) );
+  oc.add_output( OpI( std::vector<FFVar>{ x }, { t } )[0] );  oc.add_output( p * sqr( OpE( x, t, 1. ) ) );
+  oc.options.SOLVE.MARCHING = false;  oc.options.SOLVE.RES_TOL = 1e-12;  oc.options.DISPLAY_LEVEL = 0;
+  std::vector<double> var, inp;
+  if( !oc.setup() || !oc.init( var, inp, nullptr ) ){ std::cerr << "ERROR: setup of the model with outputs along t\n"; return false; }
+  oc.set_input_values( p, { .7 }, inp.data() );
+  if( !oc.solve( var.data(), inp.data(), nullptr ).converged ){ std::cerr << "ERROR: solve of the model with outputs along t\n"; return false; }
+  size_t const nv = oc.n_colloc_sta(), ni = oc.n_colloc_inp(), ne = oc.n_colloc_eqn(), nf = oc.n_colloc_fct(), nc = nv + ni;
+
+  FFGraph G;  std::vector<FFVar> X( nv ), U( ni ), XU;
+  for( size_t i = 0; i < nv; ++i ) XU.push_back( X[i] = G.add_var( "X" + std::to_string( i ) ) );
+  for( size_t i = 0; i < ni; ++i ) XU.push_back( U[i] = G.add_var( "U" + std::to_string( i ) ) );
+  FFOCFERES Op;
+  std::vector<FFVar> R = Op( X, U, {}, &oc, FFOCFERES::SHALLOW, "along_t" );
+  std::vector<double> z0( var );  z0.insert( z0.end(), inp.begin(), inp.end() );
+
+  // central differences of the value, every column
+  std::vector<double> FD( ( ne + nf ) * nc, 0. ), rp( ne + nf ), rm( ne + nf );
+  double const h = 1e-6;
+  for( size_t j = 0; j < nc; ++j ){
+    std::vector<double> zp( z0 ), zm( z0 );  zp[j] += h;  zm[j] -= h;
+    G.eval( R, rp, XU, zp );  G.eval( R, rm, XU, zm );
+    for( size_t i = 0; i < ne + nf; ++i ) FD[ i * nc + j ] = ( rp[i] - rm[i] ) / ( 2. * h );
+  }
+  auto dense = [&]( std::vector<unsigned> const& ir, std::vector<unsigned> const& jc, std::vector<FFVar> const& d ){
+    std::vector<double> dv( d.size(), 0. ), J( ( ne + nf ) * nc, 0. );
+    if( !d.empty() ) G.eval( d, dv, XU, z0 );
+    for( size_t k = 0; k < d.size(); ++k ) J[ size_t( ir[k] ) * nc + jc[k] ] = dv[k];
+    return J; };
+  auto rows_err = [&]( std::vector<double> const& J, size_t r0, size_t r1 ){
+    double e = 0.;  for( size_t i = r0; i < r1; ++i ) for( size_t j = 0; j < nc; ++j ) e = std::max( e, std::fabs( J[ i*nc+j ] - FD[ i*nc+j ] ) );
+    return e; };
+  auto sF = G.SFAD( R, XU );
+  std::vector<double> const JF = dense( std::get<0>( sF ), std::get<1>( sF ), std::get<2>( sF ) );
+  auto sB = G.SBAD( R, XU );
+  std::vector<double> const JB = dense( std::get<0>( sB ), std::get<1>( sB ), std::get<2>( sB ) );
+  print_check( "residual rows: forward derivative vs central differences", rows_err( JF, 0, ne ), 1e-6, ok );
+  print_check( "output rows (x(1), x(.25), int x dt, p x(1)^2): forward vs FD", rows_err( JF, ne, ne + nf ), 1e-6, ok );
+  print_check( "output rows: reverse derivative vs central differences", rows_err( JB, ne, ne + nf ), 1e-6, ok );
+
+  // the inputs that setup created for the values along t: no derivative of an output row with respect to them, by
+  // the differences and by the derivative; and the dependencies of the output rows name states
+  std::set<size_t> deferred;
+  for( auto const& kv : oc.deferred_value_weights() ) deferred.insert( nv + kv.first );
+  double dcap = 0.;
+  for( size_t i = ne; i < ne + nf; ++i ) for( size_t j : deferred ) dcap = std::max( { dcap, std::fabs( JF[ i*nc+j ] ), std::fabs( FD[ i*nc+j ] ) } );
+  print_bool_check( "three inputs hold the values along t (x(1), x(.25), int x dt)", deferred.size() == 3, ok );
+  print_check( "... and no output row has a derivative with respect to them", dcap, 0., ok );
+  std::vector<FFDep> xdep( nc );  for( size_t i = 0; i < nc; ++i ) xdep[i].indep( static_cast<int>( i ) );
+  std::vector<FFDep> rdep( ne + nf );
+  G.eval( R, rdep, XU, xdep );
+  bool dep_ok = true;
+  for( size_t i = ne; i < ne + nf; ++i ){
+    std::set<size_t> const got = dep_cols( rdep[i] );
+    std::set<size_t> ref;
+    for( size_t j = 0; j < nc; ++j ) if( std::fabs( FD[ i*nc+j ] ) > 1e-9 ) ref.insert( j );
+    if( got != ref ) dep_ok = false;
+  }
+  print_bool_check( "the output rows depend on the columns the differences find", dep_ok, ok );
+  return ok;
+}
+
 int main()
 {
   bool ok = true;
@@ -432,6 +510,8 @@ int main()
   ok &= run_external_policy( "COPY", FFOCFERES::COPY, oc,
                              nVar, nInp, nRows, nCol, nNnz,
                              xAll, row_ref, jac_ref, col_store, nnz );
+
+  ok &= outputs_along_t();
 
   std::cout << "\nExternal collocation operation checks: "
             << ( ok? "PASS": "FAIL" ) << "\n";

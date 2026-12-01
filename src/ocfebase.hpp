@@ -5548,6 +5548,7 @@ protected:
 
   //! @brief True when _jacPattern/_jacColor match the current setup/options
   bool                               _jacReady = false;
+  size_t                             _jacStamp = 0;   //!< counts the times the derivative cache was made ready: what is derived from it (OCFESLV::_fctMap) is rebuilt with it
 
   //! @brief Option/classification signature used to build the derivative cache
   Options::InterfaceType             _jacInterfaceType  = Options::IC_AUTO;
@@ -19113,7 +19114,7 @@ OCFEBASE::_build_jacobian_pattern
     _jacInterfaceType  = options.INTERFACE.TYPE;
     _jacImpositionType = options.INTERFACE.IMPOSITION;
     _jacClassified     = _classified;
-    _jacReady          = true;
+    _jacReady          = true;  ++_jacStamp;
     return true;
   }
   catch(...){

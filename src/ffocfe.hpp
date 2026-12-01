@@ -249,6 +249,12 @@ public:
 ////////////////////////////////////////////////////////////////////////
 //! mc::FFOCFERES is a C++ class for defining IPDAE collocation
 //! evaluation as external DAG operation in MC++.
+//!
+//! The operation is the map [states, inputs] -> [residuals, outputs] of a MONOLITHIC solver (OCFESLV::eval), and its
+//! derivative is that map's (OCFESLV::deriv( nnz, colnz ) and its values).  An output's reduction along the evolution
+//! direction -- an evaluation at a time, an integral over it -- is held in an input that setup creates; the value
+//! of an output row comes from the STATES (that input is written from them), and so does its derivative: the
+//! created input is an operand with no effect and no derivative.
 ////////////////////////////////////////////////////////////////////////
 class FFOCFERES
 : public FFBaseOCFE

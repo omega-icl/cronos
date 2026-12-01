@@ -22,6 +22,14 @@
   SuiteSparse BTF is found and linked (`-lbtf` in `makeoptions.mk`). `ffblock.hpp` is installed, and `test/BLOCK`
   is built and registered with CTest under `ENABLE_EXAMPLES`.
 
+### CMake: a relative CUSTOM_PYTHON_PATH
+
+* **`CUSTOM_PYTHON_PATH` is a cache entry of type PATH** (it was STRING): a relative path given on the command line
+  (`-DCUSTOM_PYTHON_PATH=../.venv`) is stored absolute. Left relative, it was read from the build directory when the
+  build regenerated its files after a change of `CMakeLists.txt`, and the build stopped with
+  "CUSTOM_PYTHON_PATH='...' does not exist". A build directory configured before this change recovers at its next
+  regeneration: the relative value is resolved against the source directory, then the build directory.
+
 ### FFODESLV / FFDAESLV on mc::FFHOME: one solver per DAG, options per operation, pSolver()
 
 * **`FFDE<SOLVER>` and `FFGradDE<SOLVER>` derive from `mc::FFHOME<SOLVER, FFDE_OPTIONS<SOLVER>>`** (MC++ 5.2.0,

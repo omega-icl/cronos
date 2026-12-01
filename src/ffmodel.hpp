@@ -11804,7 +11804,30 @@ const
 
     FFSubgraph sg = dag->subgraph( 1, &eqnvar );
 
-    for( auto itop = sg.l_op.cbegin(); itop != sg.l_op.cend(); ++itop ){
+    // The directions consumed AFTER each operation of the subgraph -- by an integral over them, or an evaluation at a
+    // point of them -- from ONE backward pass: consumed[ after[k] ] for the operation at position k.  (Scanning the
+    // later operations again for each variable read was cubic in the size of a semi-discrete model, whose n rows
+    // each read the n states.)
+    std::vector< std::set<FFVar,lt_FFVar> > consumed( 1 );
+    std::vector<size_t> after( sg.l_op.size(), 0 );
+    {
+      size_t k = sg.l_op.size();
+      for( auto rit = sg.l_op.crbegin(); rit != sg.l_op.crend(); ++rit ){
+        after[--k] = consumed.size() - 1;
+        if( (*rit)->sameid( typeid( FFIntegral ) ) ){
+          consumed.push_back( consumed.back() );
+          for( auto const& [v,e] : mc::type_cast<FFIntegral const>(*rit)->Indep().expr ){ (void)e; consumed.back().insert( v ); }
+        }
+        else if( (*rit)->sameid( typeid( FFEval ) ) ){
+          // OpEval consumes its direction at a fixed coordinate, exactly like integration.
+          consumed.push_back( consumed.back() );
+          for( auto const& [dv,z0] : mc::type_cast<FFEval const>(*rit)->Coord() ){ (void)z0; consumed.back().insert( dv ); }
+        }
+      }
+    }
+
+    size_t pos = 0;
+    for( auto itop = sg.l_op.cbegin(); itop != sg.l_op.cend(); ++itop, ++pos ){
       auto const& op = *itop;
 
       if( op->sameid( typeid( FFPartial ) )
@@ -11853,23 +11876,8 @@ const
       // Identify extra independents.
       auto domfree = dom;
 
-      // Search for quadrature terms.
-      auto jtop = itop;
-      for( ++jtop; jtop != sg.l_op.cend(); ++jtop ){
-        if( (*jtop)->sameid( typeid( FFIntegral ) ) ){
-          for( auto const& [v,e] : mc::type_cast<FFIntegral const>(*jtop)->Indep().expr ){
-            (void)e;
-            domfree.erase( v );
-          }
-        }
-        else if( (*jtop)->sameid( typeid( FFEval ) ) ){
-          // OpEval consumes its direction at a fixed coordinate, exactly like integration.
-          for( auto const& [dv,z0] : mc::type_cast<FFEval const>(*jtop)->Coord() ){
-            (void)z0;
-            domfree.erase( dv );
-          }
-        }
-      }
+      // The directions that the quadrature and evaluation terms after it consume.
+      for( auto const& v : consumed[ after[pos] ] ) domfree.erase( v );
 
       // Still extra independents not participating in integrals?
       if( !_subset( domfree, eqndom ) ){

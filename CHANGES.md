@@ -103,6 +103,23 @@
 * **Gate:** `DAESLV_molsetup` L (113 checks, was 102). The method of lines of `DAESLV` (`declare_semidiscrete`,
   `SHALLOW` on the integrator's own solver) is unchanged.
 
+### The preflight of a model is linear in the operations of a row (FFModel)
+
+* `FFModel::_check_model` -- the check of the declared model that every `setup()` runs first: OCFESLV, ODESLV, DAESLV,
+  and under the method of lines the semi-discrete model DAESLV integrates -- searched, for EACH variable a row reads,
+  every later operation of the row for the integrals and evaluations that consume the variable's directions. A row
+  of a semi-discrete model reads all n states through the one collocated residual: n^3 type comparisons for the model
+  (8.6e9 at 2048 unknowns), which was most of the time of a setup in two or three space directions. The directions
+  consumed after each operation are now accumulated in ONE backward pass over the row; the sets are the same, and so
+  are the verdicts and the messages.
+* Measured on one pinned core: `DAESLV_molnatural` 394 -> 110 s, its output identical line by line (its 3-D section
+  186 -> 31 s), `DAESLV_molgate` 40 -> 18 s, `DAESLV_molburger_move` 72 -> 35 s; the 23 method-of-lines drivers
+  together 1374 -> 958 s. What is left of such a setup is spread over the structural analyses of the semi-discrete
+  model; the integration is about an eighth of `DAESLV_molnatural`.
+* **Gate:** `DAESLV_molsetup` M (116 checks, was 113): an operation defined in the driver counts how often the
+  preflight asks it its type (`FFOp::sameid`), on rows that each read all n states through it -- 4 times per row for
+  20 and for 80 states; it was 42 and 162 (2 of the 3 checks failed before).
+
 ### DAESLV: the sensitivities run over the registered controls
 
 * **`DAESLV::val_function_gradient()` has one row per sensitivity direction** -- `sensitivity_index()`: the registered

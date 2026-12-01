@@ -11,6 +11,52 @@ static int n_pass = 0, n_fail = 0;
 static void check( std::string const& w, bool ok )
 { ok? ++n_pass: ++n_fail; std::cout << "    " << std::left << std::setw(66) << w << ( ok? "PASS": "FAIL" ) << "\n"; }
 
+// The instrument of section M: an operation that counts how often it is asked its type (FFOp::sameid is virtual), and
+// a model whose preflight (FFModel::_validate_model, protected: the check of the declared model that setup() runs
+// first) can be run alone -- the rest of setup() would need the operation evaluated.
+struct FFAsked
+: public FFOp
+{
+  static size_t asked;
+  FFAsked() : FFOp( EXTERN ) {}
+  FFVar& operator()( std::vector<FFVar> const& v ) const
+    { return *insert_external_operation( *this, 1, v.size(), v.data() )[0]; }
+  bool sameid( std::type_info const& id ) const { ++asked; return FFOp::sameid( id ); }
+  std::string name() const { return "ASKED"; }
+  bool commutative() const { return false; }
+};
+size_t FFAsked::asked = 0;
+
+struct Preflight
+: public FFModel
+{
+  using FFModel::FFModel;
+  bool run() { return _validate_model(); }
+};
+
+// n lumped states x_k(t); row k: x_k' + A( x_1 .. x_n ) = 0, A the counting operation -- every row reads all the states
+// through ONE operation, as a row of a semi-discrete model reads them through the collocated residual.  Returns the
+// preflight's verdict; asked: how often the operation was asked its type.
+static bool preflight_rows( size_t const n, size_t& asked )
+{
+  FFGraph G; Preflight M; M.set( &G ); FFPartial OpP; FFAsked OpA;
+  FFVar t = G.add_var( "t" );
+  M.add_domain( t, FFDom( 0., 1., 1, FFDom::LGR, 2 ) );
+  M.set_evolution_domain( t );
+  std::vector<FFVar> x;
+  for( size_t k = 0; k < n; ++k ){ x.push_back( G.add_var( "x" + std::to_string( k ) ) ); M.add_state( x.back(), {t} ); }
+  FFVar const a = OpA( x );
+  int const TI = FFDom::ALL - FFDom::LB;
+  for( size_t k = 0; k < n; ++k ){
+    M.add_equation( OpP( x[k], t ) + a, {t}, {TI},        FFModel::EqnOptions( FFModel::EqnRole::INTERIOR, 0 ) );
+    M.add_equation( x[k] - 1.,          {t}, {FFDom::LB}, FFModel::EqnOptions( FFModel::EqnRole::INITIAL, 0 ) );
+  }
+  FFAsked::asked = 0;
+  bool const ok = M.run();
+  asked = FFAsked::asked;
+  return ok;
+}
+
 // The Jacobian of Rc by compressed FAD against central differences of eval_residual at a random point: the largest
 // absolute discrepancy over the pattern, and the largest entry OUTSIDE the pattern (a pattern that misses a
 // dependency would show there).
@@ -584,6 +630,22 @@ int main()
     bool okI = Ie.size() == IS.size(); double dI = 0.;
     for( size_t k = 0; okI && k < Ie.size(); ++k ){ okI = ( Ic[k] == IS[ Ir[k] ].target ); dI = std::max( dI, std::fabs( iv[k] - 1. ) ); }
     check( "expr: SFAD of the initial expressions is the identity on the targets (rod: u - 0)", okI && dI == 0. );
+  }
+
+  // ---- M. the preflight of the declared model (FFModel::_check_model) on rows that each read every state through one
+  //         operation: the operation is asked its type a number of times per row that does not grow with the states
+  //         the row reads.  (It was asked twice more for every state: the directions consumed by the integrals and
+  //         evaluations after a variable were searched again for each variable -- cubic in the size of a semi-discrete
+  //         model, most of the time of a 2-D or 3-D setup.)
+  {
+    std::cout << "\n  M. the preflight: rows that each read all n states through one operation\n";
+    size_t a20 = 0, a80 = 0;
+    bool const ok20 = preflight_rows( 20, a20 ), ok80 = preflight_rows( 80, a80 );
+    std::cout << "      the operation asked its type: n = 20, " << a20 << " times (" << a20/20 << " per row);  n = 80, "
+              << a80 << " times (" << a80/80 << " per row)\n";
+    check( "preflight: the two models are accepted", ok20 && ok80 );
+    check( "preflight: asked as often per row for 80 states as for 20", a20 && a80*20 == a20*80 );
+    check( "preflight: ... a handful of times (at most 8)", a20 <= 8*20 && a80 <= 8*80 );
   }
 
   std::cout << "\n==========  DAESLV_molsetup: " << n_pass << " passed, " << n_fail << " failed -- " << ( n_fail? "FAIL": "ALL PASS" ) << "  ==========\n\n";

@@ -384,6 +384,13 @@ protected:
   //! system binds time-varying inputs through placeholders the symbolic derivative of the IC expressions does not see
   //! (A1, 10 Nov 2026: x(0) = u(t0) had a zero adjoint gradient in u).  Set by _IC_SET_ASA, read by _IC_D_QUAD_ASA.
   bool _icPhASA = false;
+  //! @brief Whether the initial state comes from the shared consistent-initialisation solve (BASE_DE::solve_ic), which
+  //! binds the start system, and not from the divided form of explicit initial conditions (INITIAL.BYPASS_EXPLICIT):
+  //! the rule of _IC_D_STA, and what the adjoint's initial chain must follow (_IC_SET_ASA).
+  bool _ic_start_solved
+    ()
+    const
+    { return !( _ic_bypass_explicit() && explicit_initial_conditions() ) && !ic_rows().empty(); }
 
   //! @brief number of variables for DAG evaluation
   unsigned _nVARS;
@@ -829,7 +836,7 @@ ODESLV_BASE::_IC_D_STA
   // go to the SHARED consistent-initialisation solve in BASE_DE instead, which poses them jointly
   // with the dynamics residual at t0 over (x, dx/dt).  The explicit case stays on the fast path: a Newton
   // solve buys nothing there, and it is the common one.
-  if( !( _ic_bypass_explicit() && explicit_initial_conditions() ) && !ic_rows().empty() ){
+  if( _ic_start_solved() ){
     std::vector<double> xv, dxv, par( _np, 0. );
     // _Dp, not an offset of my own: _INI_D_STA lays _DVAR out as [ x, p, t, q ], so the parameters
     // start at _nx and NOT at _nx+1.  Reading them one slot late gave the IC solve zeros for every
@@ -1289,8 +1296,12 @@ ODESLV_BASE::_IC_SET_ASA
 {
   FFVar const* pIC = _vIC.at( 0 ).data();
   FFVar pHAM = (!_vFCT.at( 0 ).empty()? _vFCT.at( 0 )[ifct]: 0.);
-  // with input placeholders in the start system the IC chain comes from ic_sens (_IC_D_QUAD_ASA): pHAM keeps f0 alone
-  _icPhASA = _icStart.ok && !_icStart.evalQ.empty();
+  // with input placeholders in the start system the IC chain comes from ic_sens (_IC_D_QUAD_ASA): pHAM keeps f0 alone.
+  // Only where the forward pass SOLVED that system (_ic_start_solved): with explicit initial conditions it sets the
+  // state from the divided form and the system is never bound -- ic_sens then read it at a zero state, and a
+  // right-hand side that divides by a state gave a NaN gradient with status NORMAL (x' = u(t)/x, 1 Dec 2026).  The
+  // divided form holds no input over t (explicit_initial_conditions), so its own derivative below is exact there.
+  _icPhASA = _ic_start_solved() && _icStart.ok && !_icStart.evalQ.empty();
   if( !_icPhASA ) for( unsigned ix=0; ix<_nx; ix++ ) pHAM += _pY[ix] * pIC[ix];
   //_dag->output( _dag->subgraph( 1, &pHAM ) );
 #ifndef CRONOS__ODESLVS_USE_BAD

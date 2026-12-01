@@ -100,6 +100,18 @@
 * **Gate:** `DAESLV_molsetup` L (113 checks, was 102). The method of lines of `DAESLV` (`declare_semidiscrete`,
   `SHALLOW` on the integrator's own solver) is unchanged.
 
+### ODESLV: the adjoint with an input over time and explicit initial conditions
+
+* `ODESLV::solve_asens` returned `NORMAL` with a NaN gradient for a model with an input declared over the evolution
+  direction, explicit initial conditions and a right-hand side not finite at a zero state (`x' = u(t)/x`): the
+  adjoint took its initial chain from the start system (`ic_sens`), which the forward pass does not solve -- nor bind
+  -- for explicit initial conditions (`INITIAL.BYPASS_EXPLICIT`), and read it at a zero state. Right-hand sides finite
+  there were unaffected (the chain is zero from any finite point). The chain now follows what the forward pass did
+  (`ODESLV_BASE::_ic_start_solved`): the divided form's own derivative where the start system was not solved.
+  `GRADIENT = AUTO` on `FFODESLV` is safe again on such models. DAESLV, which always solves its start, was right.
+* **Gate:** `ODESLV_icsens` (22 checks, was 10: `x' = u(t)/x` on one and two elements, the start system bypassed and
+  solved, forward and adjoint against the closed form; 3 failed before).
+
 ### The solution read at a point: eval_solution on DAESLV, the physical coordinate on a moving mesh
 
 * **`DAESLV_IDAS::eval_solution( state, pt [, side, reference_frame] )`**, the call `OCFESLV` has. `pt` holds the time

@@ -111,11 +111,44 @@ static void run( char const* label, bool implicit )
   }
 }
 
+// The adjoint's initial chain with an input declared OVER t (1 Dec 2026):  x' = u(t)/x, x(0) = 1, u one level per element
+// of width h:  x(1) = sqrt( 1 + 2 h sum_e u_e ),  d x(1) / d u_e = h / x(1).  The initial condition is explicit, so the
+// forward pass takes x(0) from the divided form and does NOT solve the start system (INITIAL.BYPASS_EXPLICIT); the
+// adjoint took its initial chain from that system all the same, never bound: a zero state under the division, and a NaN
+// gradient returned with status NORMAL.  With the start system solved (the option off) the chain is the system's.
+static void input_over_t( size_t const nel, bool const bypass )
+{
+  std::cout << "\n  x' = u(t)/x, x(0) = 1, u one level on each of " << nel << " element(s); the start system "
+            << ( bypass? "not solved (explicit initial condition)": "solved (INITIAL.BYPASS_EXPLICIT off)" ) << "\n";
+  FFGraph G; FFVar t = G.add_var("t"), x = G.add_var("x"), u = G.add_var("u");
+  ODESLVS_CVODES I( &G ); FFPartial OpP; FFEval OpE;
+  I.add_domain( t, FFDom( 0., 1., nel ) ); I.set_evolution_domain( t );
+  I.add_state( x, {t} ); I.add_input( u, {t}, FFDom::LG, 1 );
+  I.add_equation( OpP( x, t ) - u/x, {t}, { FFDom::ALL - FFDom::LB }, FFModel::EqnOptions( FFModel::EqnRole::INTERIOR, 0 ) );
+  I.add_equation( x - 1., {t}, { FFDom::LB }, FFModel::EqnOptions( FFModel::EqnRole::INITIAL, 0 ) );
+  I.add_output( OpE( x, t, 1. ) );
+  I.options.SOLVE.VERBOSE = false;  I.options.INITIAL.BYPASS_EXPLICIT = bypass;
+  I.options.SOLVE.RTOL = I.options.SOLVE.ATOL = I.options.SOLVE.RTOLS = I.options.SOLVE.ATOLS = I.options.SOLVE.RTOLB = I.options.SOLVE.ATOLB = 1e-11;
+  if( !I.setup() ){ ++n_fail; std::cout << "    setup FAILED\n"; return; }
+  std::vector<double> P( nel );  double sum = 0.;
+  for( size_t e = 0; e < nel; ++e ){ P[e] = 0.2 + 0.1*e;  sum += P[e]; }
+  double const h = 1. / nel, want = h / std::sqrt( 1. + 2.*h*sum );
+  bool const okf = I.solve_fsens( P ) == ODESLVS_CVODES::NORMAL;  auto const Gf = I.val_function_gradient();
+  bool const oka = I.solve_asens( P ) == ODESLVS_CVODES::NORMAL;  auto const Ga = I.val_function_gradient();
+  if( !okf || !oka || Gf.size() != nel || Ga.size() != nel ){ ++n_fail; std::cout << "    a solve FAILED\n"; return; }
+  for( size_t e = 0; e < nel; ++e ){
+    check( "  forward d x(1) / d u_" + std::to_string( e ), Gf[e].at(0), want, 1e-8 );
+    check( "  adjoint d x(1) / d u_" + std::to_string( e ), Ga[e].at(0), want, 1e-8 );
+  }
+}
+
 int main()
 {
   std::cout << "\n=== forward sensitivity vs the IMPLICIT initial condition\n";
   run( "CONTROL: the same data declared EXPLICITLY", false );
   run( "the data declared IMPLICITLY (coupled rows)", true );
+  std::cout << "\n=== the adjoint's initial chain with an input declared over t\n";
+  for( bool bypass : { true, false } ){ input_over_t( 1, bypass ); input_over_t( 2, bypass ); }
   std::cout << "\n==========  ODESLV_icsens: " << n_pass << " passed, " << n_fail << " failed -- "
             << ( n_fail? "FAILURES": "ALL PASS" ) << "  ==========\n\n";
   return n_fail? 1: 0;

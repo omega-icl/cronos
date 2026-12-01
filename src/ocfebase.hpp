@@ -17453,6 +17453,18 @@ const
       if( !edom.eval_lagrange( wj, 1., 0, e ) ) throw Exceptions( Exceptions::INTERNAL );
       w[j] = wj;
     }
+    // ... and at its LEFT end (xi = -1), where the elements have no node there (Gauss nodes): the state AT the element
+    // start is its trace, not the value at the first node, which lies inside the element
+    bool const start_node = _face_node( edom, false );
+    std::vector<double> w0;
+    if( !start_node ){
+      w0.assign( edom.n_node, 0. );
+      for( size_t j = 0; j < edom.n_node; ++j ){
+        std::vector<double> e( edom.n_node, 0. );  e[j] = 1.;  double wj = 0.;
+        if( !edom.eval_lagrange( wj, -1., 0, e ) ) throw Exceptions( Exceptions::INTERNAL );
+        w0[j] = wj;
+      }
+    }
     for( auto const& st : _states_with_evolution_derivative( _mEqn, _mVar ) ){
       auto itv = _mVar.find( st );
       if( itv == _mVar.end() ) continue;
@@ -17504,6 +17516,10 @@ const
           };
           size_t const inc_hi = pos_state( sv, ndx_hi );
           U r = var[ inc_hi + flat_of( 0 ) ];
+          if( !start_node ){
+            r = w0[0] * var[ inc_hi + flat_of( 0 ) ];
+            for( size_t j = 1; j < edom.n_node; ++j ) r += w0[j] * var[ inc_hi + flat_of( j ) ];
+          }
           if( waux ){
             // w's column: its own domains (the state's transverse ones), at the same transverse nodes
             std::map<FFVar,size_t,lt_FFVar> ndx_w;  size_t flat = 0, stride = 1;

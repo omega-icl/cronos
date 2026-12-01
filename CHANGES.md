@@ -111,6 +111,20 @@
 * **Gate:** `DAESLV_molsetup` L (113 checks, was 102). The method of lines of `DAESLV` (`declare_semidiscrete`,
   `SHALLOW` on the integrator's own solver) is unchanged.
 
+### OCFESLV: Gauss nodes along the evolution direction in a monolithic solve
+
+* On Gauss nodes (`FFDom::LG`, the family `FFDom`'s constructors default to) an element has no node at its start. The
+  row that ties each element to the previous one along the evolution direction -- the element-start row of the causal
+  time discretisation, and its form at a transition -- set the element's FIRST NODE to the previous element's end
+  value, where it is the state AT the element start that is continuous. Every interior element boundary lost the
+  offset of that node, and a monolithic solve did not converge as elements were added: `x' = -x` on 4 nodes, the error
+  of x(1) from 2 to 32 elements 1.3e-2, 2.0e-2, 2.3e-2, 2.5e-2, 2.6e-2. The row is now written on the trace at the
+  element start where the family has no node there: 1.4e-4, 1.9e-5, 2.6e-6, 3.4e-7, 4.3e-8, the marching solve's
+  values, which were right. Radau, Lobatto and Chebyshev-Lobatto elements have that node, and their rows are the same
+  to the last digit. `FFOCFERES` on such a solver follows.
+* **Gate:** `OCFE_causal` section 8 (12 checks, was 7; 4 failed before): monolithic = marching on Gauss nodes for
+  `x' = -x`, across a transition at an element start, and for the driver's diffusion model.
+
 ### The preflight of a model is linear in the operations of a row (FFModel)
 
 * `FFModel::_check_model` -- the check of the declared model that every `setup()` runs first: OCFESLV, ODESLV, DAESLV,

@@ -13,13 +13,14 @@ typedef FFModel::EqnRole Role;
 static int npass = 0, nfail = 0;
 static void check( bool c, char const* w ){ std::printf( "  %s  %s\n", c? "PASS": "FAIL", w ); c? ++npass: ++nfail; }
 
+static FFDom::TYPE TFAM = FFDom::LGR;   // the node family of the elements along t in solve(): Radau but in section 8
 struct Run { std::unique_ptr<FFGraph> G; std::unique_ptr<OCFESLV> S; FFVar t, z, u; bool ok = false; };
 static Run solve( bool marching, size_t NT, double T, bool causal, bool q_input, bool step = false, bool trace = false ){
   Run r;  r.G.reset( new FFGraph );  FFGraph& G = *r.G;  FFPartial OpP;
   r.t = G.add_var( "t" );  r.z = G.add_var( "z" );  r.u = G.add_var( "u" );
   FFVar const &t = r.t, &z = r.z, &u = r.u;
   r.S.reset( new OCFESLV( &G ) );  OCFESLV& S = *r.S;
-  S.add_domain( t, FFDom( 0., T, NT, FFDom::LGR, 3 ) );  S.add_domain( z, FFDom( 0., 1., 6, FFDom::LGL, 5 ) );
+  S.add_domain( t, FFDom( 0., T, NT, TFAM, 3 ) );  S.add_domain( z, FFDom( 0., 1., 6, FFDom::LGL, 5 ) );
   S.set_evolution_domain( t );  S.add_state( u, {t,z} );  S.update_ref( u, 0. );
   int const TI = FFDom::ALL - FFDom::LB, ZI = FFDom::ALL - FFDom::LB - FFDom::UB;
   double const D0 = .1, beta = 1., c = 1., b = 1. + 2. * beta * c / 3.;
@@ -42,6 +43,22 @@ static Run solve( bool marching, size_t NT, double T, bool causal, bool q_input,
   }
   r.ok = S.solve( var.data(), inp.data() ).converged;
   return r;
+}
+
+// x' = -x, x(0) = 1 on [0,1] on @p ne elements of 4 nodes of family @p fam along t, with x(0.5+) = 2 x(0.5-) if @p jump:
+// x(1), or NaN (section 8)
+static double ode( FFDom::TYPE fam, size_t ne, bool marching, bool jump ){
+  FFGraph G;  OCFESLV S( &G );  FFPartial OpP;  FFEval OpE;
+  FFVar t = G.add_var( "t" ), x = G.add_var( "x" );
+  S.add_domain( t, FFDom( 0., 1., ne, fam, 4 ) );  S.set_evolution_domain( t );  S.add_state( x, {t} );  S.update_ref( x, 1. );
+  S.add_equation( OpP( x, t ) + x, {t}, {FFDom::ALL - FFDom::LB}, OCFESLV::EqnOptions( Role::INTERIOR ) );
+  S.add_equation( x - 1., {t}, {FFDom::LB}, OCFESLV::EqnOptions( Role::INITIAL ) );
+  if( jump ) S.add_transition( 2. * x, x, t, .5 );
+  S.add_output( OpE( x, t, 1. ) );
+  S.options.SOLVE.MARCHING = marching;  S.options.SOLVE.RES_TOL = 1e-13;  S.options.DISPLAY_LEVEL = 0;
+  std::vector<double> var, inp;
+  if( !S.setup() || !S.init( var, inp ) || !S.solve( var.data(), inp.data() ).converged ) return std::nan( "" );
+  return S.val_functions()[0];
 }
 
 static double at( Run const& r, double t, double z ){
@@ -116,6 +133,31 @@ int main(){
     double d = 0.;  if( ok ) for( size_t k = 0; k < M.size(); ++k ) d = std::max( d, std::fabs( M[k] - K[k] ) );
     std::printf( "  2D heat, reduced flux Dx_U at the element start (t = 0.05): max |mono - march| = %.2e\n", d );
     check( ok && d < 1e-9, "option on: reduced-order fluxes at an element start, monolithic == marching (1e-9)" ); }
+  // 8. Gauss nodes along t (FFDom::LG, the family FFDom's constructors default to): no node at an element's start, so
+  //    the state AT the start is its trace.  The element-start row read the first node, inside the element: every
+  //    interior element boundary lost that node's offset, and the monolithic solve did not converge as elements were
+  //    added (x' = -x on 4 nodes: 1.3e-2, 2.0e-2, ... 2.6e-2 at x(1) from 2 to 32 elements); marching was right.
+  { double const ex = std::exp( -1. );
+    double const m8 = ode( FFDom::LG, 8, false, false ), m16 = ode( FFDom::LG, 16, false, false ), k16 = ode( FFDom::LG, 16, true, false );
+    std::printf( "  Gauss nodes along t, x' = -x: monolithic x(1) - exp(-1) = %.2e (8 elements), %.2e (16);  monolithic - marching %.1e\n",
+                 m8 - ex, m16 - ex, m16 - k16 );
+    check( std::fabs( m16 - ex ) < 1e-6 && std::fabs( m8 - ex ) > 5. * std::fabs( m16 - ex ),
+           "Gauss nodes along t: the monolithic solve converges (below 1e-6 on 16 elements of 4 nodes, 5x from 8 to 16)" );
+    check( std::fabs( m16 - k16 ) < 1e-12, "... and is the marching solve's (1e-12)" );
+    double const mj = ode( FFDom::LG, 16, false, true ), kj = ode( FFDom::LG, 16, true, true );
+    std::printf( "  ... with x(0.5+) = 2 x(0.5-) at an element start: monolithic x(1) - 2 exp(-1) = %.2e;  monolithic - marching %.1e\n",
+                 mj - 2. * ex, mj - kj );
+    check( std::fabs( mj - 2. * ex ) < 1e-6 && std::fabs( mj - kj ) < 1e-12,
+           "... across a transition at an element start: below 1e-6, and the marching solve's (1e-12)" );
+    double const r16 = ode( FFDom::LGR, 16, false, false );
+    check( std::fabs( r16 - ex ) < 2e-7 && std::fabs( r16 - ode( FFDom::LGR, 16, true, false ) ) < 1e-12,
+           "Radau nodes (a node at the element start): as before, monolithic == marching" );
+    TFAM = FFDom::LG;
+    Run M = solve( false, 10, 1., true, false ), K = solve( true, 10, 1., true, false );
+    TFAM = FFDom::LGR;
+    double const m = at( M, 1., .5 ), k = at( K, 1., .5 );
+    std::printf( "  the model of sections 1-6 with t on Gauss nodes: monolithic %.12f  marching %.12f\n", m, k );
+    check( M.ok && K.ok && std::fabs( m - k ) < 1e-10, "... and with the nodes of another direction at each element start: monolithic == marching (1e-10)" ); }
   std::printf( "\n  OCFE_CAUSAL: %d passed, %d failed -- %s\n", npass, nfail, nfail? "FAILURES": "ALL PASS" );
   return nfail? 1: 0;
 }

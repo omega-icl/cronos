@@ -3710,6 +3710,9 @@ public:
                              //!< reduction: the inner value is a post-solve captured input, so the
                              //!< outer's in-solve materialised operand would read a stale (window-
                              //!< lagged) value.  Refused rather than returned silently wrong.
+                             //!< Also (2026-12-01): an output applies an operation in space to such a
+                             //!< value that setup could not move inside the reduction -- the operation
+                             //!< would be a row of the solve reading a value written after it.
       HYP_CLOSURE_MISSING,     //!< AUTO.HYP_CLOSURE off and the model leaves outgoing-characteristic rows missing at
                              //!< an outflow face of a hyperbolic block (2026-10-07; appended last: values unchanged)
       BACKEND_UNAVAILABLE      //!< an option explicitly requests a linear-algebra backend this build does not include
@@ -3755,10 +3758,10 @@ public:
         "rows are missing at an outflow face (close it in the model, or turn the option on)";
     case SetupStatus::BACKEND_UNAVAILABLE:    return "an option requests a linear-algebra backend this build does not "
         "include (see build_info()['backends']; the default or AUTO choice falls back instead)";
-    case SetupStatus::CAPTURE_NESTED_REFUSED: return "nested evolution-direction reduction: an inner "
-      "reduction's captured (post-solve) value feeds an outer reduction's in-solve operand, which "
-      "would read a window-lagged value -- refused (consume the inner reduction in an output/objective, "
-      "not inside another evolution reduction)";
+    case SetupStatus::CAPTURE_NESTED_REFUSED: return "a reduction along the evolution direction (a value written after "
+      "the solve) feeds an in-solve quantity -- the operand of another evolution reduction, or an operation in space "
+      "of an output that could not be moved inside it -- which would read a zero or window-lagged value: refused "
+      "(apply the operation inside the reduction; consume the reduction in an output/objective)";
     }
     return "unknown";
   }
@@ -8576,6 +8579,122 @@ FFModel::_reduce_order
       throw OCBase::Exceptions( OCBase::Exceptions::DOMAIN );
     };
 
+    // An operation in SPACE applied to reductions along the evolution direction, in an OUTPUT, is moved INSIDE those
+    // reductions before the scan below -- the reduction along t is a deferred value (it exists after the solve only),
+    // and the scan would make the operation in space a row of the solve reading it: 0 in a monolithic solve, the value
+    // the windows before the last left under marching.  Two rules, both exact:
+    //  - an EVALUATION at a point commutes with the integral over t, with the evaluation at a time, and with pointwise
+    //    algebra:   OpE( f( R_t[a], q(z), z ), z, z0 )  =  f( R_t[ OpE( a, z, z0 ) ], OpE( q, z, z0 ), z0 );
+    //  - a DERIVATIVE in space applied directly to a reduction along t commutes with it:
+    //    OpP( R_t[a], z )  =  R_t[ OpP( a, z ) ].
+    // The output is then the form that could have been written, which the scan handles (the operation in space an
+    // in-solve quantity on t, the reduction along t deferred).  An INTEGRAL in space of an expression of deferred values
+    // is left alone: it is evaluated after the solve, once they are written.  What neither rule covers -- a derivative
+    // of an expression of a deferred value, an external operation between the evaluation and the reduction -- is refused
+    // by name after the passes (no row may read a deferred value).
+    auto commute_space_operations =
+      [&]( FFVar& F ) -> bool {
+        if( !_evolution_dom_set || !_evolution_dom_var.dag() ) return false;
+        auto const along_evolution = [&]( FFOp const* o ) -> bool {       // a reduction the scan defers
+          if( !o || o->type != FFOp::EXTERN ) return false;
+          if( o->sameid( typeid(FFIntegral) ) ){
+            std::set<FFVar,lt_FFVar> c;
+            for( auto const& [dv,ord] : mc::type_cast<FFIntegral const>( o )->Indep().expr ){ (void)ord; c.insert( dv ); }
+            return _is_deferred_reduction( c );
+          }
+          if( o->sameid( typeid(FFEval) ) )
+            return mc::type_cast<FFEval const>( o )->Coord().count( _evolution_dom_var ) > 0;
+          return false;
+        };
+        // the reduction @p def rebuilt around another operand
+        auto const rebuilt = [&]( FFOp const* def, FFVar const& inner ) -> FFVar {
+          if( def->sameid( typeid(FFIntegral) ) ){
+            FFIntegral OpR;  return OpR( inner, mc::type_cast<FFIntegral const>( def )->Indep() ); }
+          auto const* e2 = mc::type_cast<FFEval const>( def );
+          FFEval OpR;  return OpR( inner, e2->Indep(), e2->Coord(), e2->Side() );
+        };
+        bool any = false;
+        for( bool again = true; again; ){
+          again = false;
+          auto sg = _dag->subgraph( 1, &F );
+          for( auto const* op : sg.l_op ){
+            if( again ) break;
+            if( !op || op->type != FFOp::EXTERN ) continue;
+
+            // a derivative in space, directly of a reduction along t
+            if( op->sameid( typeid(FFPartial) ) ){
+              auto const* pop = mc::type_cast<FFPartial const>( op );
+              if( pop->Indep().expr.count( _evolution_dom_var ) ) continue;
+              for( size_t j = 0; j < op->varin.size() && !again; ++j ){
+                FFVar const* v = op->varin[j];
+                FFOp const* def = v? v->opdef().first: nullptr;
+                if( !along_evolution( def ) ) continue;
+                bool consumed = false;                      // a direction the reduction itself takes away: not moved
+                if( def->sameid( typeid(FFEval) ) )
+                  for( auto const& [dv,ord] : pop->Indep().expr ){ (void)ord;
+                    if( mc::type_cast<FFEval const>( def )->Coord().count( dv ) ) consumed = true; }
+                if( consumed ) continue;
+                FFPartial OpD;
+                FFVar const moved = rebuilt( def, OpD( *def->varin[ v->opdef().second ], pop->Indep() ) );
+                F = _dag->substitute( std::vector<FFVar>{ F }, std::vector<FFVar>{ *op->varout[j] }, std::vector<FFVar>{ moved } )[0];
+                again = any = true;
+              }
+              continue;
+            }
+
+            // an evaluation in space, of pointwise algebra over reductions along t
+            if( !op->sameid( typeid(FFEval) ) || along_evolution( op ) ) continue;
+            auto const* eop = mc::type_cast<FFEval const>( op );
+            // the evaluation applied to an expression, on the directions of @p dom it consumes
+            auto const at_point = [&]( FFVar const& a, auto const& dom, bool& applied ) -> FFVar {
+              FFVar r = a;
+              for( auto const& d : dom ){
+                auto const c = eop->Coord().find( d );
+                if( c == eop->Coord().end() ) continue;
+                FFEval OpS;  r = OpS( r, d, c->second, eop->side( d ) );  applied = true;
+              }
+              return r;
+            };
+            for( size_t j = 0; j < op->varin.size() && !again; ++j ){
+              std::vector<FFVar> targ, repl;
+              bool pointwise = true, found = false;
+              std::set<FFVar const*> seen;
+              std::vector<FFVar const*> todo{ op->varin[j] };
+              while( pointwise && !todo.empty() ){            // from the operand down, stopping at the reductions along t
+                FFVar const* v = todo.back();  todo.pop_back();
+                if( !v || !seen.insert( v ).second ) continue;
+                FFOp const* def = v->opdef().first;
+                if( !def || def->type == FFOp::CNST ) continue;
+                if( def->type == FFOp::VAR ){
+                  auto const c = eop->Coord().find( *v );
+                  if( c != eop->Coord().end() ){ targ.push_back( *v );  repl.push_back( *_dag->add_constant( c->second ) );  continue; }
+                  bool applied = false;  FFVar r = *v;
+                  if( auto it = _mVar.find( *v ); it != _mVar.end() ) r = at_point( *v, it->second, applied );
+                  else if( auto ii = _mInp.find( *v ); ii != _mInp.end() ) r = at_point( *v, ii->second, applied );
+                  if( applied ){ targ.push_back( *v );  repl.push_back( r ); }
+                  continue;
+                }
+                if( def->type != FFOp::EXTERN ){ for( auto const* vi : def->varin ) todo.push_back( vi );  continue; }
+                if( !along_evolution( def ) ){ pointwise = false;  break; }
+                found = true;
+                size_t const k = v->opdef().second;
+                std::vector<FFVar> sdom;  std::string sname;  FFVar sparent;
+                collect_operand_state_data( def->varin[k], sdom, sname, sparent );
+                bool applied = false;
+                FFVar const inner = at_point( *def->varin[k], sdom, applied );
+                if( applied ){ targ.push_back( *v );  repl.push_back( rebuilt( def, inner ) ); }
+              }
+              if( !pointwise || !found ) continue;
+              FFVar const moved = targ.empty() ? *op->varin[j]
+                                : _dag->substitute( std::vector<FFVar>{ *op->varin[j] }, targ, repl )[0];
+              F = _dag->substitute( std::vector<FFVar>{ F }, std::vector<FFVar>{ *op->varout[j] }, std::vector<FFVar>{ moved } )[0];
+              again = any = true;
+            }
+          }
+        }
+        return any;
+      };
+
     // True if the reduction node @p dag_out is consumed NONLINEARLY within output subgraph @p sg --
     // i.e. it (or anything computed linearly from it) feeds a non-affine operation.  Only such outputs
     // need the captured form; a bare/linear evolution-integral output (dag_out feeds only PLUS/MINUS/
@@ -9124,6 +9243,7 @@ FFModel::_reduce_order
     // states rather than directly from a high-order OCVar derivative.
     {   // rev306: outputs share the equations' auxiliaries whichever reduction is selected
       for( size_t ifct = 0; ifct < wFct.size(); ++ifct ){
+        commute_space_operations( wFct[ifct].var );   // operations in space moved inside the reductions along t
         auto const& fctvar = wFct[ifct].var;
 
         auto sg = _dag->subgraph( 1, &fctvar );
@@ -9487,6 +9607,31 @@ FFModel::_reduce_order
       wEqn.push_back( std::move( link_eqn ) );
 
   } while( pass_changed );
+
+  // A deferred value feeds outputs and objectives ONLY (see t_DeferredValue): no row may read one, whoever wrote the row.
+  // The user's rows are refused before the reduction (_check_equation_reductions); this is the same refusal for the
+  // rows the reduction writes itself for an output -- an operation in space applied to a deferred value that was not
+  // moved inside it (commute_space_operations).  Such a row was solved with the value still 0 (monolithic), or as the
+  // windows before the last left it (marching).
+  if( !_deferredValue.empty() ){
+    for( auto const& eqn : wEqn ){
+      auto esg = _dag->subgraph( 1, &eqn.var );
+      for( auto const* sop : esg.l_op ){
+        if( !sop || sop->type != FFOp::VAR || !sop->varout[0] ) continue;
+        for( auto const& C : _deferredValue ){
+          if( !C.input.dag() || C.input.id() != sop->varout[0]->id() ) continue;
+          std::cerr << "FFModel::setup ** OUTPUT REFUSED: an output applies an operation in space (a derivative of an expression,"
+                       " or an operation setup could not move) to " << ( C.accumulate ? "an integral over" : "an evaluation at a point of" )
+                    << " the evolution direction " << _evolution_dom_var.name() << " (the deferred value " << C.input.name()
+                    << ") -- that value exists after the solve only, and the operation would be a row of the solve."
+                       "  Apply the operation in space INSIDE the reduction along " << _evolution_dom_var.name()
+                    << ", e.g. OpI( OpE( OpP( u, z ), z, z0 ), " << _evolution_dom_var.name() << " )." << std::endl;
+          _setupStatus = SetupStatus::CAPTURE_NESTED_REFUSED;
+          throw OCBase::Exceptions( OCBase::Exceptions::DOMAIN );
+        }
+      }
+    }
+  }
 
   // -- ORDER>2 BOUNDARY CLOSURE (plan §13) ------------------------------- //
   // Retire LINK_j traces at boundary faces that are over-determined by a

@@ -13,6 +13,8 @@ mirror the C++ gates (DAESLV_molpde, DAESLV_moltime) with closed forms where one
   (I) a map given (set_coordinate_map, reset_coordinate_map, EqnOptions.reference_frame): Burgers on an analytic map.
   (J) the solution read at a point (eval_solution, eval_coordinate_map, val_time): x the physical coordinate on a
       moving mesh and on a map; the same call on OCFESLV.
+  (K) reductions in space of reductions in t: the integral over space of the square of a profile integrated over t,
+      an evaluation in space of an integral over t, a parameter times a reduction -- DAESLV and OCFESLV.
 """
 import math, os, sys
 for d in reversed(os.environ.get("CRONOS_PYPATH", "").split(":")):
@@ -468,6 +470,51 @@ check(ok and refused(lambda: O.eval_solution(uo, {to: TI_END, xo: -0.2}), "outsi
 mg, mt = (O.march_grid(), O.march_trajectory()) if ok else ([], [])
 check(len(mg) == 11 and len(mt) == 10 and mt[0]["t0"] == 0. and abs(mt[-1]["t1"] - TI_END) < 1e-15,
       "OCFESLV.march_grid, march_trajectory: the 10 windows of the march (not bound until 30 Nov 2026: a docstring ran over them)")
+
+# ---- (K) reductions in space of reductions in t (1 Dec 2026), on the rod of (E): u(t,z) = 1 + p (1 - e^-t) at every
+#      node, so I = int_0^T u dt = (1 + p) T - p (1 - e^-T) at every z.  None of the three set up on DAESLV before; on
+#      OCFESLV the second gave 0 (monolithic).
+print("(K) reductions in space of reductions in t: int (int u dt)^2 dz, (int u dt)(z = .3), p int u(.3) dt")
+OpE = FFEval()
+PK = 0.7; IK = (1. + PK) * TEND - PK * (1. - math.exp(-TEND)); dIK = TEND - (1. - math.exp(-TEND))
+FK, dFK = [IK * IK, IK, PK * IK], [2. * IK * dIK, dIK, IK + PK * dIK]
+def rod_k(cls):
+    G = FFGraph()
+    t, z, u, p = G.add_var("t"), G.add_var("z"), G.add_var("u"), G.add_var("p")
+    S = cls(G)
+    S.add_domain(t, FFDom(0., TEND, 2, FFDom.LGR, 3 if cls is DAESLV else 7))
+    S.add_domain(z, FFDom(0., 1., 3, FFDom.LGL, 5))
+    S.set_evolution_domain(t)
+    S.add_state(u, [t, z], ref=1.)
+    S.add_input(p, ref=1.)
+    S.add_equation(OpP(u, t) - OpP(ALPHA * OpP(u, z), z) - p * ffexp(-t), [t, z], [TI, ZI], io)
+    S.add_equation(OpP(u, z), [t, z], [TI, FFDom.LB], ib)
+    S.add_equation(OpP(u, z), [t, z], [TI, FFDom.UB], ib)
+    S.add_equation(u - 1.,    [t, z], [FFDom.LB, FFDom.ALL], ii)
+    S.add_output(OpI(OpI(u, t) * OpI(u, t), z))
+    S.add_output(OpE(OpI(u, t), z, 0.3))
+    S.add_output(p * OpI(OpE(u, z, 0.3), t))
+    S.options.INTERFACE.IMPOSITION = CollocationOptions.IC_STRONG
+    if cls is DAESLV: S.options.INTERFACE.SAT_SIGMA0 = 10.
+    else: S.options.SOLVE.MARCHING = False
+    tight(S)
+    return S, p
+S, p = rod_k(DAESLV)
+ok = S.setup() and S.nf() == 3
+check(ok, "DAESLV: the three outputs set up (nf = 3)  (%s)" % (S.extract_error() or "ok"))
+ok = ok and S.solve_fsens({p: PK}) == DAESLV.NORMAL
+F, dF = (list(S.val_function()), list(S.val_function_gradient()[0])) if ok else ([0.] * 3, [0.] * 3)
+ok = ok and S.solve_asens({p: PK}) == DAESLV.NORMAL
+dA = list(S.val_function_gradient()[0]) if ok else [0.] * 3
+print("  DAESLV  %.8e %.8e %.8e   d/dp fwd %.6e %.6e %.6e" % tuple(F + dF))
+check(ok and max(rel(a, b) for a, b in zip(F, FK)) < 1e-8, "DAESLV: values = closed forms, to 1e-8")
+check(ok and max(rel(a, b) for a, b in zip(dF, dFK)) < 1e-7 and max(rel(a, b) for a, b in zip(dA, dFK)) < 1e-6,
+      "DAESLV: forward and adjoint gradients = closed forms, to 1e-7 and 1e-6")
+O, po = rod_k(OCFESLV)
+ok = O.setup() and O.solve({po: PK}) == OCFESLV.NORMAL
+Fo = list(O.val_function()) if ok else [0.] * 3
+print("  OCFESLV %.8e %.8e %.8e" % tuple(Fo))
+check(ok and max(rel(a, b) for a, b in zip(Fo, FK)) < 1e-7, "OCFESLV (monolithic, time order 7): values = closed forms, to 1e-7")
 
 print("\ncheck_daeslv_mol: %d passed, %d failed -- %s" % (npass, nfail, "FAILURES" if nfail else "ALL PASS"))
 sys.exit(1 if nfail else 0)

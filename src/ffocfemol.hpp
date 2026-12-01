@@ -756,6 +756,36 @@ declare_semidiscrete
       return out[0]; };
     auto reduction = [&]( size_t k )->FFVar{               // the reduction in t of the scalar spatial part of output k
       return T[k].kind == OCFEMOL::t_OutputTime::INTEGRAL? OpI( spatial( k ), t ): OpE( spatial( k ), t, T[k].tau, T[k].side ); };
+    // THE OUTPUTS' OPERATION AT THE DEFERRED VALUES (1 Dec 2026): a reduction in space of deferred values -- the
+    // integral over space of a function of a profile reduced in t -- is an output row that reads those values where
+    // they have their slots in uc.  Each slot is given its reduction in t (one scalar output per degree of freedom,
+    // OCFEMOL::deferred_parts()), the parameters stay, and the states, the time and the inputs over t are constants
+    // (the fields' references, the initial time, zero): such a row reads none of them (OCFEMOL::_split_output_time
+    // refuses one that does), so the operation is a function of reductions and parameters, which the integrator
+    // evaluates and differentiates after the horizon.
+    std::vector<FFVar> fd;
+    auto at_deferred = [&]( std::string& why )->bool{
+      if( !fd.empty() ) return true;
+      std::vector<FFVar> Ud( U );
+      Ud[ mol.time_slot() ] = FFVar( tdom.lo_dom );
+      for( auto const& L : mol.inputs_layout() ) if( L.time_varying ) for( size_t c : L.cols ) Ud.at( c ) = FFVar( 0. );
+      for( auto const& [d, P] : mol.deferred_parts() ){
+        auto const* L = mol.deferred_layout( d );
+        if( !L || L->cols.size() != P.parts.size() ){ why = "the deferred value " + d.name() + " has no slots, or not one per part";  return false; }
+        for( size_t i = 0; i < P.parts.size(); ++i ){
+          if( mol.output_rows( P.parts[i] ).second != 1 ){ why = "a part of the deferred value " + d.name() + " is not a scalar in space";  return false; }
+          for( size_t q = 0; q < P.nodes[i].size() && q < L->nodes[i].size(); ++q )   // the same node, by construction
+            if( std::fabs( P.nodes[i][q].second - L->nodes[i][q].second ) > 1e-12*( 1. + std::fabs( P.nodes[i][q].second ) ) ){
+              why = "the parts of the deferred value " + d.name() + " are not at its input's nodes";  return false; }
+          Ud.at( L->cols[i] ) = reduction( P.parts[i] );
+        }
+      }
+      std::vector<FFVar> X0( xc.size(), FFVar( 0. ) );
+      { FFVar f0;  double r0 = 0.;
+        for( size_t i = 0; i < X0.size(); ++i ) if( mol.column_field( i, f0, r0 ) ) X0[i] = FFVar( r0 ); }
+      FFMOLRES FCD( FFMOLRES::OUTPUTS );
+      fd = FCD( X0, Ud, &mol );
+      return true; };
     size_t const ndecl = mol.n_declared_outputs();          // the parts of composed outputs follow the declared ones
     for( size_t k = 0; k < ndecl && k < T.size(); ++k ){
       if( T[k].kind == OCFEMOL::t_OutputTime::COMPOSED ){
@@ -764,6 +794,19 @@ declare_semidiscrete
         for( size_t i : T[k].parts ){
           if( mol.output_rows( i ).second != 1 ) return fail( "a composed output's part is not a scalar in space" );
           vals.push_back( reduction( i ) );
+        }
+        // ... a reduction in space of deferred values by its row at the deferred values, a parameter by itself
+        if( !T[k].dsparts.empty() ){
+          std::string why;
+          if( !at_deferred( why ) ) return fail( "output " + std::to_string( k ) + ": " + why );
+          for( size_t i = 0; i < T[k].dsparts.size(); ++i ){
+            vars.push_back( T[k].dsp.at( i ) );  vals.push_back( fd.at( mol.output_rows( T[k].dsparts[i] ).first ) ); }
+        }
+        for( auto const& q : T[k].params ){
+          FFVar const* pq = nullptr;
+          for( auto const& L : mol.inputs_layout() ) if( L.input.id() == q.id() && L.cols.size() == 1 ){ pq = &U.at( L.cols[0] ); break; }
+          if( !pq ) return fail( "output " + std::to_string( k ) + ": the parameter " + q.name() + " has no slot" );
+          vars.push_back( q );  vals.push_back( *pq );
         }
         for( size_t q = 0; q < mol.constant_values().size(); ++q ){ vars.push_back( mol.constant_vars()[q] );  vals.push_back( FFVar( mol.constant_values()[q] ) ); }
         std::vector<FFVar> out( 1 );

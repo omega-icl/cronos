@@ -20,8 +20,17 @@
 //     [4] S = INT_z x dz (state);  INT_t S dt  = 1/2   (outer captured over a state)
 //                                  (INT_t S)^2 = 1/4   (nonlinear wrapper over the capture)
 //
+//   MOVED INSIDE (an operation in SPACE applied to a reduction along t, in an output; 1 Dec 2026) -- the reduction
+//   along t is a post-solve value, so the operation in space cannot be a row of the solve (it was: 0 in a monolithic
+//   solve, the windows before the last under marching).  setup() rewrites the output to the commuted form:
+//     [5] x(t,z) = z t:  ( INT_t x )(z=.3) = .15;  exp( x(1,.) )(z=.3) = e^.3;  d/dz ( INT_t x ) (z=.3) = 1/2;
+//         INT_z ( INT_t x )^2 dz = 1/12 (an integral in space of a deferred profile: evaluated after the solve, as before)
+//   and what cannot be moved is REFUSED by name:
+//     [6] d/dz ( ( INT_t x )^2 ) (z=.3)        (a derivative in space of an EXPRESSION of the reduction)
+//
 //  x(t)   = t          (1-D cases [1],[2];  x from dx/dt=1, x(0)=0)
 //  x(t,z) = t          (2-D cases [3],[4];  z in [0,1] so INT_z x dz = t)
+//  x(t,z) = z t        (2-D cases [5],[6];  x from dx/dt=z, x(0,z)=0)
 //
 //  Build: -DOCFE_OCFESLV_HEADER='"ocfeslv.hpp"'
 // ============================================================================
@@ -78,6 +87,23 @@ static void build_2d( FFGraph& DAG, OCFESLV& oc, FFVar& t, FFVar& z, FFVar& x )
   oc.add_domain( z, FFDom( 0., 1., 1, FFDom::LGR, 4 ) );
   oc.add_state ( x, { t, z } );
   oc.add_equation( OpP( x, t ) - 1., { t, z }, { FFDom::ALL - FFDom::LB, FFDom::ALL },
+                   OCFESLV::EqnOptions( OCFESLV::EqnRole::INTERIOR, 0 ) );
+  oc.add_equation( x, { t, z }, { FFDom::LB, FFDom::ALL },
+                   OCFESLV::EqnOptions( OCFESLV::EqnRole::INITIAL, 0 ) );
+}
+
+// ---- shared 2-D model with a profile in z:  x(t,z)=z t,  t evolution (3 windows), z spatial --
+static void build_2d_profile( FFGraph& DAG, OCFESLV& oc, FFVar& t, FFVar& z, FFVar& x )
+{
+  t = DAG.add_var( "t" );
+  z = DAG.add_var( "z" );
+  x = DAG.add_var( "x(t,z)" );
+  FFPartial OpP;
+  oc.set_evolution_domain( t );
+  oc.add_domain( t, FFDom( 0., 1., 3, FFDom::LGR, 4 ) );
+  oc.add_domain( z, FFDom( 0., 1., 1, FFDom::LGL, 4 ) );
+  oc.add_state ( x, { t, z } );
+  oc.add_equation( OpP( x, t ) - z, { t, z }, { FFDom::ALL - FFDom::LB, FFDom::ALL },
                    OCFESLV::EqnOptions( OCFESLV::EqnRole::INTERIOR, 0 ) );
   oc.add_equation( x, { t, z }, { FFDom::LB, FFDom::ALL },
                    OCFESLV::EqnOptions( OCFESLV::EqnRole::INITIAL, 0 ) );
@@ -172,6 +198,61 @@ static void test_two_domain_capture()
   ok_near( "(INT_t S)^2 == 1/4", F.size() < 2 ? -1. : F[1], 0.25 );
 }
 
+// ============================================================================
+//  [5] MOVED INSIDE: an evaluation or a derivative in space of a reduction along t
+// ============================================================================
+static void test_space_of_evolution( bool const marching )
+{
+  std::cout << "\n[5] MOVED INSIDE  operations in space of reductions along t, x = z t  ("
+            << ( marching ? "marching" : "monolithic" ) << ")\n";
+  {
+    FFGraph DAG; OCFESLV oc( &DAG ); FFVar t, z, x; build_2d_profile( DAG, oc, t, z, x );
+    FFIntegral OpI; FFEval OpE;
+    oc.add_output( OpE( OpI( x, t ), z, 0.3 ) );                    // ( INT_t x )( z = .3 )      = .15
+    oc.add_output( OpE( exp( OpE( x, t, 1. ) ), z, 0.3 ) );         // exp( x(1,.) )( z = .3 )    = e^.3
+    oc.add_output( OpI( sqr( OpI( x, t ) ), z ) );                  // INT_z ( INT_t x )^2 dz     = 1/12
+    set_opts( oc );  oc.options.SOLVE.MARCHING = marching;
+    if( !oc.setup() ){ ok_flag( "setup ok", false ); return; }
+    ok_flag( "setup ok (not refused)", true );
+    std::vector<double> vi, ii; oc.init( vi, ii, nullptr );
+    std::vector<double> xv = vi, iv = ii;
+    OCFESLV::SolveReport r = oc.solve( xv.data(), iv.empty() ? nullptr : iv.data(), nullptr );
+    ok_flag( "converged", r.converged );
+    std::vector<double> const& F = oc.val_functions();
+    ok_near( "(INT_t x)(z=.3)        == 0.15",  F.size() < 1 ? -1. : F[0], 0.15 );
+    ok_near( "exp(x(1,.))(z=.3)      == e^.3",  F.size() < 2 ? -1. : F[1], std::exp( 0.3 ) );
+    ok_near( "INT_z (INT_t x)^2 dz   == 1/12",  F.size() < 3 ? -1. : F[2], 1./12. );
+  }
+  {
+    FFGraph DAG; OCFESLV oc( &DAG ); FFVar t, z, x; build_2d_profile( DAG, oc, t, z, x );
+    FFIntegral OpI; FFEval OpE; FFPartial OpP;
+    oc.add_output( OpE( OpP( OpI( x, t ), z ), z, 0.3 ) );          // d/dz ( INT_t x ) ( z = .3 ) = 1/2
+    set_opts( oc );  oc.options.SOLVE.MARCHING = marching;
+    if( !oc.setup() ){ ok_flag( "d/dz of a reduction: setup ok", false ); return; }
+    std::vector<double> vi, ii; oc.init( vi, ii, nullptr );
+    std::vector<double> xv = vi, iv = ii;
+    OCFESLV::SolveReport r = oc.solve( xv.data(), iv.empty() ? nullptr : iv.data(), nullptr );
+    std::vector<double> const& F = oc.val_functions();
+    ok_near( "d/dz(INT_t x)(z=.3)    == 1/2",   r.converged && !F.empty() ? F[0] : -1., 0.5 );
+  }
+}
+
+// ============================================================================
+//  [6] REFUSE: a derivative in space of an EXPRESSION of a reduction along t
+// ============================================================================
+static void test_refuse_space_of_evolution()
+{
+  std::cout << "\n[6] REFUSE  d/dz ( ( INT_t x )^2 ) (z=.3)  (not moved inside: no row may read a deferred value)\n";
+  FFGraph DAG; OCFESLV oc( &DAG ); FFVar t, z, x; build_2d_profile( DAG, oc, t, z, x );
+  FFIntegral OpI; FFEval OpE; FFPartial OpP;
+  oc.add_output( OpE( OpP( sqr( OpI( x, t ) ), z ), z, 0.3 ) );
+  set_opts( oc );
+  bool const s = oc.setup();
+  ok_flag( "setup rejected", !s );
+  ok_flag( "status == CAPTURE_NESTED_REFUSED",
+           oc.setup_status() == OCFESLV::SetupStatus::CAPTURE_NESTED_REFUSED );
+}
+
 int main()
 {
   std::cout << "===============================================================\n"
@@ -182,6 +263,9 @@ int main()
   test_refuse_opeval_in_opi();
   test_two_domain_linear();
   test_two_domain_capture();
+  test_space_of_evolution( true );
+  test_space_of_evolution( false );
+  test_refuse_space_of_evolution();
 
   std::cout << "\n  RESULT: " << ( g_fail == 0 ? "ALL PASS" : "FAIL" )
             << "  (" << g_fail << " failing checks)\n";

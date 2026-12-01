@@ -248,7 +248,26 @@ public:
     FFVar               hs;           //!< the spatial part as a function of sph (empty: the rows themselves)
     std::vector<FFVar>  sph;          //!< placeholders for the nested reductions
     std::vector<size_t> sparts;       //!< the nested reductions' spatial outputs' indices
+    //! COMPOSED (1 Dec 2026): A REDUCTION IN SPACE OF DEFERRED VALUES inside h -- OpI( sqr( OpI( u, t ) ), z ), the
+    //! integral over space of a function of a profile reduced in t.  The profile is a deferred value DISTRIBUTED over
+    //! space: each of its degrees of freedom is a scalar reduction in t of its source at that node (deferred_parts()),
+    //! and the reduction in space is an output row of its own (dsparts), evaluated AT those values -- the outputs'
+    //! operation applied to the deferred values in their slots (deferred_layout()), after the integration.
+    std::vector<FFVar>  dsp;          //!< placeholders in h for the reductions in space of deferred values
+    std::vector<size_t> dsparts;      //!< those reductions' outputs' indices
+    std::vector<FFVar>  params;       //!< the time-invariant inputs h reads directly (a parameter has no time to give)
   };
+  //! @brief A deferred value read under a reduction in space (see t_OutputTime::dsp): one scalar output per degree of
+  //! freedom of its input -- the reduction in t of the record's source at that node -- in input_dofs() order.
+  struct t_DeferredParts
+  {
+    std::vector<size_t> parts;                                       //!< the outputs' indices, one per degree of freedom
+    std::vector< std::vector< std::pair<FFVar,double> > > nodes;     //!< each one's coordinates
+  };
+  std::map<FFVar,t_DeferredParts,lt_FFVar> const& deferred_parts() const { return _defParts; }
+  //! @brief The slots in uc of such a deferred value's input (as inputs_layout() gives a declared input's), or null.
+  t_InputLayout const* deferred_layout( FFVar const& d ) const
+    { auto it = _defLayout.find( d );  return it == _defLayout.end()? nullptr: &it->second; }
   std::vector<t_OutputTime> const& outputs_time() const { return _fctTime; }
   //! @brief The number of output values (n_colloc_fct(): a point output one, a distributed one per node), in the
   //! declared outputs' order, each output's values from its row0.
@@ -706,6 +725,8 @@ protected:
   std::string                  _setupError;       //!< see setup_error()
   size_t                       _uid = 0;          //!< see uid()
   std::vector<t_InputLayout>   _inpLayout;        //!< see inputs_layout()
+  std::map<FFVar,t_DeferredParts,lt_FFVar> _defParts;   //!< see deferred_parts()
+  std::map<FFVar,t_InputLayout,lt_FFVar>   _defLayout;  //!< see deferred_layout()
   void _build_input_layout
     ();
   std::vector<t_IniEntry>  _iniStream;   //!< the Ini stream and the dropped pairs
@@ -1669,7 +1690,7 @@ inline bool
 OCFEMOL::_split_output_time
 ( FFVar const& t )
 {
-  _fctTime.clear();  _fctSpatial.clear();  _nFctDeclared = _mFct.size();
+  _fctTime.clear();  _fctSpatial.clear();  _defParts.clear();  _nFctDeclared = _mFct.size();
   FFIntegral OpI;  FFEval OpE;
   auto fail = [&]( size_t k, std::string const& why ){
     _setupError = "output " + std::to_string( k ) + ": " + why;
@@ -1728,44 +1749,90 @@ OCFEMOL::_split_output_time
       // that case is the outermost-operator branch below) -- under the semi-discretisation FFModel's capture leaves an
       // outer reduction whose operand holds a spatial one, so the extraction is done here
       std::vector<FFVar> dv;
-      FFSubgraph const sgE = _dag->subgraph( 1, &E );
-      for( auto const* v : sgE.v_indep ) if( v && is_deferred_input( *v ) ) dv.push_back( *v );
-      auto is_t_reduction = [&]( FFOp const* op )->bool{
-        if( auto const* pi = mc::type_cast<FFIntegral const>( op ) ) return pi->Indep().expr.count( t ) > 0;
-        if( auto const* pe = mc::type_cast<FFEval const>( op ) )     return pe->Coord().count( t ) > 0;
-        return false; };
-      std::vector<FFVar> red;
-      { FFOp const* root = E.opdef().first;
-        std::vector<FFVar> cand;
-        for( auto const* op : sgE.l_op ) if( op && op != root && is_t_reduction( op ) ) for( auto const* vo : op->varout ) if( vo ) cand.push_back( *vo );
-        for( size_t i = 0; i < cand.size(); ++i ){                   // outermost only: not inside another candidate's operand
+      { FFSubgraph const sg0 = _dag->subgraph( 1, &E );
+        for( auto const* v : sg0.v_indep ) if( v && is_deferred_input( *v ) ) dv.push_back( *v ); }
+      auto outermost = [&]( std::vector<FFVar> const& cand ){        // not inside another candidate's operand
+        std::vector<FFVar> out;
+        for( size_t i = 0; i < cand.size(); ++i ){
           bool inner = false;
           for( size_t j = 0; j < cand.size() && !inner; ++j ){
             if( i == j ) continue;
             for( auto const* vo : _dag->subgraph( 1, &cand[j] ).l_op )
               for( auto const* v : vo->varout ) if( v && v->id() == cand[i].id() && vo->varout[0]->id() != cand[j].id() ){ inner = true; break; }
           }
-          if( !inner ) red.push_back( cand[i] );
-        } }
+          if( !inner ) out.push_back( cand[i] );
+        }
+        return out; };
+      auto parameter = [&]( FFVar const& v )->bool{                  // a declared input with no time: scalar, or over space
+        if( is_deferred_input( v ) || _inpTimeVarying.count( v ) ) return false;
+        return _mInp.count( v ) > 0; };
+      // A REDUCTION IN SPACE OF DEFERRED VALUES (1 Dec 2026): FFModel's setup leaves an integral over space of an
+      // expression of deferred values in the output -- it is evaluated once they are written.  Here each outermost one
+      // becomes an output row of its own, read at the deferred values (t_OutputTime::dsp), and every deferred value it
+      // reads one scalar reduction in t per degree of freedom (t_DeferredParts).
+      std::vector<FFVar> sred, sp;
+      if( !dv.empty() ){
+        auto reads_deferred = [&]( FFVar const& a )->bool{
+          for( auto const* v : _dag->subgraph( 1, &a ).v_indep ) if( v && is_deferred_input( *v ) ) return true;
+          return false; };
+        std::vector<FFVar> cand;
+        for( auto const* op : _dag->subgraph( 1, &E ).l_op ){
+          bool space = false;
+          if( auto const* pi = mc::type_cast<FFIntegral const>( op ) )  space = !pi->Indep().expr.empty() && !pi->Indep().expr.count( t );
+          else if( auto const* pe = mc::type_cast<FFEval const>( op ) ) space = !pe->Coord().empty() && !pe->Coord().count( t );
+          if( space ) for( auto const* vo : op->varout ) if( vo && reads_deferred( *vo ) ) cand.push_back( *vo );
+        }
+        sred = outermost( cand );
+        for( size_t i = 0; i < sred.size(); ++i ){
+          if( has_t_operator( sred[i] ) )
+            return fail( k, "a reduction in space of a deferred value holds an operator in t -- not taken by the method of lines" );
+          for( auto const* v : _dag->subgraph( 1, &sred[i] ).v_indep ){
+            if( !v || is_deferred_input( *v ) || _mDom.count( *v ) || parameter( *v ) ) continue;
+            bool cst = false;  for( auto const& c : _vCst ) if( c.id() == v->id() ){ cst = true; break; }
+            if( !cst ) return fail( k, "a reduction in space of a deferred value also reads " + v->name()
+                                       + " directly -- it may read deferred values, parameters, constants and the coordinates" );
+          }
+          sp.push_back( _dag->add_var( "fct" + std::to_string( k ) + "_dred" + std::to_string( i ) ) );
+        }
+      }
+      FFVar const Eh = sred.empty()? E: _dag->substitute( std::vector<FFVar>{ E }, sred, sp )[0];
+      FFSubgraph const sgE = _dag->subgraph( 1, &Eh );
+      auto is_t_reduction = [&]( FFOp const* op )->bool{
+        if( auto const* pi = mc::type_cast<FFIntegral const>( op ) ) return pi->Indep().expr.count( t ) > 0;
+        if( auto const* pe = mc::type_cast<FFEval const>( op ) )     return pe->Coord().count( t ) > 0;
+        return false; };
+      std::vector<FFVar> red;
+      { FFOp const* root = Eh.opdef().first;
+        std::vector<FFVar> cand;
+        for( auto const* op : sgE.l_op ) if( op && op != root && is_t_reduction( op ) ) for( auto const* vo : op->varout ) if( vo ) cand.push_back( *vo );
+        red = outermost( cand ); }
       if( !dv.empty() || !red.empty() ){
         if( timed ) return fail( k, "it is a function of reductions in t and is also given a time" );
         std::vector<FFVar> ph;                                        // placeholders for the inner reductions in h
         for( size_t i = 0; i < red.size(); ++i ) ph.push_back( _dag->add_var( "fct" + std::to_string( k ) + "_red" + std::to_string( i ) ) );
-        FFVar h = E;
-        if( !red.empty() ) h = _dag->substitute( std::vector<FFVar>{ E }, red, ph )[0];   // node-level, as FFModel replaces its captures
-        // what else h reads must be a constant: a state or an input read directly has no time here
+        FFVar h = Eh;
+        if( !red.empty() ) h = _dag->substitute( std::vector<FFVar>{ Eh }, red, ph )[0];   // node-level, as FFModel replaces its captures
+        // what else h reads must be a constant or a parameter: a state or an input over t read directly has no time here
+        std::vector<FFVar> dh, par;                                   // the deferred values and the parameters h reads itself
         for( auto const* v : _dag->subgraph( 1, &h ).v_indep ){
-          if( !v || is_deferred_input( *v ) ) continue;
+          if( !v ) continue;
+          if( is_deferred_input( *v ) ){
+            if( !_mInp.at( *v ).empty() )
+              return fail( k, "it reads " + v->name() + ", a reduction in t distributed over space, outside an integral or an"
+                              " evaluation in space -- the output would be distributed" );
+            dh.push_back( *v );  continue; }
           bool ok = false;
           for( auto const& c : _vCst ) if( c.id() == v->id() ){ ok = true; break; }
           for( auto const& q : ph )    if( q.id() == v->id() ){ ok = true; break; }
+          for( auto const& q : sp )    if( q.id() == v->id() ){ ok = true; break; }
+          if( !ok && parameter( *v ) && _mInp.at( *v ).empty() ){ par.push_back( *v );  ok = true; }
           if( !ok ) return fail( k, "it is a function of reductions in t and also reads " + v->name()
-                                    + " directly -- a function of reductions may read only the reductions and constants" );
+                                    + " directly -- a function of reductions may read only the reductions, parameters and constants" );
         }
-        T.kind = t_OutputTime::COMPOSED;  T.h = h;
-        T.dvars = dv;  T.dvars.insert( T.dvars.end(), ph.begin(), ph.end() );
+        T.kind = t_OutputTime::COMPOSED;  T.h = h;  T.params = par;
+        T.dvars = dh;  T.dvars.insert( T.dvars.end(), ph.begin(), ph.end() );
         t_Fct const base = _mFct[k];     // copied BEFORE any push: f references _mFct, which the pushes may reallocate
-        for( auto const& d : dv ){                                    // a captured value: its record's source, by the branch above
+        for( auto const& d : dh ){                                    // a captured value: its record's source, by the branch above
           t_Fct part = base;  part.var = d;  part.point.clear();  part.side.clear();
           T.parts.push_back( _mFct.size() );  _mFct.push_back( part );
         }
@@ -1773,6 +1840,65 @@ OCFEMOL::_split_output_time
           t_Fct part = base;  part.var = r;  part.point.clear();  part.side.clear();
           T.parts.push_back( _mFct.size() );  _mFct.push_back( part );
         }
+        // the reductions in space of deferred values: rows of their own, with no time (read at the deferred values) ...
+        T.dsp = sp;
+        for( auto const& r : sred ){
+          t_Fct part = base;  part.var = r;  part.point.clear();  part.side.clear();
+          _fctSpatial.insert( _mFct.size() );
+          T.dsparts.push_back( _mFct.size() );  _mFct.push_back( part );
+        }
+        // ... and each deferred value they read: one scalar reduction in t per degree of freedom of its input, the
+        // record's source evaluated at that node (the side: the node's own element), in input_dofs() order
+        for( auto const& r : sred )
+          for( auto const* pv : _dag->subgraph( 1, &r ).v_indep ){
+            if( !pv || !is_deferred_input( *pv ) || _defParts.count( *pv ) ) continue;
+            FFVar const d = *pv;
+            t_DeferredValue const* C = nullptr;
+            for( auto const& c : var_deferred() ) if( c.input.id() == d.id() ){ C = &c; break; }
+            if( !C ) return fail( k, "its deferred value " + d.name() + " has no record" );
+            t_DeferredParts P;
+            auto const& ddom = _mInp.at( d );
+            std::vector<FFVar> const dirs( ddom.begin(), ddom.end() );
+            size_t const nd = dirs.size();
+            std::vector<size_t> nel( nd ), nnd( nd );
+            std::vector< std::vector< std::vector<double> > > pos( nd );
+            std::vector< std::vector< std::pair<double,double> > > bnd( nd );
+            for( size_t q = 0; q < nd; ++q ){
+              FFDom const& dd = _input_dom( d, dirs[q] );
+              nel[q] = dd.n_elem;
+              for( size_t e = 0; e < dd.n_elem; ++e ){
+                pos[q].push_back( dd.lgnodes( dd.elem_lo( e ), dd.elem_up( e ) ) );
+                bnd[q].emplace_back( dd.elem_lo( e ), dd.elem_up( e ) ); }
+              nnd[q] = pos[q].empty()? 0: pos[q][0].size();
+            }
+            auto add_part = [&]( std::vector<size_t> const& iel, std::vector<size_t> const& ind ){
+              FFVar a = C->source;
+              P.nodes.emplace_back();
+              for( size_t q = 0; q < nd; ++q ){
+                double const x = pos[q][ iel[q] ].at( ind[q] );
+                int const sd = x < 0.5*( bnd[q][ iel[q] ].first + bnd[q][ iel[q] ].second )? (int)FFDom::PLUS: (int)FFDom::MINUS;
+                FFEval OpS;  a = OpS( a, dirs[q], x, sd );
+                P.nodes.back().emplace_back( dirs[q], x );
+              }
+              FFVar red_t;
+              if( C->accumulate ){ FFIntegral OpR;  red_t = OpR( a, t ); }
+              else               { FFEval     OpR;  red_t = OpR( a, t, C->tau, C->side ); }
+              t_Fct part = base;  part.var = red_t;  part.point.clear();  part.side.clear();
+              P.parts.push_back( _mFct.size() );  _mFct.push_back( part ); };
+            if( !nd ) add_part( {}, {} );
+            else{
+              std::vector<size_t> iel( nd, 0 );
+              for( bool more_el = true; more_el; ){                   // as _build_input_layout: element blocks outer, nodes
+                std::vector<size_t> ind( nd, 0 );                     // inner, at each level the first direction fastest
+                for( bool more_nd = true; more_nd; ){
+                  add_part( iel, ind );
+                  more_nd = false;  for( size_t q = 0; q < nd; ++q ){ if( ++ind[q] < nnd[q] ){ more_nd = true; break; }  ind[q] = 0; }
+                }
+                more_el = false;  for( size_t q = 0; q < nd; ++q ){ if( ++iel[q] < nel[q] ){ more_el = true; break; }  iel[q] = 0; }
+              }
+            }
+            _defParts[d] = std::move( P );
+          }
         // its own spatial part is never read: it borrows its first part's, once that part is classified (below)
         _fctTime.push_back( T );
         continue;
@@ -1838,7 +1964,10 @@ OCFEMOL::_split_output_time
     _fctTime.push_back( T );
   }
   for( size_t k = 0; k < _fctTime.size() && k < _mFct.size(); ++k )     // the composed outputs: a valid spatial part of their own
-    if( _fctTime[k].kind == t_OutputTime::COMPOSED && !_fctTime[k].parts.empty() ) _mFct[k].var = _mFct[ _fctTime[k].parts[0] ].var;
+    if( _fctTime[k].kind == t_OutputTime::COMPOSED ){
+      if( !_fctTime[k].parts.empty() )        _mFct[k].var = _mFct[ _fctTime[k].parts[0] ].var;
+      else if( !_fctTime[k].dsparts.empty() ) _mFct[k].var = _mFct[ _fctTime[k].dsparts[0] ].var;
+    }
   return true;
 }
 
@@ -1846,15 +1975,19 @@ inline void
 OCFEMOL::_build_input_layout
 ()
 {
-  _inpLayout.clear();
+  _inpLayout.clear();  _defLayout.clear();
   for( auto const& [w, dom] : _mInp ){
     if( _evolution_dom_set && w.id() == _evolution_dom_var.id() ) continue;   // t: time_slot()
-    if( is_deferred_input( w ) ) continue;        // a deferred value: the outputs read its source instead (_split_output_time)
+    // a deferred value: the outputs read its source instead (_split_output_time) -- unless a reduction in space reads
+    // it (deferred_parts()): then its slots are kept apart, for the outputs' operation at the deferred values
+    bool const deferred = is_deferred_input( w );
+    if( deferred && !_defParts.count( w ) ) continue;
     auto const itb = _blkInp.find( w );
     if( itb == _blkInp.end() ) continue;
     t_InputLayout L;  L.input = w;  L.time_varying = _inpTimeVarying.count( w ) > 0;
+    auto keep = [&]( t_InputLayout&& l ){ if( deferred ) _defLayout[w] = std::move( l );  else _inpLayout.push_back( std::move( l ) ); };
     std::vector<FFVar> const dirs( dom.begin(), dom.end() );
-    if( dirs.empty() ){ L.cols.push_back( pos_input( w, {} ) );  L.nodes.emplace_back();  L.dof.emplace_back();  _inpLayout.push_back( std::move( L ) );  continue; }
+    if( dirs.empty() ){ L.cols.push_back( pos_input( w, {} ) );  L.nodes.emplace_back();  L.dof.emplace_back();  keep( std::move( L ) );  continue; }
     size_t const nd = dirs.size();
     auto const& blk_dim = std::get<2>( itb->second );
     std::vector<size_t> nel( nd ), nnd( nd );
@@ -1882,7 +2015,7 @@ OCFEMOL::_build_input_layout
       }
       more_el = false;  for( size_t d = 0; d < nd; ++d ){ if( ++iel[d] < nel[d] ){ more_el = true; break; }  iel[d] = 0; }
     }
-    _inpLayout.push_back( std::move( L ) );
+    keep( std::move( L ) );
   }
 }
 

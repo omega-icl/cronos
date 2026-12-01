@@ -323,7 +323,7 @@ Return a string describing the error.
       .value("MODEL_COPY_FAILED", M::SetupStatus::MODEL_COPY_FAILED,
              "could not copy the user model into the working DAG")
       .value("CAPTURE_NESTED_REFUSED", M::SetupStatus::CAPTURE_NESTED_REFUSED,
-             "nested evolution-direction reduction refused (captured value feeds an outer in-solve operand)")
+             "a reduction along the evolution direction feeds an in-solve quantity (another such reduction's operand, or an operation in space of an output that could not be moved inside it): refused")
       .value("INTERFACE_PLAN_INVALID", M::SetupStatus::INTERFACE_PLAN_INVALID,
              "the interface plan is invalid")
       .value("AUDIT_NONSQUARE", M::SetupStatus::AUDIT_NONSQUARE,

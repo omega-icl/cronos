@@ -18,6 +18,13 @@
 //     is in the operator's kernel, so with J = int u dz at T: J = [1 + p(1 - e^-tau)]/2 + p(e^-tau - e^-T) and
 //     dJ/dp = (1 - e^-tau)/2 + e^-tau - e^-T, exactly on any mesh -- value, forward and adjoint against them.
 //     (D2) the same at tau = 0.3, INSIDE element 0 of t: a stop of its own, as ODESLV (refused until 12 Nov 2026).
+// (I) REDUCTIONS IN SPACE OF REDUCTIONS IN t (1 Dec 2026), on a manufactured field u = (1 + p t) q(z), q = 1 + z^2 (1-z)^2
+//     (zero flux at both ends, of degree 4: exact on the 5-node elements): the integral over space of the square of a
+//     profile integrated over t; of the product of two profiles, weighted by z; a parameter times a reduction; an
+//     evaluation and a derivative in space OF an integral over t (moved inside by FFModel's setup); a sum of two of
+//     them.  A reduction in t distributed over space is one scalar reduction per degree of freedom of its input, and the
+//     reduction in space an output row read at those values (OCFEMOL::t_OutputTime::dsp).  Values, forward and adjoint
+//     against closed forms on the elements' own quadrature.
 #include <iostream>
 #include <iomanip>
 #include <cmath>
@@ -479,6 +486,71 @@ int main()
       check( std::string( "(G) pointwise " ) + ( which == 0? "DAESLV": "ODESLV" ) + ": x(0.5+) = x(0.5-) + g, J = 1.3 and dJ/dg = (1, 0), forward and adjoint"
              + ( ok? std::string(): " -- " + w ), ok && err < 1e-8 );
     }
+  }
+  // ---- (I) REDUCTIONS IN SPACE OF REDUCTIONS IN t (1 Dec 2026): u_t = alpha u_zz + s, s = p q - alpha (1 + p t) q'',
+  //      u(0,z) = q, zero flux: u = (1 + p t) q(z) at every node, so int_0^1 u dt = (1 + p/2) q and u(1,.) = (1 + p) q.
+  //      Until then every output below failed to set up under the method of lines: the first, second and sixth with a
+  //      message on the domain of u (a profile's source declared as a scalar part), the third as "reads p directly",
+  //      the fourth and fifth as "it gives no time".
+  std::cout << "(I) reductions in space of reductions in t: int (int u dt)^2 dz, int z (int u dt) u(T) dz, p int u(.3) dt, ...\n";
+  {
+    double const P = 0.7;
+    FFDom const ZD( 0., 1., 3, FFDom::LGL, 5 );
+    auto q  = []( double z ){ return 1. + z*z*( 1. - z )*( 1. - z ); };
+    auto dq = []( double z ){ return 2.*z*( 1. - z )*( 1. - 2.*z ); };
+    double Q2 = 0., Qz = 0.;                                  // int q^2 dz and int z q^2 dz ON THE ELEMENTS' QUADRATURE
+    { FFDom ZQ( ZD );  ZQ.set_lgnodes( FFDom::LGL, 5 );      // the nodes and weights of one element, as setup computes them
+      std::vector<double> const w = ZQ.lgweights();
+      for( size_t e = 0; e < ZD.n_elem; ++e ){
+        std::vector<double> const zn = ZQ.lgnodes( ZD.elem_lo( e ), ZD.elem_up( e ) );
+        for( size_t j = 0; j < zn.size(); ++j ){
+          double const wj = 0.5*( ZD.elem_up( e ) - ZD.elem_lo( e ) )*w[j];
+          Q2 += wj*q( zn[j] )*q( zn[j] );  Qz += wj*zn[j]*q( zn[j] )*q( zn[j] ); } } }
+    double const a = 1. + P/2., b = 1. + P, q3 = q( 0.3 ), d3 = dq( 0.3 );
+    double const Fe[6]  = { a*a*Q2, a*b*Qz, P*a*q3, a*q3, a*d3, a*a*Q2 + a*q3 };
+    double const dFe[6] = { a*Q2, ( 1.5 + P )*Qz, b*q3, q3/2., d3/2., a*Q2 + q3/2. };
+    auto rodI = [&]( int mode, double* F, double* dF, std::string& w ){
+      FFGraph G;  DAESLV_IDAS S( &G );
+      FFVar t = G.add_var("t"), z = G.add_var("z"), u = G.add_var("u"), p = G.add_var("p");
+      S.add_domain( t, FFDom( 0., TEND, 2, FFDom::LGR, 3 ) );
+      S.add_domain( z, ZD );
+      S.set_evolution_domain( t );
+      S.add_state( u, {t,z} ); S.update_ref( u, 1. );
+      S.add_input( p, {} );
+      FFPartial OpP;  FFIntegral OpI;  FFEval OpE;
+      int const TI = FFDom::ALL - FFDom::LB, ZI = FFDom::ALL - FFDom::LB - FFDom::UB;
+      DAESLV_IDAS::EqnOptions io( DAESLV_IDAS::EqnRole::INTERIOR, 0 ), ib( DAESLV_IDAS::EqnRole::BOUNDARY, 0 ), ii( DAESLV_IDAS::EqnRole::INITIAL, 0 );
+      FFVar const qz = 1. + sqr( z )*sqr( 1. - z ), qzz = 2. - 12.*z + 12.*sqr( z );
+      S.add_equation( OpP(u,t) - OpP( ALPHA*OpP(u,z), z ) - ( p*qz - ALPHA*( 1. + p*t )*qzz ), {t,z}, {TI, ZI}, io );
+      S.add_equation( OpP(u,z), {t,z}, {TI, FFDom::LB},         ib );
+      S.add_equation( OpP(u,z), {t,z}, {TI, FFDom::UB},         ib );
+      S.add_equation( u - qz,   {t,z}, {FFDom::LB, FFDom::ALL}, ii );
+      S.add_output( OpI( sqr( OpI( u, t ) ), z ) );                          // the square of a profile integrated over t
+      S.add_output( OpI( z*OpI( u, t )*OpE( u, t, TEND ), z ) );             // two profiles, weighted by the coordinate
+      S.add_output( p*OpI( OpE( u, z, 0.3 ), t ) );                          // a parameter times a reduction
+      S.add_output( OpE( OpI( u, t ), z, 0.3 ) );                            // an evaluation in space OF an integral over t
+      S.add_output( OpE( OpP( OpI( u, t ), z ), z, 0.3 ) );                  // ... and a derivative in space of one
+      S.add_output( OpI( sqr( OpI( u, t ) ), z ) + OpI( OpE( u, z, 0.3 ), t ) );
+      colloc_options( S );
+      if( !S.setup() ){ w = "setup: " + S.extract_error(); return false; }
+      std::vector<FFModel::InputVal> const in{ { p, { P } } };
+      auto const st = mode == 0? S.solve( in ): mode == 1? S.solve_fsens( in ): S.solve_asens( in );
+      if( st != DAESLV_IDAS::NORMAL ){ w = "solve: " + S.extract_error(); return false; }
+      for( int i = 0; i < 6; ++i ){ F[i] = S.val_function().at( i );  if( mode ) dF[i] = S.val_function_gradient().at( 0 ).at( i ); }
+      return S.nf() == 6; };
+    double F0[6], Ff[6], Fa[6], dF[6], dA[6], d0[6];  std::string w;
+    bool const rv = rodI( 0, F0, d0, w ), rf = rv && rodI( 1, Ff, dF, w ), ra = rf && rodI( 2, Fa, dA, w );
+    check( "(I) six outputs set up and solve, value, forward and adjoint" + ( rv && rf && ra? std::string(): " -- " + w.substr( 0, 60 ) ), rv && rf && ra );
+    double ev = 1., ef = 1., ea = 1.;
+    if( rv && rf && ra ){
+      ev = ef = ea = 0.;
+      for( int i = 0; i < 6; ++i ){ ev = std::max( ev, rel( F0[i], Fe[i] ) );  ef = std::max( ef, rel( dF[i], dFe[i] ) );  ea = std::max( ea, rel( dA[i], dFe[i] ) ); }
+      std::cout << "    values " << F0[0] << " " << F0[1] << " " << F0[2] << " " << F0[3] << " " << F0[4] << " " << F0[5]
+                << "   max rel: value " << ev << " fwd " << ef << " adj " << ea << "\n";
+    }
+    check( "(I) values = closed forms on the elements' quadrature, to 1e-10", ev < 1e-10 );
+    check( "(I) forward gradients = closed forms, to 1e-10",                 ef < 1e-10 );
+    check( "(I) adjoint gradients = closed forms, to 1e-7",                  ea < 1e-7 );
   }
   std::cout << "==========  DAESLV_moltime: " << ( nfail? std::to_string( nfail ) + " FAILED": std::string( "ALL PASS" ) ) << "  ==========\n";
   return nfail? 1: 0;

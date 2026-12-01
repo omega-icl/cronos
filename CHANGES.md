@@ -111,6 +111,48 @@
 * **Gate:** `DAESLV_molsetup` L (113 checks, was 102). The method of lines of `DAESLV` (`declare_semidiscrete`,
   `SHALLOW` on the integrator's own solver) is unchanged.
 
+### Outputs: an operation in space of a reduction along the evolution direction (FFModel, OCFESLV, DAESLV)
+
+* An output's integral over the evolution direction, or its value at a time, is a value written AFTER the solve (a
+  deferred value). An operation in space applied to it -- `OpE( OpI( u, t ), z, 0.3 )`, the evaluation at a point
+  of a profile integrated over time -- was made a row of the solve reading that value. `OCFESLV` returned 0 from a
+  monolithic solve, and under marching the integral over every window but the last (0.230 for 0.459 on two windows,
+  first order in the window), with a zero gradient in both; `OpE( exp( OpE( u, t, 0.4 ) ), z, 0.3 )` gave
+  `exp( 0 )`; a derivative in space of such a value failed in setup with a message on an auxiliary's domain. `DAESLV`
+  refused them ("it gives no time"). The forms with the operation in space written inside were right.
+* **The operation in space is moved inside the reduction** by `FFModel::setup`, before the outputs are reduced. An
+  evaluation at a point commutes with the integral over the evolution direction, with the evaluation at a time and
+  with pointwise algebra: `OpE( f( R_t[a], q(z), z ), z, z0 ) = f( R_t[ OpE( a, z, z0 ) ], q(z0), z0 )`. A derivative
+  in space applied directly to such a reduction commutes with it: `OpP( R_t[a], z ) = R_t[ OpP( a, z ) ]`. The model
+  set up is the one of the commuted form, on every solver: the same value to the last digit, the same gradients.
+* **What cannot be moved is refused by name**: no row may read a deferred value -- the rule the user's equations
+  already met (`_check_equation_reductions`), now checked on the rows setup writes for an output too. A derivative in
+  space of an EXPRESSION of such a value, `OpP( sqr( OpI( u, t ) ), z )`, is the case left; the message names the
+  value and the remedy, the status is `CAPTURE_NESTED_REFUSED` (its text covers both cases).
+* An integral over space of an expression of such values, `OpI( sqr( OpI( u, t ) ), z )`, is not moved: it is
+  evaluated after the solve, once they are written -- as `OCFESLV` did. **`DAESLV` (method of lines) now takes it**:
+  it failed in setup (a profile's source declared as a scalar part: "VARIABLE DOMAIN u INCONSISTENT WITH OUTPUT
+  DOMAINS ()"). A value reduced in t and distributed over space is one scalar reduction in t per degree of freedom of
+  its input (`OCFEMOL::deferred_parts()`, the source evaluated at that node), and each reduction in space of such
+  values is an output row read AT them (`OCFEMOL::t_OutputTime::dsp`, `deferred_layout()`): the outputs' operation
+  applied to the deferred values in their slots, a function of reductions and parameters that the integrator
+  evaluates and differentiates after the horizon. Several profiles, the coordinate, a scalar reduction and a
+  parameter may stand under the integral.
+* **`DAESLV`: a function of reductions may read a parameter** (`p * OpI( OpE( u, z, 0.3 ), t )`): a declared input
+  with no time. It was refused under the method of lines ("also reads p directly") where `ODESLV` and a pointwise
+  `DAESLV` took it.
+* NOT changed, an open item on `OCFESLV`: an output is assembled element by element at its root, so an integral over
+  space -- or over space and the evolution direction, which is not deferred -- is right as the output itself or
+  times a constant, and wrong inside anything else: `sqr( OpI( OpI( u, t ), z ) )` gives the sum of the squares of
+  the elements' integrals, `2 * OpI( OpI( u, t ), z ) + 1` adds the 1 once per element, `OpI( sqr( OpI( u, t ) ), z )
+  + OpI( OpE( u, z, 0.3 ), t )` the second term once per element of z. `DAESLV` is right on these.
+* **Gates:** `OCFE_capture_nested` [5], [6] (25 checks, was 11; 7 failed before): on `x = z t`, marching and
+  monolithic, the evaluation in space of an integral over t and of a function of a value at a time, the derivative in
+  space of an integral over t, the integral over space of a squared profile, and the refusal with its status.
+  `DAESLV_moltime` (I) (50 checks, was 46; 4 failed before: no output set up): six outputs on a manufactured field
+  exact on the mesh -- values and forward gradients against closed forms to 1e-10, adjoint to 1e-7.
+  `check_daeslv_mol.py` (K) (84 checks, was 80).
+
 ### FFOCFERES: the derivative of an output with a reduction along the evolution direction
 
 * An output's evaluation at a time, or its integral over the evolution direction, is held in an input that setup

@@ -5,8 +5,8 @@
 # function of its inputs, one- and two-map forms) against closed forms, its DAG
 # identity, policies and options; and `FFOCFERES` (the collocation residuals and
 # outputs as a DAG function of the collocation vectors) at the converged solution,
-# with a finite-difference check of its Jacobian. Run as a script, it exits with
-# status 1 on any failure.
+# with a finite-difference check of its Jacobian, on a monolithic and on a marching solver. Run as a script, it exits
+# with status 1 on any failure.
 
 # %%
 import gc
@@ -229,6 +229,57 @@ except Exception as e:
     check("expected" in str(e), "a wrong-size state vector refused")
 Rs = FFOCFERES()(X, U, S, FFOCFERES.SHALLOW)
 check(str(Rs[0]) != str(R[0]), "COPY and SHALLOW residual operations are separate (lt)")
+
+# %% [markdown]
+# ## C. FFOCFERES on a marching solver -- the map of the whole horizon
+#
+# The same model, marched (the default): the operation's states and residuals are the windows', stacked as
+# `march_trajectory()` lays them out (`n_horizon_sta()`, `n_horizon_eqn()`), each window's residuals those the march
+# solves. It was the map of one window, whichever the last solve had left in place.
+
+# %%
+G = FFGraph()
+S, (t, x, p, q) = model(G, marching=True)
+var, inp = S.init()
+S.set_input_values(p, [P0], inp)
+S.set_input_values(q, [Q0], inp)
+S.solve(var, inp)
+ns, ne, nf = S.n_horizon_sta(), S.n_horizon_eqn(), S.n_horizon_fct()
+check(S.n_march_steps() == 8 and ns == 8 * S.n_colloc_sta() and ne == 8 * S.n_colloc_eqn() and S.n_horizon_inp() == S.n_colloc_inp(),
+      "marching: the horizon is the 8 windows stacked (%d states, %d residuals)" % (ns, ne))
+X = [G.add_var("X%d" % i) for i in range(ns)]
+U = [G.add_var("U%d" % i) for i in range(S.n_horizon_inp())]
+R = FFOCFERES()(X, U, S)
+Z = X + U
+z0 = np.array([v for b in S.march_trajectory() for v in b["var"]] + list(inp))
+vals = np.array(G.eval(R, Z, list(z0)))
+check(len(R) == ne + nf and np.abs(vals[:ne]).max() < 1e-10,
+      "marching: the residuals at the march's solution ~ 0 (max %.1e)" % np.abs(vals[:ne]).max())
+check(abs(vals[ne] - S.val_functions()[0]) < 1e-12 and abs(vals[ne] - E) < 1e-8,
+      "marching: the output == val_functions() == exp(-p q) (%.12f)" % vals[ne])
+z1 = z0.copy()
+z1[:ns] += 0.03 * np.sin(1. + 2.3 * np.arange(ns))
+rows, cols, dR = G.fdiff(R, Z)
+J = np.zeros((ne + nf, len(Z)))
+for i, j, w in zip(rows, cols, G.eval(dR, Z, list(z1)) if dR else []):
+    J[i, j] = w
+FD = np.zeros_like(J)
+for j in range(len(Z)):
+    zp, zm = z1.copy(), z1.copy()
+    zp[j] += 1e-6
+    zm[j] -= 1e-6
+    FD[:, j] = (np.array(G.eval(R, Z, list(zp))) - np.array(G.eval(R, Z, list(zm)))) / 2e-6
+check(np.abs(J - FD).max() < 1e-6, "marching: the Jacobian == central differences, every row and column (max diff %.1e)"
+      % np.abs(J - FD).max())
+nsw, new_ = S.n_colloc_sta(), S.n_colloc_eqn()
+band = all(J[i, j] == 0. for i in range(ne) for j in range(ns) if not (j // nsw in (i // new_, i // new_ - 1)))
+check(len(rows) < 0.25 * J.size and band,
+      "marching: sparse -- %d of %d entries, block lower-bidiagonal on the states" % (len(rows), J.size))
+try:
+    FFOCFERES()(X[:S.n_colloc_sta()], U, S)
+    check(False, "marching: one window's states refused")
+except Exception as e:
+    check("n_horizon_sta" in str(e), "marching: one window's states refused")
 
 # %% [markdown]
 # ## Summary

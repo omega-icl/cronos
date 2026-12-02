@@ -661,6 +661,20 @@ coordinate}) -> float`` evaluated at its collocation nodes.
           "n_colloc_fct", [](O const& self) { return self.n_colloc_fct(); },
           "Number of scalar output functions.")
       .def(
+          "n_horizon_sta", [](O const& self) { return self.n_horizon_sta(); },
+          "States of the map over the whole horizon (FFOCFERES): n_colloc_sta() on a monolithic solver, "
+          "n_march_steps() x n_colloc_sta() on a marching one -- the windows stacked, as march_trajectory() lays them out.")
+      .def(
+          "n_horizon_inp", [](O const& self) { return self.n_horizon_inp(); },
+          "Inputs of the map over the whole horizon: n_colloc_inp().")
+      .def(
+          "n_horizon_eqn", [](O const& self) { return self.n_horizon_eqn(); },
+          "Residuals of the map over the whole horizon: n_colloc_eqn() on a monolithic solver, "
+          "n_march_steps() x n_colloc_eqn() on a marching one.")
+      .def(
+          "n_horizon_fct", [](O const& self) { return self.n_horizon_fct(); },
+          "Outputs of the map over the whole horizon: n_colloc_fct().")
+      .def(
           "n_colloc_trace", [](O const& self) { return self.n_colloc_trace(); },
           "Number of trace variables (0 under IC_STRONG).")
       .def_property_readonly(

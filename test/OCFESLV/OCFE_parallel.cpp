@@ -195,16 +195,19 @@ static SourceDAG make_source_dag( int collPolicy, std::string const& opname )
   if( !oc->setup() )
     throw std::runtime_error( "OCFESLV::setup() failed" );
 
-  size_t const nSta = oc->n_colloc_sta();
-  size_t const nInp = oc->n_colloc_inp();
+  // the operation's operands and rows are the solver's map of the whole horizon: the windows stacked on a marching
+  // solver (the default here), the collocation's own on a monolithic one
+  size_t const nSta = oc->n_horizon_sta();
+  size_t const nInp = oc->n_horizon_inp();
   size_t const nCst = oc->var_constant().size();
-  size_t const nRow = oc->n_colloc_rows();
+  size_t const nRow = oc->n_horizon_eqn() + oc->n_horizon_fct();
   if( nInp != 0 || nCst != 1 )
     throw std::runtime_error( "Unexpected test dimensions" );
 
-  std::vector<double> var, inp;
-  if( !oc->init( var, inp, &U0 ) )
+  std::vector<double> seed, inp, var;
+  if( !oc->init( seed, inp, &U0 ) )
     throw std::runtime_error( "OCFESLV::init() failed" );
+  for( size_t k = 0; k < std::max<size_t>( 1, oc->n_march_steps() ); ++k ) var.insert( var.end(), seed.begin(), seed.end() );   // the seed in every window
   if( var.size() != nSta || inp.size() != nInp )
     throw std::runtime_error( "Unexpected OCFESLV::init() vector size" );
 

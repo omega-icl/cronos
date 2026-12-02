@@ -2,6 +2,41 @@
 
 ## Unreleased
 
+### FFOCFERES on a marching solver: the map of the whole horizon; a second setup with a transition
+
+* **`FFOCFERES` on a solver that marches** (`SOLVE.MARCHING`, the default) was the map of ONE window: the template the
+  march slides, at whatever position the last solve had left it, with the model's own initial rows -- not the model's
+  map, and nothing refused it. Measured: the march IS the full-horizon system solved window by window (the windows'
+  states = the monolithic solution to 3e-16 on an ODE, 1.4e-14 on a PDE), and with `OUTPUT.MARCH_STORE` the solver keeps
+  every window's states and inputs; but the continuity of window k > 0 is not in `eval()` -- the march imposes it after
+  it (`_residual_core`'s override of the initial rows by the previous window's terminals, transitions through the same
+  terminals). `eval()` at the march's own solution: residuals 0.27 and 0.67 on a PDE's windows 1 and 2.
+* **The map of the whole horizon** (`OCFESLV::n_horizon_sta/inp/eqn/fct`, `n_horizon_eqn_nnz/fct_nnz`, `eval_horizon`
+  in double and `FFDep`, `deriv_horizon` pattern and values), which `FFOCFERES` and `FFGradOCFERES` embed. Monolithic:
+  the collocation's own (`n_colloc_*`, `eval`, `deriv`), unchanged. Marching: the windows' states and residuals stacked
+  as `march_trajectory()` lays them out (`n_march_steps()` blocks); window k's residuals are those the march solves, its
+  start taken from window k-1's states through the march's own seam; the outputs accumulated as the march accumulates
+  them, the deferred values written from the states. At the march's solution the residuals vanish (1e-15) and the
+  outputs are `val_function()`, bit for bit, and equal the monolithic solver's. The inputs are the collocated vector;
+  those the march re-samples from their reference at every window are not read from it.
+* **The derivative is sparse**: as on a monolithic solver (`FFOCFERES` is a sparse operation: FFGraph's sparse
+  external derivative, `FFGradOCFERES` returns the nonzeros), block lower-bidiagonal on the states -- each window's own
+  pattern, and its continuity rows on the previous window's states through the terminal weights and a transition's
+  linearisation; the outputs on every window they read, directly or through a deferred value. Its pattern is that of
+  the finite differences, entry for entry, and its values agree with them to 1e-9.
+* The seam step of the march, which `_solve_marching` and `_march_fsens_setup` repeated, is one member
+  (`_march_seam`), shared with the horizon map; likewise the LATCH schedule of the deferred values
+  (`_march_cap_windows`, four copies) and the terminal weights (`_terminal_weights`, which `terminal_profile` now
+  applies). The horizon map reads the operands, not the stored trajectory of the last marching solve that
+  `eval_colloc` otherwise reads.
+* **A marching solver with a transition, set up a second time** (`setup()` again, or `set_model`), crashed at its next
+  solve (a segmentation fault): the transitions' marching maps were built once, on the working DAG that a setup
+  replaces. They are rebuilt after every setup.
+* Python: `OCFESLV.n_horizon_sta/inp/eqn/fct`; `FFOCFERES` checks its operands against them.
+* **Gates:** `OCFE_ffocfe`, its marching section (37 checks: an ODE with outputs along t, a PDE with a transition, both
+  policies; the second setup), failing before -- the operation had one window's rows, and the second setup
+  crashed; `check_ffocfe.py` C.
+
 ### Python: FFModel.set_model
 
 * **`FFModel.set_model(model)`** (new in Python; the C++ call was there): replaces a model by a copy of the DECLARED

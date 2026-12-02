@@ -219,16 +219,22 @@ differentiated (FFGraph ``fdiff`` / ``bdiff``); not constructed directly.
 
   // --- FFOCFERES ---
   py::class_<mc::FFOCFERES, mc::FFOp> pyFFOCFERES(m, "FFOCFERES", R"doc(
-The collocation system of an OCFESLV as an operation of the DAG: given DAG
-variables for the collocation state coefficients (``n_colloc_sta()``), the
-collocation input coefficients (``n_colloc_inp()``) and the constants, its
-values are the collocation residuals (``n_colloc_eqn()``) followed by the
-outputs (``n_colloc_fct()``) -- the constraints and objective terms of a
-full-discretisation formulation. Its derivatives are the sparse collocation
-Jacobian, through FFGradOCFERES.
+The collocation system of an OCFESLV over its whole horizon as an operation of
+the DAG: given DAG variables for the state coefficients (``n_horizon_sta()``),
+the collocation input coefficients (``n_horizon_inp()``) and the constants, its
+values are the residuals (``n_horizon_eqn()``) followed by the outputs
+(``n_horizon_fct()``) -- the constraints and objective terms of a
+full-discretisation formulation. Its derivatives are the sparse Jacobian,
+through FFGradOCFERES.
 
-The solver is to be monolithic (``options.SOLVE.MARCHING = False`` before
-``setup()``). An output with an evaluation at a time or an integral over the
+On a monolithic solver the horizon is the collocation's own (``n_colloc_*``).
+On a MARCHING one (``options.SOLVE.MARCHING``, the default) the states and the
+residuals are the windows', stacked window after window as
+``march_trajectory()`` lays them out (``n_march_steps()`` blocks of
+``n_colloc_sta()``): each window's residuals are those the march solves, its
+start read from the previous window's states.
+
+An output with an evaluation at a time or an integral over the
 evolution direction is held in an input that setup creates (``Evt_x_L``,
 ``Intt_x_Q``): the value of such an output row is computed from the state
 coefficients, and so is its derivative -- the created input is an operand
@@ -255,14 +261,14 @@ with no effect and no derivative.
                      std::vector<mc::FFVar> const& cst, O* solver, int policy,
                      std::string const& name)
   {
-    if (sta.size() != solver->n_colloc_sta())
+    if (sta.size() != solver->n_horizon_sta())
       throw std::invalid_argument(
-          "FFOCFERES: " + std::to_string(solver->n_colloc_sta()) +
-          " collocation state variables expected, " +
+          "FFOCFERES: " + std::to_string(solver->n_horizon_sta()) +
+          " state variables expected (n_horizon_sta), " +
           std::to_string(sta.size()) + " given");
-    if (inp.size() != solver->n_colloc_inp())
+    if (inp.size() != solver->n_horizon_inp())
       throw std::invalid_argument(
-          "FFOCFERES: " + std::to_string(solver->n_colloc_inp()) +
+          "FFOCFERES: " + std::to_string(solver->n_horizon_inp()) +
           " collocation input variables expected, " +
           std::to_string(inp.size()) + " given");
     if (cst.size() != solver->var_constant().size())
@@ -285,13 +291,13 @@ The collocation residuals then the outputs, as DAG variables.
 Parameters
 ----------
 sta : list of FFVar
-    DAG variables for the collocation state coefficients (``n_colloc_sta()``).
+    DAG variables for the state coefficients (``n_horizon_sta()``).
 inp : list of FFVar
-    DAG variables for the collocation input coefficients (``n_colloc_inp()``).
+    DAG variables for the collocation input coefficients (``n_horizon_inp()``).
 cst : list of FFVar
     DAG variables for the constants, in the order of ``var_constant``.
 solver : OCFESLV
-    The solver (set up, monolithic).
+    The solver (set up; monolithic or marching).
 policy : FFOCFERES.POLICY_TYPE, optional
     COPY (default) or SHALLOW.
 name : str, optional

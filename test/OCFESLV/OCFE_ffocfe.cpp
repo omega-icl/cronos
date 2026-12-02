@@ -14,7 +14,8 @@
 //   2) DAG evaluation of FFOCFERES with SHALLOW policy;
 //   3) DAG sparse automatic differentiation of FFOCFERES with SHALLOW policy;
 //   4) DAG evaluation of FFOCFERES with COPY policy;
-//   5) DAG sparse automatic differentiation of FFOCFERES with COPY policy.
+//   5) DAG sparse automatic differentiation of FFOCFERES with COPY policy;
+//   then outputs along t and over space (monolithic), and the map of the whole horizon of a MARCHING solver.
 //
 // Derivative testing deliberately uses FFGraph::SFAD(row_ext,xp), followed by
 // FFGraph::eval() on the derivative DAG returned by SFAD.  The test does not
@@ -393,6 +394,141 @@ static bool outputs_over_space
   return ok;
 }
 
+// A MARCHING solver (2 Dec 2026): the operation is the solver's map of the whole horizon -- the windows' states and
+// residuals stacked as march_trajectory() lays them out, each window's residuals those the march solves (its start read
+// from the previous window's states, through a transition where there is one), the outputs accumulated as the march
+// accumulates them.  It was the map of ONE window (the template the march slides), whichever the last solve had left in
+// place.  Checks, under SHALLOW and COPY: the sizes; at the march's own solution the residual rows vanish and the output
+// rows are val_function(), and they equal the monolithic solver's; the forward and reverse derivatives against central
+// differences, and the dependencies against the columns the differences find.  Then the same solver set up a second
+// time (a transition's marching map was kept from the first setup: a segmentation fault at the solve).
+static bool marching_horizon
+()
+{
+  bool ok = true;
+  std::cout << "\n-- FFOCFERES on a marching solver: the map of the whole horizon --\n";
+  for( int model = 0; model < 2; ++model ){
+    auto declare = [&]( FFGraph& M, OCFESLV& oc, FFVar& p ){
+      FFPartial OpP;  FFEval OpE;  FFIntegral OpI;
+      FFVar t = M.add_var( "t" );  p = M.add_var( "p" );
+      OCFESLV::EqnOptions io( OCFESLV::EqnRole::INTERIOR, 0 ), ib( OCFESLV::EqnRole::BOUNDARY, 0 ), ii( OCFESLV::EqnRole::INITIAL, 0 );
+      int const TI = FFDom::ALL - FFDom::LB;
+      oc.add_domain( t, FFDom( 0., 1., 4, FFDom::LGR, 3 ) );  oc.set_evolution_domain( t );
+      oc.add_input( p, {} );  oc.update_ref( p, .7 );
+      if( !model ){                                  // x' = -p t x: outputs at two times, an integral over t, a function of one
+        FFVar x = M.add_var( "x" );
+        oc.add_state( x, {t} );  oc.update_ref( x, 1. );
+        oc.add_equation( OpP( x, t ) + p * t * x, {t}, {TI}, io );  oc.add_equation( x - 1., {t}, {FFDom::LB}, ii );
+        oc.add_output( OpE( x, t, 1. ) );  oc.add_output( OpE( x, t, .25 ) );
+        oc.add_output( OpI( std::vector<FFVar>{ x }, { t } )[0] );  oc.add_output( p * sqr( OpE( x, t, 1. ) ) );
+      }
+      else{                                          // u_t = .1 u_zz - p u, zero flux, a transition u(.5+) = u(.5-)/2 + p
+        FFVar z = M.add_var( "z" ), u = M.add_var( "u" );
+        int const ZI = FFDom::ALL - FFDom::LB - FFDom::UB;
+        oc.add_domain( z, FFDom( 0., 1., 2, FFDom::LGL, 4 ) );
+        oc.add_state( u, {t,z} );  oc.update_ref( u, 1. );
+        oc.add_equation( OpP( u, t ) - .1 * OpP( OpP( u, z ), z ) + p * u, {t,z}, {TI, ZI}, io );
+        oc.add_equation( OpP( u, z ), {t,z}, {TI, FFDom::LB}, ib );  oc.add_equation( OpP( u, z ), {t,z}, {TI, FFDom::UB}, ib );
+        oc.add_equation( u - 1. - .5 * cos( PI * z ), {t,z}, {FFDom::LB, FFDom::ALL}, ii );
+        oc.add_transition( { .5 * u + p }, { u }, t, .5 );
+        oc.add_output( OpI( std::vector<FFVar>{ OpE( u, t, 1. ) }, { z } )[0] );
+      }
+      oc.options.SOLVE.RES_TOL = 1e-12;  oc.options.DISPLAY_LEVEL = 0; };
+    std::string const name = model? "PDE with a transition": "ODE with outputs along t";
+    FFGraph M;  OCFESLV oc( &M );  FFVar p;  declare( M, oc, p );
+    std::vector<double> var, inp;
+    if( !oc.setup() || !oc.init( var, inp, nullptr ) || !oc.solve( var.data(), inp.data(), nullptr ).converged ){
+      std::cerr << "ERROR: marching solve, " << name << "\n";  return false; }
+    FFGraph M2;  OCFESLV mono( &M2 );  FFVar p2;  declare( M2, mono, p2 );  mono.options.SOLVE.MARCHING = false;
+    std::vector<double> var2, inp2;
+    if( !mono.setup() || !mono.init( var2, inp2, nullptr ) || !mono.solve( var2.data(), inp2.data(), nullptr ).converged ){
+      std::cerr << "ERROR: monolithic solve, " << name << "\n";  return false; }
+    size_t const ns = oc.n_horizon_sta(), ni = oc.n_horizon_inp(), ne = oc.n_horizon_eqn(), nf = oc.n_horizon_fct(), nc = ns + ni;
+    print_bool_check( name + ": the horizon is the windows stacked", oc.is_marching()
+                      && ns == oc.n_march_steps() * oc.n_colloc_sta() && ne == oc.n_march_steps() * oc.n_colloc_eqn(), ok );
+    std::vector<double> z0;
+    for( auto const& b : oc.march_trajectory() ) z0.insert( z0.end(), b.var.begin(), b.var.end() );
+    z0.insert( z0.end(), inp.begin(), inp.end() );
+    for( int policy : { (int)FFOCFERES::SHALLOW, (int)FFOCFERES::COPY } ){
+      std::string const pol = policy == FFOCFERES::COPY? " [COPY]": " [SHALLOW]";
+      FFGraph G;  std::vector<FFVar> X( ns ), U( ni ), XU;
+      for( size_t i = 0; i < ns; ++i ) XU.push_back( X[i] = G.add_var( "X" + std::to_string( i ) ) );
+      for( size_t i = 0; i < ni; ++i ) XU.push_back( U[i] = G.add_var( "U" + std::to_string( i ) ) );
+      FFOCFERES Op;
+      std::vector<FFVar> R = Op( X, U, {}, &oc, policy, "horizon" );
+      if( R.size() != ne + nf ){ print_bool_check( name + pol + ": the operation's rows", false, ok );  continue; }
+      std::vector<double> r0( ne + nf );
+      G.eval( R, r0, XU, z0 );
+      double rres = 0., rfct = 0., rmono = 0.;
+      for( size_t i = 0; i < ne; ++i ) rres = std::max( rres, std::fabs( r0[i] ) );
+      for( size_t i = 0; i < nf; ++i ){ rfct = std::max( rfct, std::fabs( r0[ne+i] - oc.val_function()[i] ) );
+                                         rmono = std::max( rmono, std::fabs( r0[ne+i] - mono.val_function()[i] ) ); }
+      print_check( name + pol + ": residual rows at the march's solution", rres, 1e-10, ok );
+      print_check( name + pol + ": output rows there = val_function()", rfct, 1e-12, ok );
+      print_check( name + pol + ": ... = the monolithic solver's outputs", rmono, 1e-9, ok );
+      // the derivatives at a point off the solution, against central differences
+      std::vector<double> z1( z0 );
+      for( size_t j = 0; j < ns; ++j ) z1[j] += .03 * std::sin( 1. + 2.3 * j );
+      std::vector<double> FD( ( ne + nf ) * nc, 0. ), rp( ne + nf ), rm( ne + nf );
+      double const h = 1e-6;
+      for( size_t j = 0; j < nc; ++j ){
+        std::vector<double> zp( z1 ), zm( z1 );  zp[j] += h;  zm[j] -= h;
+        G.eval( R, rp, XU, zp );  G.eval( R, rm, XU, zm );
+        for( size_t i = 0; i < ne + nf; ++i ) FD[ i * nc + j ] = ( rp[i] - rm[i] ) / ( 2. * h );
+      }
+      auto dense = [&]( std::vector<unsigned> const& ir, std::vector<unsigned> const& jc, std::vector<FFVar> const& d ){
+        std::vector<double> dv( d.size(), 0. ), J( ( ne + nf ) * nc, 0. );
+        if( !d.empty() ) G.eval( d, dv, XU, z1 );
+        for( size_t k = 0; k < d.size(); ++k ) J[ size_t( ir[k] ) * nc + jc[k] ] = dv[k];
+        return J; };
+      auto err = [&]( std::vector<double> const& J, size_t r0_, size_t r1_ ){
+        double e = 0.;  for( size_t i = r0_; i < r1_; ++i ) for( size_t j = 0; j < nc; ++j )
+          e = std::max( e, std::fabs( J[ i*nc+j ] - FD[ i*nc+j ] ) / std::max( 1., std::fabs( FD[ i*nc+j ] ) ) );
+        return e; };
+      auto sF = G.SFAD( R, XU );
+      std::vector<double> const JF = dense( std::get<0>( sF ), std::get<1>( sF ), std::get<2>( sF ) );
+      auto sB = G.SBAD( R, XU );
+      std::vector<double> const JB = dense( std::get<0>( sB ), std::get<1>( sB ), std::get<2>( sB ) );
+      print_check( name + pol + ": residual rows, forward derivative vs FD", err( JF, 0, ne ), 1e-6, ok );
+      print_check( name + pol + ": output rows, forward derivative vs FD", err( JF, ne, ne + nf ), 1e-6, ok );
+      print_check( name + pol + ": all rows, reverse derivative vs FD", err( JB, 0, ne + nf ), 1e-6, ok );
+      print_bool_check( name + pol + ": sparse -- the derivative's " + std::to_string( std::get<0>( sF ).size() ) + " entries (of "
+                        + std::to_string( ( ne + nf ) * nc ) + ") are the horizon map's pattern", std::get<0>( sF ).size() == std::get<0>( sB ).size()
+                        && std::get<0>( sF ).size() == oc.n_horizon_eqn_nnz() + oc.n_horizon_fct_nnz(), ok );
+      std::vector<FFDep> xdep( nc );  for( size_t i = 0; i < nc; ++i ) xdep[i].indep( static_cast<int>( i ) );
+      std::vector<FFDep> rdep( ne + nf );
+      G.eval( R, rdep, XU, xdep );
+      size_t miss = 0;
+      for( size_t i = 0; i < ne + nf; ++i ){
+        std::set<size_t> const got = dep_cols( rdep[i] );
+        for( size_t j = 0; j < nc; ++j ) if( std::fabs( FD[ i*nc+j ] ) > 1e-9 && !got.count( j ) ) ++miss;
+      }
+      print_bool_check( name + pol + ": the dependencies hold every column the differences find", miss == 0, ok );
+    }
+  }
+  // the same solver set up a second time
+  {
+    FFGraph M;  OCFESLV oc( &M );  FFPartial OpP;  FFEval OpE;
+    FFVar t = M.add_var( "t" ), x = M.add_var( "x" ), p = M.add_var( "p" );
+    oc.add_domain( t, FFDom( 0., 1., 4, FFDom::LGR, 3 ) );  oc.set_evolution_domain( t );
+    oc.add_state( x, {t} );  oc.update_ref( x, 1. );  oc.add_input( p, {} );  oc.update_ref( p, .7 );
+    oc.add_equation( OpP( x, t ) + p * x, {t}, {FFDom::ALL - FFDom::LB}, OCFESLV::EqnOptions( OCFESLV::EqnRole::INTERIOR, 0 ) );
+    oc.add_equation( x - 1., {t}, {FFDom::LB}, OCFESLV::EqnOptions( OCFESLV::EqnRole::INITIAL, 0 ) );
+    oc.add_transition( { 2. * x }, { x }, t, .5 );
+    oc.add_output( OpE( x, t, 1. ) );
+    oc.options.DISPLAY_LEVEL = 0;
+    double f[2] = { 0., 0. };
+    for( int run = 0; run < 2; ++run ){
+      std::vector<double> var, inp;
+      if( !oc.setup() || !oc.init( var, inp, nullptr ) || !oc.solve( var.data(), inp.data(), nullptr ).converged ) break;
+      f[run] = oc.val_function()[0];
+    }
+    print_check( "a marching solver with a transition set up twice: x(1) ~ 2 e^-.7",  std::fabs( f[0] - 2. * std::exp( -.7 ) ), 1e-3, ok );
+    print_check( "... the same both times", f[0]? std::fabs( f[1] - f[0] ): 1., 0., ok );
+  }
+  return ok;
+}
+
 int main()
 {
   bool ok = true;
@@ -594,6 +730,7 @@ int main()
 
   ok &= outputs_along_t();
   ok &= outputs_over_space();
+  ok &= marching_horizon();
 
   std::cout << "\nExternal collocation operation checks: "
             << ( ok? "PASS": "FAIL" ) << "\n";

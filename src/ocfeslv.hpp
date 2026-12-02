@@ -1375,7 +1375,7 @@ public:
   void _on_controls_changed
     ()
     override
-    { _reducedDepValid = false;  if( _issetup ) _uid_stamp(); }
+    { _reducedDepValid = false;  _horizon = t_Horizon();  if( _issetup ) _uid_stamp(); }   // a control is not re-sampled by the march
 
 protected:
   //! @brief Stamps of the content of the solver, for the DAG operations that hold a copy of it (mc::FFHOME, see
@@ -1917,6 +1917,56 @@ public:
   bool deriv
     ( double* gradeqn, double* gradfct, double const* var, double const* inp, double const* cst );
 
+  //! @brief THE MAP OF THE WHOLE HORIZON, which the DAG operation FFOCFERES embeds: [states, inputs] -> [residuals,
+  //! outputs].  On a MONOLITHIC solver it is the collocation's own -- n_colloc_*, eval(), deriv().  On a MARCHING one
+  //! (is_marching()) the states and the residuals are the windows', stacked window after window (march_trajectory()'s
+  //! layout: n_march_steps() blocks of n_colloc_sta() states, of n_colloc_eqn() residuals).  Window k's residuals are
+  //! those the march solves: its continuity rows read the terminals of window k-1's states through the march's own seam
+  //! (_march_seam: the IC inputs, the continuity override, the transitions); the outputs are accumulated as the march
+  //! accumulates them, its deferred values written from the states (the created inputs have no effect, as on a
+  //! monolithic solver).  At the marching solution the residuals vanish and the outputs are val_function()'s.  The inputs
+  //! are the collocated input vector, as solve() takes it: those the march re-samples from their reference at every window
+  //! are not read from it.  The derivative is sparse, block lower-bidiagonal on the states -- window k's own pattern, and
+  //! its continuity rows on window k-1's states through the terminal weights (and a transition's linearisation) --, the
+  //! outputs on every window they read, directly or through a deferred value; no column for the constants, as deriv().
+  size_t n_horizon_sta
+    ()
+    const
+    { return is_marching()? n_march_steps() * n_colloc_sta(): n_colloc_sta(); }
+  size_t n_horizon_eqn
+    ()
+    const
+    { return is_marching()? n_march_steps() * n_colloc_eqn(): n_colloc_eqn(); }
+  size_t n_horizon_inp
+    ()
+    const
+    { return n_colloc_inp(); }
+  size_t n_horizon_fct
+    ()
+    const
+    { return n_colloc_fct(); }
+  //! @brief Nonzeros of the horizon map's derivative, residual rows and output rows (deriv_horizon( nnz, colnz ))
+  size_t n_horizon_eqn_nnz
+    ()
+    const;
+  size_t n_horizon_fct_nnz
+    ()
+    const;
+  //! @brief The horizon map at ( @p var, @p inp, @p cst ): residuals @p eqn (n_horizon_eqn()), outputs @p fct
+  bool eval_horizon
+    ( double* eqn, double* fct, double const* var, double const* inp, double const* cst );
+  //! @brief ... its dependencies
+  template <typename CST>
+  bool eval_horizon
+    ( FFDep* eqn, FFDep* fct, FFDep const* var, FFDep const* inp, CST const* cst );
+  //! @brief The sparse pattern of its derivative: rows [residuals, outputs], columns [states, inputs] (as deriv( nnz,
+  //! colnz )); @p colnz null: the counts only
+  bool deriv_horizon
+    ( size_t* nnz, size_t** colnz );
+  //! @brief The derivative's values, row after row in the order of deriv_horizon( nnz, colnz )
+  bool deriv_horizon
+    ( double* gradeqn, double* gradfct, double const* var, double const* inp, double const* cst );
+
   //! @brief The deferred values on the collocated states: for each DOF of an input that holds one (its index in the
   //! collocated input vector), the states it is written from and their weights -- value = sum_k w_k var[k], the
   //! interpolation at the time of an evaluation, the quadrature of an integral over the evolution direction.  From
@@ -2173,6 +2223,13 @@ private:
   //! aggregate report (converged only if every step converged).
   SolveReport _solve_marching
     ( double* var, double const* inp, double const* cst );
+  //! @brief The seam of window @p k: with the evolution window still the previous one (k > 0), the terminals of its
+  //! solution @p var handed on -- into the IC inputs of @p pinp, into the continuity override's terminals, through the
+  //! transitions at the seam --; then the window slid to its element of the marching grid, and the inputs with a
+  //! reference (not a control, not an IC input) re-sampled there.  @p prevterm (BROADCAST_IC): the terminals of the
+  //! IC-input states, for the warm start.  The one step _solve_marching, _march_fsens_setup and eval_horizon share.
+  void _march_seam
+    ( size_t const k, double const* var, double* pinp, double const* cst, std::vector<std::vector<double>>* prevterm );
 public:
 
   //! @brief Outcome of the post-solve interface-drop verification gate.
@@ -3336,6 +3393,46 @@ protected:
     std::vector<std::vector<t_Fold>>    fold;                 //!< per output row: where the split row's entries go
   };
   mutable t_FctMap _fctMap;
+
+  //! @brief The structure of the horizon map of a marching solver (eval_horizon, deriv_horizon): what does not depend on
+  //! the point -- each window's pattern, the seam's terminal weights and override rows, the IC inputs' slots, the
+  //! deferred values' weights, where each window's outputs go, the pattern of the whole.  Built once per setup.
+  struct t_Horizon
+  {
+    typedef std::vector<std::pair<size_t,double>> t_Lin;      //!< a linear combination: (column, weight)
+    struct t_Override { size_t row;  FFVar st;  size_t node;  double cterm; };   //!< row = ... + cterm * terminal( st, node )
+    struct t_Cap { std::vector<size_t> slot;  bool accumulate;  int window;  std::vector<std::vector<t_Lin>> w; };
+    bool                                          built = false;
+    size_t                                        N = 0, nv = 0, ni = 0, neq = 0, nf = 0;
+    std::vector<std::vector<std::vector<size_t>>> patEqn, patFct;   //!< per window: its rows' columns, [var | inp]
+    std::vector<std::vector<std::pair<size_t,size_t>>> out;         //!< per window: (its output row, the horizon's row)
+    std::map<FFVar,std::vector<t_Lin>,lt_FFVar>   W;               //!< per evolving state, per profile node: terminal weights on the window's states
+    std::vector<t_Override>                       over;            //!< the continuity override rows (windows k > 0)
+    std::map<size_t,std::pair<FFVar,size_t>>     icSlot;          //!< IC input slot -> (state, profile node)
+    std::vector<t_Cap>                            caps;            //!< the deferred values: slots, kind, window, weights (per window, per DOF)
+    std::map<size_t,std::pair<size_t,size_t>>     capSlot;         //!< slot -> (cap, DOF)
+    std::vector<int>                              capWindow;       //!< the LATCH schedule (_march_cap_windows)
+    std::vector<char>                             fctsum;          //!< per output row: an integral over the evolution direction
+    std::set<size_t>                              resampled;       //!< input slots re-sampled from their reference at every window
+    std::vector<std::vector<size_t>>              pattern;         //!< the horizon map's: rows [residuals, outputs]
+    size_t                                        nnzEqn = 0, nnzFct = 0;
+  };
+  t_Horizon _horizon;
+  //! @brief Build _horizon (a marching solver); false with the reason on the error stream for what it does not take
+  bool _horizon_build();
+  //! @brief One sweep of the horizon map: values (@p eqn, @p fct) and/or derivative values (@p gradeqn, @p gradfct)
+  bool _horizon_sweep
+    ( double* eqn, double* fct, double* gradeqn, double* gradfct, double const* var, double const* inp, double const* cst );
+  //! @brief The DOF positions of input @p u in the collocated input vector, in get_input_values()'s order
+  std::vector<size_t> _input_slots
+    ( FFVar const& u ) const;
+  //! @brief The LATCH schedule of the deferred values under marching: the window each latch is written in (-1: an
+  //! accumulation) -- the first window whose upper bound reaches tau (tau^+: the window starting at tau)
+  std::vector<int> _march_cap_windows
+    () const;
+  //! @brief The terminal weights of @p state: per node of terminal_profile(), its value as weights on the window's states
+  std::vector<std::vector<std::pair<size_t,double>>> _terminal_weights
+    ( FFVar const& state ) const;
   //! @brief Whether eval() writes the deferred values from the states: a monolithic solver that has any
   bool _fct_map_active
     ()
@@ -3958,6 +4055,12 @@ OCFESLV::_reset
 
   _jacReady      = false;
   _jacClassified = false;
+
+  // the transitions' marching maps and the horizon map are built on the working DAG that setup() replaces: a second
+  // setup() of a marching solver with a transition read the first one's (2 Dec 2026: a segmentation fault at the solve)
+  _marchJumps.clear();
+  _marchJumpsReady = false;
+  _horizon = t_Horizon();
 }
 
 
@@ -7516,6 +7619,94 @@ OCFESLV::_eval_functions_captured( double const* var, double const* inp, double 
   else _valFct.clear();
 }
 
+inline void
+OCFESLV::_march_seam
+( size_t const k, double const* var, double* pinp, double const* cst, std::vector<std::vector<double>>* prevterm )
+{
+  _marchWindow = k;         // resident window: distributed-input evolution element remaps to k
+  _marchICActive = false;   // general-IC override is live only at k>0 for override-path states
+
+  // Between elements: while the evolution UB is still the previous element's terminal
+  // (before sliding the window), transfer every state's terminal into its IC input, and
+  // (for BROADCAST_IC) capture each terminal profile for the warm-start.
+  if( k > 0 ){
+    if( !_marchICRowsReady ) _build_march_ic_rows();   // provenance is ready after window 0
+    // terminal_profile() is the per-spatial-node UB profile.  It is needed for the BROADCAST_IC
+    // warm-start AND as the continuity data for every general-IC override state (one terminal per
+    // INITIAL row); compute it once when either consumer is present.
+    bool const need_prof = prevterm || !_marchICRows.empty();
+    auto prof = ( need_prof ? terminal_profile( var, pinp, cst )
+                            : std::map<FFVar,std::vector<double>,lt_FFVar>{} );
+    for( size_t j = 0; j < _marchTransfers.size(); ++j ){
+      FFVar const& st  = _marchTransfers[j].first;
+      FFVar const& inp = _marchTransfers[j].second;
+      if( !st.dag() ) continue;
+      if( inp.dag() ){                                 // canonical: data-driven ic_input write
+        if( prevterm ){ auto it = prof.find( st ); (*prevterm)[j] = ( it != prof.end() ) ? it->second : std::vector<double>{}; }
+        transfer_terminal( st, inp, var, pinp, cst );
+      }
+      else {                                           // general-IC override: capture terminal for the row swap
+        auto itr = _marchICRows.find( st );
+        if( itr != _marchICRows.end() && !itr->second.empty() ){
+          auto itp = prof.find( st );
+          auto itc = _marchICColToNode.find( st );
+          size_t const nnode = ( itc != _marchICColToNode.end() ) ? itc->second.size() : 0;
+          // The terminal profile must cover every LB-face NODE, not every override ROW.  An
+          // INITIAL equation may legitimately be imposed on a SUBSET of the face -- a moving-mesh
+          // IC on the xi-INTERIOR, with the two Dirichlet ends carrying the remaining rows -- so
+          // rows.size() < nodes.  That is fine: ic_term_for_col indexes the profile by each row's
+          // OWN column -> node, so a subset of rows still reads the right terminals.  Requiring
+          // rows == profile sent those cases to the scalar-broadcast fallback, and
+          // terminal_value(st,{}) on a DISTRIBUTED state has no coordinate to evaluate at, so it
+          // threw OCBase::Exceptions -- an abort several layers from the actual mismatch.
+          if( itp != prof.end() && nnode && itp->second.size() == nnode )
+            _marchICTerminal[st] = itp->second;      // node-indexed profile (rows may be a subset)
+          else if( itp != prof.end() && itp->second.size() == itr->second.size() )
+            _marchICTerminal[st] = itp->second;      // exact row/profile match (legacy path)
+          else {                                     // last resort: broadcast a single UB value
+            try {
+              double const term = terminal_value( st, t_Coord{}, var, pinp, cst );
+              _marchICTerminal[st].assign( itr->second.size(), term );
+            }
+            catch( ... ){
+              std::cerr << "OCFESLV::solve ** marching IC transfer: cannot form a terminal for "
+                        << st << " -- override rows=" << itr->second.size()
+                        << " LB-face nodes=" << nnode << " profile="
+                        << ( itp != prof.end() ? itp->second.size() : 0 )
+                        << "; a distributed state has no scalar terminal.\n";
+              throw;
+            }
+          }
+          _marchICActive = true;
+        }
+      }
+    }
+  }
+
+  if( k > 0 && !_apply_march_jumps( k, var, pinp, cst ) ) throw Exceptions( Exceptions::INTERNAL );   // transitions at this seam
+
+  reset_evolution_window( _marchGrid[k], _marchGrid[k+1] - _marchGrid[k] );
+
+  // Item 2 -- per-element input re-seeding: set every input that has an update_ref
+  // reference from that reference at the CURRENT window's absolute nodes (time-varying
+  // feed/BC).  IC-transfer targets are set by the transfer above and skipped; inputs
+  // without a reference keep their values.  For a spatial-only input the reference is
+  // t-independent, so this is a harmless no-op; for a t-varying feed it advances it.
+  for( auto const& kv : _classInpRefFun ){
+    FFVar const& inpvar = kv.first;
+    if( !kv.second ) continue;
+    bool is_ic = false;
+    for( auto const& pr : _marchTransfers )
+      if( pr.second.dag() && pr.second.id().second == inpvar.id().second ){ is_ic = true; break; }
+    // A REGISTERED CONTROL's DOFs are decision variables carried in the input buffer (init seeds them
+    // for every window via the same fun + interior-side correction sample_input would apply, so the
+    // base solve is byte-identical).  Re-sampling would clobber a perturbed/optimiser-set control with
+    // its own reference, hiding it from the window solve -- so skip controls here; genuine time-varying
+    // feeds/BCs (not registered) still advance to this window's absolute nodes.
+    if( !is_ic && !_is_registered_control( inpvar ) ) sample_input( inpvar, kv.second, pinp );
+  }
+}
+
 //! Mode-agnostic: operates on the setup() var[] layout; never branches on the imposition mode.
 inline OCFESLV::SolveReport
 OCFESLV::_solve_marching( double* var, double const* inp, double const* cst )
@@ -7556,18 +7747,7 @@ OCFESLV::_solve_marching( double* var, double const* inp, double const* cst )
   // window(tau) = first window whose UB >= tau (tau in (t_k,t_{k+1}] -> window k; a boundary tau at an
   // interior grid node tie-broken to the LEFT window).  ACCUM (accumulate=true): running sum over
   // windows, no schedule.  Both written POST-SOLVE (below).
-  std::vector<int> cap_window( _deferredValue.size(), -1 );
-  {
-    double const span = std::fabs( _marchGrid.back() - _marchGrid.front() );
-    double const eps  = 1e-9 * std::max( 1.0, span );
-    for( size_t li = 0; li < _deferredValue.size(); ++li )
-      if( !_deferredValue[li].accumulate )
-        for( size_t kk = 0; kk < N; ++kk )
-          if( _deferredValue[li].side == FFDom::PLUS
-              ? ( _deferredValue[li].tau < _marchGrid[kk+1] - eps || kk+2 == _marchGrid.size() )   // tau^+: the window STARTING at tau (at tf: the last)
-              : _deferredValue[li].tau <= _marchGrid[kk+1] + eps ){  // tau^-: the window ENDING at tau
-            cap_window[li] = (int)kk; break; }
-  }
+  std::vector<int> cap_window = _march_cap_windows();   // the LATCH schedule
 
   // The IC input is (re)written per element, so march on a mutable copy of inp[].
   size_t const ni = n_colloc_inp();
@@ -7599,90 +7779,12 @@ OCFESLV::_solve_marching( double* var, double const* inp, double const* cst )
   if( options.OUTPUT.MARCH_STORE ) _marchTrajectory.clear();
   size_t const nsta = n_colloc_sta();
   for( size_t k = 0; k < N; ++k ){
-    double const t0 = _marchGrid[k], t1 = _marchGrid[k+1], w = t1 - t0;
+    double const t0 = _marchGrid[k], t1 = _marchGrid[k+1];
     _marchWindow = k;         // resident window: distributed-input evolution element remaps to k
 
-    _marchICActive = false;   // general-IC override is live only at k>0 for override-path states
-
-    // Between elements: while the evolution UB is still the previous element's terminal
-    // (before sliding the window), transfer every state's terminal into its IC input, and
-    // (for BROADCAST_IC) capture each terminal profile for the warm-start.
-    if( k > 0 ){
-      if( !_marchICRowsReady ) _build_march_ic_rows();   // provenance is ready after window 0
-      // terminal_profile() is the per-spatial-node UB profile.  It is needed for the BROADCAST_IC
-      // warm-start AND as the continuity data for every general-IC override state (one terminal per
-      // INITIAL row); compute it once when either consumer is present.
-      bool const need_prof = broadcast || !_marchICRows.empty();
-      auto prof = ( need_prof ? terminal_profile( var, pinp, cst )
-                              : std::map<FFVar,std::vector<double>,lt_FFVar>{} );
-      for( size_t j = 0; j < _marchTransfers.size(); ++j ){
-        FFVar const& st  = _marchTransfers[j].first;
-        FFVar const& inp = _marchTransfers[j].second;
-        if( !st.dag() ) continue;
-        if( inp.dag() ){                                 // canonical: data-driven ic_input write
-          if( broadcast ){ auto it = prof.find( st ); prevterm[j] = ( it != prof.end() ) ? it->second : std::vector<double>{}; }
-          transfer_terminal( st, inp, var, pinp, cst );
-        }
-        else {                                           // general-IC override: capture terminal for the row swap
-          auto itr = _marchICRows.find( st );
-          if( itr != _marchICRows.end() && !itr->second.empty() ){
-            auto itp = prof.find( st );
-            auto itc = _marchICColToNode.find( st );
-            size_t const nnode = ( itc != _marchICColToNode.end() ) ? itc->second.size() : 0;
-            // The terminal profile must cover every LB-face NODE, not every override ROW.  An
-            // INITIAL equation may legitimately be imposed on a SUBSET of the face -- a moving-mesh
-            // IC on the xi-INTERIOR, with the two Dirichlet ends carrying the remaining rows -- so
-            // rows.size() < nodes.  That is fine: ic_term_for_col indexes the profile by each row's
-            // OWN column -> node, so a subset of rows still reads the right terminals.  Requiring
-            // rows == profile sent those cases to the scalar-broadcast fallback, and
-            // terminal_value(st,{}) on a DISTRIBUTED state has no coordinate to evaluate at, so it
-            // threw OCBase::Exceptions -- an abort several layers from the actual mismatch.
-            if( itp != prof.end() && nnode && itp->second.size() == nnode )
-              _marchICTerminal[st] = itp->second;      // node-indexed profile (rows may be a subset)
-            else if( itp != prof.end() && itp->second.size() == itr->second.size() )
-              _marchICTerminal[st] = itp->second;      // exact row/profile match (legacy path)
-            else {                                     // last resort: broadcast a single UB value
-              try {
-                double const term = terminal_value( st, t_Coord{}, var, pinp, cst );
-                _marchICTerminal[st].assign( itr->second.size(), term );
-              }
-              catch( ... ){
-                std::cerr << "OCFESLV::solve ** marching IC transfer: cannot form a terminal for "
-                          << st << " -- override rows=" << itr->second.size()
-                          << " LB-face nodes=" << nnode << " profile="
-                          << ( itp != prof.end() ? itp->second.size() : 0 )
-                          << "; a distributed state has no scalar terminal.\n";
-                throw;
-              }
-            }
-            _marchICActive = true;
-          }
-        }
-      }
-    }
-
-    if( k > 0 && !_apply_march_jumps( k, var, pinp, cst ) ) throw Exceptions( Exceptions::INTERNAL );   // transitions at this seam
-
-    reset_evolution_window( t0, w );
-
-    // Item 2 -- per-element input re-seeding: set every input that has an update_ref
-    // reference from that reference at the CURRENT window's absolute nodes (time-varying
-    // feed/BC).  IC-transfer targets are set by the transfer above and skipped; inputs
-    // without a reference keep their values.  For a spatial-only input the reference is
-    // t-independent, so this is a harmless no-op; for a t-varying feed it advances it.
-    for( auto const& kv : _classInpRefFun ){
-      FFVar const& inpvar = kv.first;
-      if( !kv.second ) continue;
-      bool is_ic = false;
-      for( auto const& pr : _marchTransfers )
-        if( pr.second.dag() && pr.second.id().second == inpvar.id().second ){ is_ic = true; break; }
-      // A REGISTERED CONTROL's DOFs are decision variables carried in the input buffer (init seeds them
-      // for every window via the same fun + interior-side correction sample_input would apply, so the
-      // base solve is byte-identical).  Re-sampling would clobber a perturbed/optimiser-set control with
-      // its own reference, hiding it from the window solve -- so skip controls here; genuine time-varying
-      // feeds/BCs (not registered) still advance to this window's absolute nodes.
-      if( !is_ic && !_is_registered_control( inpvar ) ) sample_input( inpvar, kv.second, pinp );
-    }
+    // the seam: the previous window's terminals handed on (IC inputs, override terminals, transitions), the window slid
+    // to [t0, t1], the referenced inputs re-sampled there
+    _march_seam( k, var, pinp, cst, broadcast? &prevterm: nullptr );
 
     if( k > 0 && broadcast )
       for( size_t j = 0; j < _marchTransfers.size(); ++j )
@@ -7932,86 +8034,16 @@ OCFESLV::_march_fsens_setup
 
   // LATCH schedule (as in _solve_marching) so captures fill correctly during the setup march; without
   // this cap[] stays 0 and deriv() would compute df/dcap at cap=0 (wrong for a nonlinear f(cap)).
-  std::vector<int> cap_window( _deferredValue.size(), -1 );
-  if( !_deferredValue.empty() && _marchGrid.size() >= 2 ){
-    double const span = std::fabs( _marchGrid.back() - _marchGrid.front() );
-    double const eps  = 1e-9 * std::max( 1.0, span );
-    for( size_t li = 0; li < _deferredValue.size(); ++li )
-      if( !_deferredValue[li].accumulate )
-        for( size_t kk = 0; kk + 1 < _marchGrid.size(); ++kk )
-          if( _deferredValue[li].side == FFDom::PLUS
-              ? ( _deferredValue[li].tau < _marchGrid[kk+1] - eps || kk+2 == _marchGrid.size() )   // tau^+: the window STARTING at tau (at tf: the last)
-              : _deferredValue[li].tau <= _marchGrid[kk+1] + eps ){  // tau^-: the window ENDING at tau
-            cap_window[li] = (int)kk; break; }
-  }
+  std::vector<int> cap_window = _march_cap_windows();   // the LATCH schedule
   _inMarch = true;
   bool all_conv = true;
   for( size_t k = 0; k < N; ++k ){
-    double const t0 = _marchGrid[k], t1 = _marchGrid[k+1], w = t1 - t0;
+    double const t0 = _marchGrid[k], t1 = _marchGrid[k+1];
     _marchWindow = k;         // resident window: distributed-input evolution element remaps to k
-    _marchICActive = false;   // general-IC override live only at k>0 override states (mirrors _solve_marching)
-    if( k > 0 ){
-      if( !_marchICRowsReady ) _build_march_ic_rows();
-      // Per-node UB profile is needed for BROADCAST_IC warm-start AND for the general-IC override
-      // continuity swap -- capture it once, exactly as _solve_marching does (terminal_value() with an
-      // empty spatial coord would throw on a DISTRIBUTED override state).
-      bool const need_prof = broadcast || !_marchICRows.empty();
-      auto prof = ( need_prof ? terminal_profile( var, pinp, cst )
-                              : std::map<FFVar,std::vector<double>,lt_FFVar>{} );
-      for( size_t j = 0; j < _marchTransfers.size(); ++j ){
-        FFVar const& st = _marchTransfers[j].first;
-        FFVar const& in = _marchTransfers[j].second;
-        if( !st.dag() ) continue;
-        if( in.dag() ){
-          if( broadcast ){ auto it = prof.find( st ); prevterm[j] = ( it != prof.end() ) ? it->second : std::vector<double>{}; }
-          transfer_terminal( st, in, var, pinp, cst );
-        }
-        else {   // general-IC override: capture this window's per-node terminal profile for the continuity swap
-          auto itr = _marchICRows.find( st );
-          if( itr != _marchICRows.end() && !itr->second.empty() ){
-            auto itp = prof.find( st );
-            auto itc = _marchICColToNode.find( st );
-            size_t const nnode = ( itc != _marchICColToNode.end() ) ? itc->second.size() : 0;
-            // The terminal profile must cover every LB-face NODE, not every override ROW.  An
-            // INITIAL equation may legitimately be imposed on a SUBSET of the face -- a moving-mesh
-            // IC on the xi-INTERIOR, with the two Dirichlet ends carrying the remaining rows -- so
-            // rows.size() < nodes.  That is fine: ic_term_for_col indexes the profile by each row's
-            // OWN column -> node, so a subset of rows still reads the right terminals.  Requiring
-            // rows == profile sent those cases to the scalar-broadcast fallback, and
-            // terminal_value(st,{}) on a DISTRIBUTED state has no coordinate to evaluate at, so it
-            // threw OCBase::Exceptions -- an abort several layers from the actual mismatch.
-            if( itp != prof.end() && nnode && itp->second.size() == nnode )
-              _marchICTerminal[st] = itp->second;      // node-indexed profile (rows may be a subset)
-            else if( itp != prof.end() && itp->second.size() == itr->second.size() )
-              _marchICTerminal[st] = itp->second;      // exact row/profile match (legacy path)
-            else {                                     // last resort: broadcast a single UB value
-              try {
-                double const term = terminal_value( st, t_Coord{}, var, pinp, cst );
-                _marchICTerminal[st].assign( itr->second.size(), term );
-              }
-              catch( ... ){
-                std::cerr << "OCFESLV::solve ** marching IC transfer: cannot form a terminal for "
-                          << st << " -- override rows=" << itr->second.size()
-                          << " LB-face nodes=" << nnode << " profile="
-                          << ( itp != prof.end() ? itp->second.size() : 0 )
-                          << "; a distributed state has no scalar terminal.\n";
-                throw;
-              }
-            }
-            _marchICActive = true;
-          }
-        }
-      }
-    }
-    if( k > 0 && !_apply_march_jumps( k, var, pinp, cst ) ) throw Exceptions( Exceptions::INTERNAL );   // transitions at this seam
-    reset_evolution_window( t0, w );
-    for( auto const& kv : _classInpRefFun ){
-      FFVar const& iv = kv.first;
-      if( !kv.second ) continue;
-      bool is_ic = false;
-      for( auto const& pr : _marchTransfers ) if( pr.second.dag() && pr.second.id().second == iv.id().second ){ is_ic = true; break; }
-      if( !is_ic && !_is_registered_control( iv ) ) sample_input( iv, kv.second, pinp );   // controls live in the buffer -- see _solve_marching
-    }
+    // the seam: the previous window's terminals handed on (IC inputs, override terminals, transitions), the window slid
+    // to [t0, t1], the referenced inputs re-sampled there
+    _march_seam( k, var, pinp, cst, broadcast? &prevterm: nullptr );
+
     if( k > 0 && broadcast )
       for( size_t j = 0; j < _marchTransfers.size(); ++j )
         if( _marchTransfers[j].first.dag() && !prevterm[j].empty() )
@@ -8083,18 +8115,7 @@ OCFESLV::_march_fsens_apply
   // Stage 1: persistent d(cap)/dp accumulator (input-array layout; only cap slots used) and the LATCH
   // schedule window(tau), recomputed exactly as _solve_marching does.
   std::vector<double> dcap_acc( ni, 0. );
-  std::vector<int>    cap_window( _deferredValue.size(), -1 );
-  if( !_deferredValue.empty() && _marchGrid.size() >= 2 ){
-    double const span = std::fabs( _marchGrid.back() - _marchGrid.front() );
-    double const eps  = 1e-9 * std::max( 1.0, span );
-    for( size_t li = 0; li < _deferredValue.size(); ++li )
-      if( !_deferredValue[li].accumulate )
-        for( size_t kk = 0; kk + 1 < _marchGrid.size(); ++kk )
-          if( _deferredValue[li].side == FFDom::PLUS
-              ? ( _deferredValue[li].tau < _marchGrid[kk+1] - eps || kk+2 == _marchGrid.size() )   // tau^+: the window STARTING at tau (at tf: the last)
-              : _deferredValue[li].tau <= _marchGrid[kk+1] + eps ){  // tau^-: the window ENDING at tau
-            cap_window[li] = (int)kk; break; }
-  }
+  std::vector<int>    cap_window = _march_cap_windows();   // the LATCH schedule
   for( size_t k = 0; k < _fsBlocks.size(); ++k ){
     FSensBlock const& B = _fsBlocks[k];
     // block seed: element-0 control direction, with canonical IC-inputs overwritten by terminal(s_{k-1}).
@@ -8246,18 +8267,7 @@ OCFESLV::_march_asens_apply
   g.assign( ni, 0. );
   // the capture -> window schedule, computed EXACTLY as _solve_marching / _march_fsens_apply do: the first window
   // whose upper bound reaches tau (UB-inclusive, LB-exclusive)
-  std::vector<int> cap_window( _deferredValue.size(), -1 );
-  if( !_deferredValue.empty() && _marchGrid.size() >= 2 ){
-    double const span = std::fabs( _marchGrid.back() - _marchGrid.front() );
-    double const eps  = 1e-9 * std::max( 1.0, span );
-    for( size_t li = 0; li < _deferredValue.size(); ++li )
-      if( !_deferredValue[li].accumulate )
-        for( size_t kk = 0; kk + 1 < _marchGrid.size(); ++kk )
-          if( _deferredValue[li].side == FFDom::PLUS
-              ? ( _deferredValue[li].tau < _marchGrid[kk+1] - eps || kk+2 == _marchGrid.size() )   // tau^+: the window STARTING at tau (at tf: the last)
-              : _deferredValue[li].tau <= _marchGrid[kk+1] + eps ){  // tau^-: the window ENDING at tau
-            cap_window[li] = (int)kk; break; }
-  }
+  std::vector<int> cap_window = _march_cap_windows();   // the LATCH schedule
   if( _fsBlocks.empty() || w.size() < nf ) return false;
 
   // Evolution-integral rows accumulate over all windows; else only the last window writes
@@ -11368,6 +11378,514 @@ OCFESLV::deriv
 }
 
 
+inline std::vector<size_t>
+OCFESLV::_input_slots
+( FFVar const& u )
+const
+{
+  std::vector<double> buf( _nCollInp, 0. );
+  size_t const n = get_input_values( u, buf.data() ).size();
+  std::vector<double> mark( n );
+  for( size_t i = 0; i < n; ++i ) mark[i] = double( i + 1 );
+  std::vector<size_t> slot( n, npos );
+  if( !n || !set_input_values( u, mark, buf.data() ) ) return std::vector<size_t>();
+  for( size_t s = 0; s < buf.size(); ++s )
+    if( buf[s] >= 1. && buf[s] <= double( n ) ) slot[ size_t( buf[s] ) - 1 ] = s;
+  for( size_t const s : slot ) if( s == npos ) return std::vector<size_t>();
+  return slot;
+}
+
+inline std::vector<int>
+OCFESLV::_march_cap_windows
+()
+const
+{
+  std::vector<int> cap_window( _deferredValue.size(), -1 );
+  if( _deferredValue.empty() || _marchGrid.size() < 2 ) return cap_window;
+  double const span = std::fabs( _marchGrid.back() - _marchGrid.front() );
+  double const eps  = 1e-9 * std::max( 1.0, span );
+  for( size_t li = 0; li < _deferredValue.size(); ++li )
+    if( !_deferredValue[li].accumulate )
+      for( size_t kk = 0; kk + 1 < _marchGrid.size(); ++kk )
+        if( _deferredValue[li].side == FFDom::PLUS
+            ? ( _deferredValue[li].tau < _marchGrid[kk+1] - eps || kk+2 == _marchGrid.size() )   // tau^+: the window STARTING at tau (at tf: the last)
+            : _deferredValue[li].tau <= _marchGrid[kk+1] + eps ){  // tau^-: the window ENDING at tau
+          cap_window[li] = (int)kk; break; }
+  return cap_window;
+}
+
+inline bool
+OCFESLV::_horizon_build
+()
+{
+  if( !_ensure_deriv_cache() ) return false;
+  if( _horizon.built ) return true;
+  auto fail = [&]( std::string const& why ){
+    std::cerr << "OCFESLV ** the horizon map of a marching solver (FFOCFERES): " << why << std::endl;
+    return false; };
+  t_Horizon H;
+  H.N = n_march_steps();  H.nv = n_colloc_sta();  H.ni = n_colloc_inp();  H.neq = n_colloc_eqn();  H.nf = n_colloc_fct();
+  if( !H.N || _marchGrid.size() != H.N + 1 ) return fail( "no marching grid" );
+  size_t const N = H.N, nv = H.nv, ni = H.ni, neq = H.neq, nf = H.nf;
+
+  // the march's state, restored on every exit: the window it leaves, the override, the evolution window's position
+  bool   const sIn = _inMarch;  size_t const sWin = _marchWindow;  bool const sAct = _marchICActive;
+  auto   const sTerm = _marchICTerminal;
+  FFDom const& ed = _mDom.at( _evolution_dom_var );
+  double const sLo = ed.lo_dom, sW = ed.up_dom - ed.lo_dom;
+  // the states read are the operands: not the stored trajectory of the last marching solve (eval_colloc's routing)
+  bool   const sRoute = _lastSolveMarched;  _lastSolveMarched = false;
+  struct t_Restore { std::function<void()> f; ~t_Restore(){ f(); } } const restore{ [&](){
+    _inMarch = sIn;  _marchWindow = sWin;  _marchICActive = sAct;  _marchICTerminal = sTerm;  _lastSolveMarched = sRoute;
+    reset_evolution_window( sLo, sW ); } };
+
+  // the transitions' maps, the override rows (their provenance needs one evaluation)
+  if( !_marchJumpsReady && !_build_march_jumps() ) return fail( "a transition cannot be marched" );
+  _inMarch = true;
+  if( !_marchICRowsReady ){
+    std::vector<double> r( neq, 0. ), v( nv, 0. ), u( ni, 0. ), c( _vCst.size(), 0. );
+    reset_evolution_window( _marchGrid[0], _marchGrid[1] - _marchGrid[0] );  _marchWindow = 0;
+    if( !eval( r.data(), nullptr, v.data(), ni? u.data(): nullptr, c.empty()? nullptr: c.data() ) ) return fail( "the window does not evaluate" );
+    _build_march_ic_rows();
+  }
+
+  // each window's pattern: the setup's, a distributed input over t remapped to the window's element (deriv())
+  H.patEqn.assign( N, std::vector<std::vector<size_t>>( neq ) );
+  H.patFct.assign( N, std::vector<std::vector<size_t>>( nf ) );
+  for( size_t k = 0; k < N; ++k ){
+    _marchWindow = k;
+    std::vector<size_t> ne( neq, 0 ), nfz( nf, 0 );
+    if( !deriv( nullptr, nullptr, ne.data(), nullptr, nullptr, nullptr, nfz.data(), nullptr, nullptr, nullptr, nullptr ) ) return fail( "no derivative pattern" );
+    std::vector<size_t*> ce( neq, nullptr ), cf( nf, nullptr );
+    for( size_t i = 0; i < neq; ++i ){ H.patEqn[k][i].resize( ne[i] );  ce[i] = H.patEqn[k][i].data(); }
+    for( size_t i = 0; i < nf;  ++i ){ H.patFct[k][i].resize( nfz[i] ); cf[i] = H.patFct[k][i].data(); }
+    if( !deriv( nullptr, nullptr, ne.data(), ce.data(), nullptr, nullptr, nfz.data(), cf.data(), nullptr, nullptr, nullptr ) ) return fail( "no derivative pattern" );
+  }
+
+  H.fctsum.assign( nf, 0 );
+  for( auto const& f : _mFct ){ bool const ei = _fct_is_evolution_integral( f.var );  for( size_t r = f.row0; r < f.row0 + f.nrow && r < nf; ++r ) H.fctsum[r] = ei? 1: 0; }
+  // the inputs the march re-samples from their reference at every window (not a control, not an IC input): not operands
+  for( auto const& kv : _classInpRefFun ){
+    if( !kv.second ) continue;
+    bool is_ic = false;  for( auto const& pr : _marchTransfers ) if( pr.second.dag() && pr.second.id().second == kv.first.id().second ) is_ic = true;
+    if( is_ic || _is_registered_control( kv.first ) ) continue;
+    for( size_t const s : _input_slots( kv.first ) ) H.resampled.insert( s );
+  }
+
+  // where each window's outputs go: an integral over the evolution direction in every window, a field over it in its own
+  // rows, any other output from the LAST window that captures it -- as _solve_marching accumulates val_function()
+  H.out.assign( N, std::vector<std::pair<size_t,size_t>>() );
+  std::vector<int> writer( nf, -1 );
+  for( size_t k = 0; k < N; ++k )
+    for( auto const& f : _mFct ){
+      bool const summed = f.row0 < nf && H.fctsum[ f.row0 ];
+      if( !summed && _output_over_evolution( f ) ){
+        std::vector<size_t> const rows = _window_output_rows( f, k );
+        for( size_t i = 0; i < rows.size() && f.row0 + i < nf; ++i )
+          if( rows[i] != npos && f.row0 + rows[i] < nf ) H.out[k].emplace_back( f.row0 + i, f.row0 + rows[i] );
+        continue;
+      }
+      bool const capture = summed || _march_point_capture( f, _marchGrid[k], _marchGrid[k+1] );
+      for( size_t r = f.row0; r < f.row0 + f.nrow && r < nf; ++r ){
+        if( summed ) H.out[k].emplace_back( r, r );
+        else if( capture ) writer[r] = (int)k;
+      }
+    }
+  for( size_t r = 0; r < nf; ++r ) if( writer[r] >= 0 ) H.out[ writer[r] ].emplace_back( r, r );
+
+  // the seam: the terminal weights, the override rows, the IC inputs' slots (on the state's own grid, as the march's
+  // transitions require)
+  for( auto const& [st, dom] : _mVar ){ (void)dom;  auto w = _terminal_weights( st );  if( !w.empty() ) H.W[st] = std::move( w ); }
+  if( !_marchICRows.empty() ){
+    t_JacAssembly A;
+    if( !_assemble_pattern( A ) ) return fail( "no assembly pattern" );
+    for( auto const& [st, rows] : _marchICRows ){
+      auto itW = H.W.find( st );
+      if( itW == H.W.end() ) return fail( "the continuity of " + st.name() + " has no terminal" );
+      auto itc = _marchICColToNode.find( st );
+      size_t stride = 0;  std::vector<double> wtr;
+      bool const trace = _march_ic_lb_trace( st, stride, wtr ) && wtr.size() > 1;
+      double sw = 0.;  for( double const q : wtr ) sw += q;
+      for( auto const& rr : rows ){
+        if( rr.row >= neq ) continue;
+        long const col = _ic_col_for_row( A, st, rr );
+        if( col < 0 ) continue;
+        size_t node = 0;                                   // as _residual_core reads the terminal: its node, else the first
+        if( itc != _marchICColToNode.end() ){ auto itk = itc->second.find( (size_t)col );  if( itk != itc->second.end() ) node = itk->second; }
+        if( node >= itW->second.size() ) node = 0;
+        bool inside = true;
+        if( trace ) for( size_t j = 0; j < wtr.size(); ++j ) if( (size_t)col + j * stride >= nv ) inside = false;
+        H.over.push_back( { rr.row, st, node, ( trace && inside && sw != 0. )? -sw: -1. } );
+      }
+    }
+  }
+  for( auto const& [st, ic] : _marchTransfers ){
+    if( !st.dag() || !ic.dag() ) continue;
+    auto itW = H.W.find( st );
+    std::vector<size_t> const slot = _input_slots( ic );
+    if( itW == H.W.end() || slot.size() != itW->second.size() )
+      return fail( "the IC input " + ic.name() + " of " + st.name() + " is not on the state's own grid" );
+    for( size_t n = 0; n < slot.size(); ++n ) H.icSlot[ slot[n] ] = { st, n };
+  }
+  for( auto const& M : _marchJumps ) for( auto const& u : M.inp ) for( size_t const s : _input_slots( u ) )
+    if( H.icSlot.count( s ) ) return fail( "a transition reads the IC input " + u.name() );
+
+  // the deferred values: their slots and their weights on each window's states (an interpolation, a quadrature)
+  H.capWindow = _march_cap_windows();
+  for( size_t li = 0; li < _deferredValue.size(); ++li ){
+    t_DeferredValue const& C = _deferredValue[li];
+    if( !C.input.dag() || !C.source.dag() ) continue;
+    t_Horizon::t_Cap cap;  cap.slot = _input_slots( C.input );  cap.accumulate = C.accumulate;  cap.window = H.capWindow[li];
+    if( cap.slot.empty() ) return fail( "the deferred value " + C.input.name() + " has no slots" );
+    cap.w.assign( N, std::vector<t_Horizon::t_Lin>() );
+    std::vector<double> ls( nv, 0. );
+    for( size_t k = 0; k < N; ++k ){
+      if( !C.accumulate && cap.window != (int)k ) continue;
+      _marchWindow = k;  reset_evolution_window( _marchGrid[k], _marchGrid[k+1] - _marchGrid[k] );
+      cap.w[k].assign( cap.slot.size(), t_Horizon::t_Lin() );
+      for( size_t j = 0; j < cap.slot.size(); ++j ){
+        std::vector<double> lam( cap.slot.size(), 0. );  lam[j] = 1.;
+        std::fill( ls.begin(), ls.end(), 0. );
+        if( C.accumulate ) _fill_capture_sens_adjoint( std::map<FFVar,std::vector<double>,lt_FFVar>{ { C.source, lam } }, ls.data() );
+        else               _fill_capture_sens_adjoint_latch( C.source, C.tau, lam, ls.data(), C.side );
+        for( size_t c = 0; c < nv; ++c ) if( ls[c] != 0. ) cap.w[k][j].emplace_back( c, ls[c] );
+      }
+    }
+    for( size_t j = 0; j < cap.slot.size(); ++j ) H.capSlot[ cap.slot[j] ] = { H.caps.size(), j };
+    H.caps.push_back( std::move( cap ) );
+  }
+
+  // the pattern of the whole: each window's entries carried to the horizon's columns ([ states of every window | inputs ])
+  // by the same rules as the values (_horizon_sweep): an IC input through the terminal of the previous window (and the
+  // transition at the seam), a deferred value through its weights, an input re-sampled from its reference by nothing
+  auto resampled = [&]( size_t const s ){ return H.resampled.count( s ) > 0; };
+  auto jumps_at = [&]( size_t const k ){
+    std::vector<t_MarchJump const*> J;
+    if( k ) for( auto const& M : _marchJumps ) if( std::fabs( M.tau - _marchGrid[k] ) <= 64.*DBL_EPSILON*std::max( 1., std::fabs( _marchGrid[k] ) ) ) J.push_back( &M );
+    return J; };
+  // the columns of the terminal handed on at seam k for ( st, node )
+  auto term_cols = [&]( size_t const k, FFVar const& st, size_t const node, std::set<size_t>& cols ){
+    for( auto const* M : jumps_at( k ) )
+      for( auto const& x : M->xs ) if( x.id() == st.id() ){
+        for( auto const& e : M->evo ){ auto it = H.W.find( e );  if( it != H.W.end() && node < it->second.size() ) for( auto const& cw : it->second[node] ) cols.insert( (k-1)*nv + cw.first ); }
+        for( auto const& u : M->inp ) for( size_t const s : _input_slots( u ) ) if( !resampled( s ) ) cols.insert( N*nv + s );
+        return; }
+    auto it = H.W.find( st );
+    if( it != H.W.end() && node < it->second.size() ) for( auto const& cw : it->second[node] ) cols.insert( (k-1)*nv + cw.first ); };
+  auto entry_cols = [&]( size_t const k, size_t const c, bool const after_fill, std::set<size_t>& cols ){
+    if( c < nv ){ cols.insert( k*nv + c );  return; }
+    size_t const s = c - nv;
+    if( s >= ni ) return;
+    auto itI = H.icSlot.find( s );
+    if( itI != H.icSlot.end() ){ if( k ) term_cols( k, itI->second.first, itI->second.second, cols );  else cols.insert( N*nv + s );  return; }
+    auto itC = H.capSlot.find( s );
+    if( itC != H.capSlot.end() ){
+      auto const& cap = H.caps[ itC->second.first ];
+      for( size_t kk = 0; kk < N; ++kk ){
+        if( kk > k || ( kk == k && !after_fill ) || cap.w[kk].empty() ) continue;
+        for( auto const& cw : cap.w[kk][ itC->second.second ] ) cols.insert( kk*nv + cw.first );
+      }
+      return;
+    }
+    if( !resampled( s ) ) cols.insert( N*nv + s ); };
+  H.pattern.assign( N*neq + nf, std::vector<size_t>() );
+  std::vector<std::set<size_t>> fcols( nf );
+  for( size_t k = 0; k < N; ++k ){
+    std::map<size_t,t_Horizon::t_Override const*> ov;
+    if( k ) for( auto const& o : H.over ) ov[ o.row ] = &o;
+    for( size_t i = 0; i < neq; ++i ){
+      std::set<size_t> cols;
+      for( size_t const c : H.patEqn[k][i] ) entry_cols( k, c, false, cols );
+      auto ito = ov.find( i );
+      if( ito != ov.end() ) term_cols( k, ito->second->st, ito->second->node, cols );
+      H.pattern[ k*neq + i ].assign( cols.begin(), cols.end() );
+      H.nnzEqn += cols.size();
+    }
+    for( auto const& [r, g] : H.out[k] ) for( size_t const c : H.patFct[k][r] ) entry_cols( k, c, true, fcols[g] );
+  }
+  for( size_t g = 0; g < nf; ++g ){ H.pattern[ N*neq + g ].assign( fcols[g].begin(), fcols[g].end() );  H.nnzFct += fcols[g].size(); }
+  H.built = true;
+  _horizon = std::move( H );
+  return true;
+}
+
+inline bool
+OCFESLV::_horizon_sweep
+( double* eqn, double* fct, double* gradeqn, double* gradfct, double const* var, double const* inp, double const* cst )
+{
+  if( !_horizon_build() ) return false;
+  t_Horizon const& H = _horizon;
+  size_t const N = H.N, nv = H.nv, ni = H.ni, neq = H.neq, nf = H.nf;
+  bool const grad = gradeqn || gradfct;
+  FixedInputScope fixed_scope_( _fixedInputDepth );  std::vector<double> fixed_buf_;  inp = _with_fixed_inputs( inp, fixed_buf_ );   // fix_input, as eval()
+
+  bool   const sIn = _inMarch;  size_t const sWin = _marchWindow;  bool const sAct = _marchICActive;
+  auto   const sTerm = _marchICTerminal;
+  FFDom const& ed = _mDom.at( _evolution_dom_var );
+  double const sLo = ed.lo_dom, sW = ed.up_dom - ed.lo_dom;
+  // the states read are the operands: not the stored trajectory of the last marching solve (eval_colloc's routing)
+  bool   const sRoute = _lastSolveMarched;  _lastSolveMarched = false;
+  struct t_Restore { std::function<void()> f; ~t_Restore(){ f(); } } const restore{ [&](){
+    _inMarch = sIn;  _marchWindow = sWin;  _marchICActive = sAct;  _marchICTerminal = sTerm;  _lastSolveMarched = sRoute;
+    reset_evolution_window( sLo, sW ); } };
+
+  // the inputs as the march carries them, the deferred values written from the states (from zero)
+  std::vector<double> pinp( ni, 0. );
+  if( ni && inp ) std::copy( inp, inp + ni, pinp.begin() );
+  for( auto const& cap : H.caps ) for( size_t const s : cap.slot ) pinp[s] = 0.;
+  std::vector<double> fctacc( nf, 0. ), fctblk( nf, 0. ), eqndum( neq, 0. );
+
+  // derivative bookkeeping: the slots re-sampled from a reference, the linearisation of the transitions at the seam
+  std::set<size_t> const& resampled = H.resampled;
+  std::vector<std::map<size_t,double>> accF( grad? nf: 0 );   // output rows: column -> value, over the windows
+  std::vector<double> rowacc;  std::vector<size_t> touched;
+  if( grad ) rowacc.assign( N*nv + ni, 0. );
+  // the terminal handed on at seam k for (st, node): its linearisation on window k-1's states and on the inputs
+  std::map<std::pair<long,size_t>,std::vector<std::vector<double>>> jumpC, jumpD;   // (jump, node) -> -J^-1 Jx, -J^-1 Jp
+  auto term_lin = [&]( size_t const k, FFVar const& st, size_t const node, double const scale, auto&& add ){
+    for( size_t mj = 0; mj < _marchJumps.size(); ++mj ){
+      auto const& M = _marchJumps[mj];
+      if( std::fabs( M.tau - _marchGrid[k] ) > 64.*DBL_EPSILON*std::max( 1., std::fabs( _marchGrid[k] ) ) ) continue;
+      for( size_t i = 0; i < M.xs.size(); ++i ){
+        if( M.xs[i].id() != st.id() ) continue;
+        size_t const nd = M.at_n.size() > node? node: 0;
+        auto const& C = jumpC.at( { (long)mj, nd } );  auto const& D = jumpD.at( { (long)mj, nd } );
+        for( size_t e = 0; e < M.evo.size(); ++e ){
+          auto it = H.W.find( M.evo[e] );
+          if( it == H.W.end() || C[i][e] == 0. ) continue;
+          auto const& wl = it->second.size() > node? it->second[node]: it->second[0];
+          for( auto const& [c, w] : wl ) add( (k-1)*nv + c, scale * C[i][e] * w );
+        }
+        for( size_t q = 0; q < M.inp.size(); ++q ) for( size_t const s : _input_slots( M.inp[q] ) )
+          if( !resampled.count( s ) && D[i][q] != 0. ) add( N*nv + s, scale * D[i][q] );
+        return;
+      }
+    }
+    auto it = H.W.find( st );
+    if( it == H.W.end() || node >= it->second.size() ) return;
+    for( auto const& [c, w] : it->second[node] ) add( (k-1)*nv + c, scale * w ); };
+  // a window entry (column c of window k, value g) carried to the horizon's columns
+  auto carry = [&]( size_t const k, size_t const c, double const g, bool const after_fill, auto&& add ){
+    if( g == 0. ) return;
+    if( c < nv ){ add( k*nv + c, g );  return; }
+    size_t const s = c - nv;
+    if( s >= ni ) return;
+    auto itI = H.icSlot.find( s );
+    if( itI != H.icSlot.end() ){ if( k ) term_lin( k, itI->second.first, itI->second.second, g, add );  else add( N*nv + s, g );  return; }
+    auto itC = H.capSlot.find( s );
+    if( itC != H.capSlot.end() ){
+      auto const& cap = H.caps[ itC->second.first ];
+      for( size_t kk = 0; kk < N; ++kk ){
+        if( kk > k || ( kk == k && !after_fill ) || cap.w[kk].empty() ) continue;
+        for( auto const& [cc, w] : cap.w[kk][ itC->second.second ] ) add( kk*nv + cc, g * w );
+      }
+      return;
+    }
+    if( !resampled.count( s ) ) add( N*nv + s, g ); };
+  auto add_row = [&]( size_t const col, double const v ){ if( rowacc[col] == 0. ) touched.push_back( col );  rowacc[col] += v; };
+
+  _inMarch = true;
+  double* ge = gradeqn;
+  for( size_t k = 0; k < N; ++k ){
+    double const* vk = var + k*nv;
+    // the seam: from window k-1's states -- the march's own step
+    _march_seam( k, k? var + (k-1)*nv: nullptr, ni? pinp.data(): nullptr, cst, nullptr );
+    bool const ovr = _marchICActive && !_marchICRows.empty();
+    if( grad ){
+      jumpC.clear();  jumpD.clear();
+      for( size_t mj = 0; mj < _marchJumps.size() && k; ++mj ){
+        auto const& M = _marchJumps[mj];
+        if( std::fabs( M.tau - _marchGrid[k] ) > 64.*DBL_EPSILON*std::max( 1., std::fabs( _marchGrid[k] ) ) || M.at_n.empty() ) continue;
+        size_t const m = M.xs.size(), ne = M.evo.size(), nq = M.inp.size();
+        for( size_t j = 0; j < M.at_n.size(); ++j ){
+          std::vector<double> a( m*m ), ax( m*ne ), ap( m*nq );
+          _dag->eval( m*m,  M.J.get(),  a.data(),  M.vars.size(), M.vars.data(), M.at_n[j].data() );
+          _dag->eval( m*ne, M.Jx.get(), ax.data(), M.vars.size(), M.vars.data(), M.at_n[j].data() );
+          if( nq ) _dag->eval( m*nq, M.Jp.get(), ap.data(), M.vars.size(), M.vars.data(), M.at_n[j].data() );
+          std::vector<std::vector<double>> C( m, std::vector<double>( ne, 0. ) ), D( m, std::vector<double>( nq, 0. ) );
+          for( size_t e = 0; e < ne; ++e ){
+            std::vector<double> b( m );  for( size_t i = 0; i < m; ++i ) b[i] = -ax[i*ne+e];
+            if( !_small_solve( a, b, m ) ) return false;
+            for( size_t i = 0; i < m; ++i ) C[i][e] = b[i];
+          }
+          for( size_t q = 0; q < nq; ++q ){
+            std::vector<double> b( m );  for( size_t i = 0; i < m; ++i ) b[i] = -ap[i*nq+q];
+            if( !_small_solve( a, b, m ) ) return false;
+            for( size_t i = 0; i < m; ++i ) D[i][q] = b[i];
+          }
+          jumpC[ { (long)mj, j } ] = std::move( C );  jumpD[ { (long)mj, j } ] = std::move( D );
+        }
+      }
+    }
+    // the window's residuals as the march solves them (the continuity override), and their derivative
+    t_JacAssembly A;
+    if( grad ){
+      if( !_assemble_core( vk, ni? pinp.data(): nullptr, cst, A, false, ovr, nullptr ) ) return false;
+      if( eqn ) for( size_t i = 0; i < neq; ++i ) eqn[ k*neq + i ] = A.r( i );
+      std::map<size_t,t_Horizon::t_Override const*> ov;
+      if( ovr ) for( auto const& o : H.over ) ov[ o.row ] = &o;
+      size_t off = 0;
+      for( size_t i = 0; i < neq; ++i ){
+        auto const& pat = H.patEqn[k][i];
+        for( size_t idx = 0; idx < pat.size(); ++idx ) carry( k, pat[idx], A.grad[ off + idx ], false, add_row );
+        off += A.rownnz[i];
+        auto ito = ov.find( i );
+        if( ito != ov.end() ) term_lin( k, ito->second->st, ito->second->node, ito->second->cterm, add_row );
+        if( gradeqn ){ for( size_t const c : H.pattern[ k*neq + i ] ) *ge++ = rowacc[c]; }
+        for( size_t const c : touched ) rowacc[c] = 0.;
+        touched.clear();
+      }
+    }
+    else if( eqn ){
+      if( !_residual_core( vk, ni? pinp.data(): nullptr, cst, eqn + k*neq, A, ovr ) ) return false;
+    }
+    // the deferred values written from this window, then its outputs (as _solve_marching)
+    _fill_captures( vk, ni? pinp.data(): nullptr, cst, (int)k, H.capWindow );
+    if( nf && ( fct || gradfct ) ){
+      if( !eval( eqndum.data(), fctblk.data(), vk, ni? pinp.data(): nullptr, cst ) ) return false;
+      for( auto const& [r, g] : H.out[k] ){
+        if( H.fctsum[r] && r == g ) fctacc[g] += fctblk[r];
+        else fctacc[g] = fctblk[r];
+      }
+      if( gradfct ){
+        std::vector<size_t> nnzf( nf, 0 );
+        std::vector<std::vector<double>> gf( nf );  std::vector<double*> gfp( nf, nullptr );
+        for( size_t r = 0; r < nf; ++r ){ gf[r].assign( H.patFct[k][r].size(), 0. );  gfp[r] = gf[r].data(); }
+        if( !deriv( nullptr, nullptr, nullptr, nullptr, nullptr, gfp.data(), nullptr, nullptr, vk, ni? pinp.data(): nullptr, cst ) ) return false;
+        for( auto const& [r, g] : H.out[k] ){
+          bool const summed = H.fctsum[r] && r == g;
+          if( !summed ) accF[g].clear();                   // the last writer's
+          auto& acc = accF[g];
+          for( size_t idx = 0; idx < H.patFct[k][r].size(); ++idx )
+            carry( k, H.patFct[k][r][idx], gf[r][idx], true, [&]( size_t const col, double const v ){ acc[col] += v; } );
+        }
+      }
+    }
+  }
+  if( fct ) std::copy( fctacc.begin(), fctacc.end(), fct );
+  if( gradfct ){
+    double* gf = gradfct;
+    for( size_t g = 0; g < nf; ++g )
+      for( size_t const c : H.pattern[ N*neq + g ] ){ auto it = accF[g].find( c );  *gf++ = it == accF[g].end()? 0.: it->second; }
+  }
+  return true;
+}
+
+inline size_t
+OCFESLV::n_horizon_eqn_nnz
+()
+const
+{
+  if( !is_marching() ) return n_colloc_eqn_nnz();
+  auto* me = const_cast<OCFESLV*>( this );
+  return me->_horizon_build()? _horizon.nnzEqn: 0;
+}
+
+inline size_t
+OCFESLV::n_horizon_fct_nnz
+()
+const
+{
+  if( !is_marching() ) return n_colloc_fct_nnz();
+  auto* me = const_cast<OCFESLV*>( this );
+  return me->_horizon_build()? _horizon.nnzFct: 0;
+}
+
+inline bool
+OCFESLV::eval_horizon
+( double* eqn, double* fct, double const* var, double const* inp, double const* cst )
+{
+  if( !_issetup ) return false;
+  if( !is_marching() ) return eval( eqn, fct, var, inp, cst );
+  try{ return _horizon_sweep( eqn, fct, nullptr, nullptr, var, inp, cst ); }
+  catch(...){ return false; }
+}
+
+template <typename CST>
+inline bool
+OCFESLV::eval_horizon
+( FFDep* eqn, FFDep* fct, FFDep const* var, FFDep const* inp, CST const* cst )
+{
+  if( !_issetup ) return false;
+  if( !is_marching() ) return eval( eqn, fct, var, inp, cst );
+  if( !_horizon_build() ) return false;
+  // the dependencies of the pattern: each row on its columns -- a window's own entries as the window's dependencies say
+  // (eval in FFDep, the window positioned), the seam and the deferred values linearly, a transition nonlinearly
+  t_Horizon const& H = _horizon;
+  size_t const N = H.N, nv = H.nv, ni = H.ni, neq = H.neq, nf = H.nf;
+  bool   const sIn = _inMarch;  size_t const sWin = _marchWindow;
+  FFDom const& ed = _mDom.at( _evolution_dom_var );
+  double const sLo = ed.lo_dom, sW = ed.up_dom - ed.lo_dom;
+  bool   const sRoute = _lastSolveMarched;  _lastSolveMarched = false;
+  struct t_Restore { std::function<void()> f; ~t_Restore(){ f(); } } const restore{ [&](){
+    _inMarch = sIn;  _marchWindow = sWin;  _lastSolveMarched = sRoute;  reset_evolution_window( sLo, sW ); } };
+  auto jumping = [&]( size_t const k, FFVar const& st ){
+    if( k ) for( auto const& M : _marchJumps )
+      if( std::fabs( M.tau - _marchGrid[k] ) <= 64.*DBL_EPSILON*std::max( 1., std::fabs( _marchGrid[k] ) ) )
+        for( auto const& x : M.xs ) if( x.id() == st.id() ) return &M;
+    return (t_MarchJump const*)nullptr; };
+  auto term_dep = [&]( size_t const k, FFVar const& st, size_t const node ){
+    FFDep d;
+    if( auto const* M = jumping( k, st ) ){
+      for( auto const& e : M->evo ){ auto it = H.W.find( e );  if( it != H.W.end() && node < it->second.size() ) for( auto const& cw : it->second[node] ) d = d + var[ (k-1)*nv + cw.first ]; }
+      for( auto const& u : M->inp ) for( size_t const s : _input_slots( u ) ) d = d + inp[s];
+      return FFDep::copy( d, FFDep::N );
+    }
+    auto it = H.W.find( st );
+    if( it != H.W.end() && node < it->second.size() ) for( auto const& cw : it->second[node] ) d = d + var[ (k-1)*nv + cw.first ];
+    return d; };
+  std::set<size_t> const& resampled = H.resampled;
+  _inMarch = true;
+  std::vector<FFDep> pinp( ni ), feq( neq ), ffc( nf );
+  std::vector<FFDep> fout( nf );
+  for( size_t k = 0; k < N; ++k ){
+    _marchWindow = k;  reset_evolution_window( _marchGrid[k], _marchGrid[k+1] - _marchGrid[k] );
+    for( size_t s = 0; s < ni; ++s ){
+      if( H.icSlot.count( s ) ){ pinp[s] = k? term_dep( k, H.icSlot.at( s ).first, H.icSlot.at( s ).second ): inp[s];  continue; }
+      auto itC = H.capSlot.find( s );
+      if( itC != H.capSlot.end() ){
+        FFDep d;  auto const& cap = H.caps[ itC->second.first ];
+        for( size_t kk = 0; kk <= k; ++kk ) if( !cap.w[kk].empty() ) for( auto const& cw : cap.w[kk][ itC->second.second ] ) d = d + var[ kk*nv + cw.first ];
+        pinp[s] = d;  continue; }
+      pinp[s] = resampled.count( s )? FFDep(): inp[s];
+    }
+    if( !eval( feq.data(), ffc.data(), var + k*nv, ni? pinp.data(): nullptr, cst ) ) return false;
+    for( size_t i = 0; i < neq; ++i ) eqn[ k*neq + i ] = feq[i];
+    if( k ) for( auto const& o : H.over ){
+      FFDep d;
+      for( size_t const c : H.patEqn[k][o.row] ) if( c < nv ) d = d + var[ k*nv + c ];
+      eqn[ k*neq + o.row ] = d + term_dep( k, o.st, o.node );
+    }
+    for( auto const& [r, g] : H.out[k] ) fout[g] = ( H.fctsum[r] && r == g )? fout[g] + ffc[r]: ffc[r];
+  }
+  for( size_t g = 0; g < nf; ++g ) fct[g] = fout[g];
+  return true;
+}
+
+inline bool
+OCFESLV::deriv_horizon
+( size_t* nnz, size_t** colnz )
+{
+  if( !_issetup ) return false;
+  if( !is_marching() ) return deriv( nnz, colnz );
+  if( !_horizon_build() ) return false;
+  for( size_t r = 0; r < _horizon.pattern.size(); ++r ){
+    if( nnz ) nnz[r] = _horizon.pattern[r].size();
+    if( colnz && colnz[r] ) std::copy( _horizon.pattern[r].begin(), _horizon.pattern[r].end(), colnz[r] );
+  }
+  return true;
+}
+
+inline bool
+OCFESLV::deriv_horizon
+( double* gradeqn, double* gradfct, double const* var, double const* inp, double const* cst )
+{
+  if( !_issetup ) return false;
+  if( !is_marching() ) return deriv( gradeqn, gradfct, var, inp, cst );
+  try{ return _horizon_sweep( nullptr, nullptr, gradeqn, gradfct, var, inp, cst ); }
+  catch(...){ return false; }
+}
+
 inline size_t
 OCFESLV::n_evolution_elem
 ()
@@ -11908,64 +12426,82 @@ const
   return eval_colloc<double>( state, spatial_pt, var, inp, cst );
 }
 
+inline std::vector<std::vector<std::pair<size_t,double>>>
+OCFESLV::_terminal_weights
+( FFVar const& state )
+const
+{
+  std::vector<std::vector<std::pair<size_t,double>>> out;
+  if( !_evolution_dom_set || !_evolution_dom_var.dag() ) return out;
+  auto const evo_id = _evolution_dom_var.id();
+  auto const itv = _mVar.find( state );
+  if( itv == _mVar.end() ) return out;
+  auto const& var_dom = itv->second;
+  bool on_evo = false;
+  for( auto const& v : var_dom ) if( v.id() == evo_id ){ on_evo = true; break; }
+  if( !on_evo ) return out;
+
+  // Each spatial NODE of each spatial ELEMENT reads ITS OWN element's terminal (2026-10-06, WORKPLAN 1.2/1.3): the
+  // Lagrange extrapolation to the window's UB of that element's DOFs, exactly the map terminal_profile_adjoint()
+  // transposes.  Formerly each node was evaluated at its COORDINATE, so at a spatial element boundary both copies
+  // read one element's value: harmless under IC_STRONG/IC_TRACE (the copies are equal), but under IC_WEAK the
+  // other element's own terminal was ignored -- marching then differed from monolithic's causal continuity
+  // (each copy pinned to its own element) and its adjoint, the transpose of a per-element map, was wrong.
+  std::vector<double> w_evo;
+  auto ievo = _mDom.find( _evolution_dom_var );
+  if( ievo == _mDom.end() || !ievo->second.w_eval_lagrange( w_evo, 1.0, 0 ) ) return out;
+  size_t const D = var_dom.size();
+  std::vector<size_t> nnode( D, 0 ), nStride( D, 0 );
+  size_t evoDim = D;
+  { size_t st = 1, d = 0;
+    for( auto const& v : var_dom ){
+      size_t const nn = _mDom.at( v ).n_node;  nnode[d] = nn;  nStride[d] = st;  st *= nn;
+      if( v.id() == evo_id ) evoDim = d;
+      ++d; } }
+  if( evoDim == D ) return out;
+  std::vector<FFVar> sVar; std::vector<size_t> sPos, sElem, sNode;
+  { size_t d = 0;
+    for( auto const& v : var_dom ){
+      if( v.id() != evo_id ){ FFDom const& dd = _mDom.at( v ); sVar.push_back( v ); sPos.push_back( d ); sElem.push_back( dd.n_elem ); sNode.push_back( dd.n_node ); }
+      ++d; } }
+  size_t total = 1;
+  for( size_t k = 0; k < sVar.size(); ++k ) total *= sElem[k] * sNode[k];
+  out.reserve( total );
+  size_t const nme = std::min( w_evo.size(), nnode[evoDim] );
+  for( size_t lin = 0; lin < total; ++lin ){
+    std::map<FFVar,size_t,lt_FFVar> ndx_el;
+    // the LAST evolution element: the resident window when marching (collapsed: element 0), the final element on
+    // the full domain (a monolithic caller, e.g. OCFE_marching's read of the terminal)
+    ndx_el[ _evolution_dom_var ] = ievo->second.n_elem? ievo->second.n_elem - 1: 0;
+    size_t rem = lin, node_base = 0;
+    for( size_t k = 0; k < sVar.size(); ++k ){
+      size_t const ng = sElem[k] * sNode[k];
+      size_t const g  = rem % ng;  rem /= ng;
+      ndx_el[ sVar[k] ] = g / sNode[k];
+      node_base += ( g % sNode[k] ) * nStride[ sPos[k] ];
+    }
+    size_t const inc = pos_state( state, ndx_el );
+    std::vector<std::pair<size_t,double>> wl;  wl.reserve( nme );
+    for( size_t m = 0; m < nme; ++m ) wl.emplace_back( inc + node_base + m * nStride[evoDim], w_evo[m] );
+    out.push_back( std::move( wl ) );
+  }
+  return out;
+}
+
 inline std::map<FFVar,std::vector<double>,lt_FFVar>
 OCFESLV::terminal_profile
 ( double const* var, double const* inp, double const* cst )
 const
 {
+  (void)inp;  (void)cst;
   std::map<FFVar,std::vector<double>,lt_FFVar> out;
   if( !_evolution_dom_set || !_evolution_dom_var.dag() ) return out;
-  auto const evo_id = _evolution_dom_var.id();
-
   for( auto const& [state, var_dom] : _mVar ){
-    bool on_evo = false;
-    for( auto const& v : var_dom ) if( v.id() == evo_id ){ on_evo = true; break; }
-    if( !on_evo ) continue;
-
-    // Each spatial NODE of each spatial ELEMENT reads ITS OWN element's terminal (2026-10-06, WORKPLAN 1.2/1.3): the
-    // Lagrange extrapolation to the window's UB of that element's DOFs, exactly the map terminal_profile_adjoint()
-    // transposes.  Formerly each node was evaluated at its COORDINATE, so at a spatial element boundary both copies
-    // read one element's value: harmless under IC_STRONG/IC_TRACE (the copies are equal), but under IC_WEAK the
-    // other element's own terminal was ignored -- marching then differed from monolithic's causal continuity
-    // (each copy pinned to its own element) and its adjoint, the transpose of a per-element map, was wrong.
-    std::vector<double> w_evo;
-    auto ievo = _mDom.find( _evolution_dom_var );
-    if( ievo == _mDom.end() || !ievo->second.w_eval_lagrange( w_evo, 1.0, 0 ) ) continue;
-    size_t const D = var_dom.size();
-    std::vector<size_t> nnode( D, 0 ), nStride( D, 0 );
-    size_t evoDim = D;
-    { size_t st = 1, d = 0;
-      for( auto const& v : var_dom ){
-        size_t const nn = _mDom.at( v ).n_node;  nnode[d] = nn;  nStride[d] = st;  st *= nn;
-        if( v.id() == evo_id ) evoDim = d;
-        ++d; } }
-    if( evoDim == D ) continue;
-    std::vector<FFVar> sVar; std::vector<size_t> sPos, sElem, sNode;
-    { size_t d = 0;
-      for( auto const& v : var_dom ){
-        if( v.id() != evo_id ){ FFDom const& dd = _mDom.at( v ); sVar.push_back( v ); sPos.push_back( d ); sElem.push_back( dd.n_elem ); sNode.push_back( dd.n_node ); }
-        ++d; } }
-    size_t total = 1;
-    for( size_t k = 0; k < sVar.size(); ++k ) total *= sElem[k] * sNode[k];
-    std::vector<double> vals;  vals.reserve( total );
-    size_t const nme = std::min( w_evo.size(), nnode[evoDim] );
-    for( size_t lin = 0; lin < total; ++lin ){
-      std::map<FFVar,size_t,lt_FFVar> ndx_el;
-      // the LAST evolution element: the resident window when marching (collapsed: element 0), the final element on
-      // the full domain (a monolithic caller, e.g. OCFE_marching's read of the terminal)
-      ndx_el[ _evolution_dom_var ] = ievo->second.n_elem? ievo->second.n_elem - 1: 0;
-      size_t rem = lin, node_base = 0;
-      for( size_t k = 0; k < sVar.size(); ++k ){
-        size_t const ng = sElem[k] * sNode[k];
-        size_t const g  = rem % ng;  rem /= ng;
-        ndx_el[ sVar[k] ] = g / sNode[k];
-        node_base += ( g % sNode[k] ) * nStride[ sPos[k] ];
-      }
-      size_t const inc = pos_state( state, ndx_el );
-      double v = 0.;
-      for( size_t m = 0; m < nme; ++m ) v += w_evo[m] * var[ inc + node_base + m * nStride[evoDim] ];
-      vals.push_back( v );
-    }
+    (void)var_dom;
+    auto const W = _terminal_weights( state );
+    if( W.empty() ) continue;
+    std::vector<double> vals;  vals.reserve( W.size() );
+    for( auto const& wl : W ){ double v = 0.;  for( auto const& [c, w] : wl ) v += w * var[c];  vals.push_back( v ); }
     out[ state ] = std::move( vals );
   }
   return out;

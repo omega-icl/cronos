@@ -141,6 +141,18 @@ protected:
       return op;
     }
 
+  //! @brief Refuse operands that are not the solver's map of the whole horizon (n_horizon_sta, n_horizon_inp, the
+  //! constants): the operation would read past them, or read one window of a marching solver's
+  static void _check_operands
+    ( char const* op, size_t const nSta, size_t const nInp, size_t const nCst, FFVar const* pCst, OCFESLV const* oc )
+    {
+      if( !oc ) throw std::invalid_argument( std::string( op ) + " ** no solver\n" );
+      if( nSta != oc->n_horizon_sta() || nInp != oc->n_horizon_inp() || ( pCst && nCst != oc->var_constant().size() ) )
+        throw std::invalid_argument( std::string( op ) + " ** " + std::to_string( oc->n_horizon_sta() ) + " states (n_horizon_sta), "
+          + std::to_string( oc->n_horizon_inp() ) + " inputs (n_horizon_inp) and " + std::to_string( oc->var_constant().size() )
+          + " constants expected; " + std::to_string( nSta ) + ", " + std::to_string( nInp ) + " and " + std::to_string( nCst ) + " given\n" );
+    }
+
   //! @brief Take the home of @p parent and its name: for the operation that differentiates it
   void _join_named
     ( FFBaseOCFE const& parent )
@@ -250,11 +262,14 @@ public:
 //! mc::FFOCFERES is a C++ class for defining IPDAE collocation
 //! evaluation as external DAG operation in MC++.
 //!
-//! The operation is the map [states, inputs] -> [residuals, outputs] of a MONOLITHIC solver (OCFESLV::eval), and its
-//! derivative is that map's (OCFESLV::deriv( nnz, colnz ) and its values).  An output's reduction along the evolution
-//! direction -- an evaluation at a time, an integral over it -- is held in an input that setup creates; the value
-//! of an output row comes from the STATES (that input is written from them), and so does its derivative: the
-//! created input is an operand with no effect and no derivative.
+//! The operation is the solver's map of the whole horizon, [states, inputs] -> [residuals, outputs]
+//! (OCFESLV::eval_horizon), and its derivative is that map's, sparse (OCFESLV::deriv_horizon( nnz, colnz ) and its
+//! values).  On a monolithic solver it is the collocation's own (OCFESLV::eval, deriv); on a MARCHING one, the windows
+//! stacked -- n_horizon_sta() = n_march_steps() x n_colloc_sta() states, as march_trajectory() lays them out -- each
+//! window's residuals those the march solves, its start read from the previous window's states.  An output's
+//! reduction along the evolution direction -- an evaluation at a time, an integral over it -- is held in an input that
+//! setup creates; the value of an output row comes from the STATES (that input is written from them), and so does its
+//! derivative: the created input is an operand with no effect and no derivative.
 ////////////////////////////////////////////////////////////////////////
 class FFOCFERES
 : public FFBaseOCFE
@@ -271,10 +286,10 @@ protected:
       _nCst       = nCst;
       _nStaColl   = nStaColl;
       _nInpColl   = nInpColl;
-      _nEqnColl   = _ptrObj->n_colloc_eqn();
-      _nFctColl   = _ptrObj->n_colloc_fct();
-      _nnzEqnColl = _ptrObj->n_colloc_eqn_nnz();
-      _nnzFctColl = _ptrObj->n_colloc_fct_nnz();
+      _nEqnColl   = _ptrObj->n_horizon_eqn();
+      _nFctColl   = _ptrObj->n_horizon_fct();
+      _nnzEqnColl = _ptrObj->n_horizon_eqn_nnz();
+      _nnzFctColl = _ptrObj->n_horizon_fct_nnz();
       owndata = false;
       size_t const nDep = _nEqnColl + _nFctColl;
       return insert_external_operation( *this, nDep,
@@ -295,10 +310,11 @@ protected:
     {
 #ifdef CRONOS__FFOCFE_CHECK
       assert( pOCFESLV
-           && nStaColl == pOCFESLV->n_colloc_sta() 
-           && nInpColl == pOCFESLV->n_colloc_inp() 
+           && nStaColl == pOCFESLV->n_horizon_sta()
+           && nInpColl == pOCFESLV->n_horizon_inp()
            && ( !pCst || nCst == pOCFESLV->var_constant().size() ) );
 #endif
+      _check_operands( "FFOCFERES", nStaColl, nInpColl, nCst, pCst, pOCFESLV );
       FFBase* dag = t_Home::_dag_of( nStaColl, pStaColl );
       if( !dag ) dag = t_Home::_dag_of( nInpColl, pInpColl );
       if( !dag && pCst ) dag = t_Home::_dag_of( nCst, pCst );
@@ -494,10 +510,10 @@ protected:
       _nCst       = nCst;
       _nStaColl   = nStaColl;
       _nInpColl   = nInpColl;
-      _nEqnColl   = _ptrObj->n_colloc_eqn();
-      _nFctColl   = _ptrObj->n_colloc_fct();
-      _nnzEqnColl = _ptrObj->n_colloc_eqn_nnz();
-      _nnzFctColl = _ptrObj->n_colloc_fct_nnz();
+      _nEqnColl   = _ptrObj->n_horizon_eqn();
+      _nFctColl   = _ptrObj->n_horizon_fct();
+      _nnzEqnColl = _ptrObj->n_horizon_eqn_nnz();
+      _nnzFctColl = _ptrObj->n_horizon_fct_nnz();
       owndata = false;
       size_t const nDep = _nnzEqnColl + _nnzFctColl;
       return insert_external_operation( *this, nDep,
@@ -518,10 +534,11 @@ protected:
     {
 #ifdef CRONOS__FFOCFE_CHECK
       assert( pOCFESLV
-           && nStaColl == pOCFESLV->n_colloc_sta() 
-           && nInpColl == pOCFESLV->n_colloc_inp() 
+           && nStaColl == pOCFESLV->n_horizon_sta()
+           && nInpColl == pOCFESLV->n_horizon_inp()
            && ( !pCst || nCst == pOCFESLV->var_constant().size() ) );
 #endif
+      _check_operands( "FFGradOCFERES", nStaColl, nInpColl, nCst, pCst, pOCFESLV );
       FFBase* dag = t_Home::_dag_of( nStaColl, pStaColl );
       if( !dag ) dag = t_Home::_dag_of( nInpColl, pInpColl );
       if( !dag && pCst ) dag = t_Home::_dag_of( nCst, pCst );
@@ -713,8 +730,8 @@ const
 #endif
 
   std::vector<double> vCst( _nCst, 0. );
-  if( !_ptrObj->eval( vRes, vRes+_nEqnColl, vVar, vVar+_nStaColl,
-                      _nCst ? vCst.data() : nullptr ) )
+  if( !_ptrObj->eval_horizon( vRes, vRes+_nEqnColl, vVar, vVar+_nStaColl,
+                              _nCst ? vCst.data() : nullptr ) )
     throw std::runtime_error( "FFOCFERES::eval FFDep ** Failure\n" );
 }
 
@@ -774,7 +791,7 @@ const
   assert( _ptrObj && nRes == _nEqnColl+_nFctColl && nVar == _nStaColl+_nInpColl+_nCst );
 #endif
 
-  if( !_ptrObj->eval( vRes, vRes+_nEqnColl, vVar, vVar+_nStaColl, vVar+_nStaColl+_nInpColl ) )
+  if( !_ptrObj->eval_horizon( vRes, vRes+_nEqnColl, vVar, vVar+_nStaColl, vVar+_nStaColl+_nInpColl ) )
     throw std::runtime_error( "FFOCFERES::eval double ** Failure\n" );
 }
 
@@ -812,7 +829,7 @@ const
   if( !dependent ) return;
 
   std::vector<size_t> nnz( nRes, 0 );
-  if( !_ptrObj->deriv( nnz.data(), nullptr ) )
+  if( !_ptrObj->deriv_horizon( nnz.data(), nullptr ) )
     throw std::runtime_error( "FFOCFERES::eval FADType<double> ** Failure retrieving sparsity counts\n" );
 
   std::vector< std::vector<size_t> > col_store( nRes );
@@ -821,12 +838,12 @@ const
     col_store[irow].resize( nnz[irow] );
     col_ptr[irow] = col_store[irow].empty()? nullptr: col_store[irow].data();
   }
-  if( !_ptrObj->deriv( nnz.data(), col_ptr.data() ) )
+  if( !_ptrObj->deriv_horizon( nnz.data(), col_ptr.data() ) )
     throw std::runtime_error( "FFOCFERES::eval FADType<double> ** Failure retrieving sparsity columns\n" );
 
   std::vector<double> gradEqn( _nnzEqnColl, 0. );
   std::vector<double> gradFct( _nnzFctColl, 0. );
-  if( !_ptrObj->deriv( gradEqn.empty()? nullptr: gradEqn.data(),
+  if( !_ptrObj->deriv_horizon( gradEqn.empty()? nullptr: gradEqn.data(),
                        gradFct.empty()? nullptr: gradFct.data(),
                        vVarVal.data(),
                        _nInpColl? vVarVal.data()+_nStaColl: nullptr,
@@ -883,7 +900,7 @@ const
   eval( nRes, vResVal.data(), nVar, vVarVal.data(), nullptr );
 
   std::vector<size_t> nnz( nRes, 0 );
-  if( !_ptrObj->deriv( nnz.data(), nullptr ) )
+  if( !_ptrObj->deriv_horizon( nnz.data(), nullptr ) )
     throw std::runtime_error( "FFOCFERES::eval BADType<double> ** Failure retrieving sparsity counts\n" );
 
   std::vector< std::vector<size_t> > col_store( nRes );
@@ -892,12 +909,12 @@ const
     col_store[irow].resize( nnz[irow] );
     col_ptr[irow] = col_store[irow].empty()? nullptr: col_store[irow].data();
   }
-  if( !_ptrObj->deriv( nnz.data(), col_ptr.data() ) )
+  if( !_ptrObj->deriv_horizon( nnz.data(), col_ptr.data() ) )
     throw std::runtime_error( "FFOCFERES::eval BADType<double> ** Failure retrieving sparsity columns\n" );
 
   std::vector<double> gradEqn( _nnzEqnColl, 0. );
   std::vector<double> gradFct( _nnzFctColl, 0. );
-  if( !_ptrObj->deriv( gradEqn.empty()? nullptr: gradEqn.data(),
+  if( !_ptrObj->deriv_horizon( gradEqn.empty()? nullptr: gradEqn.data(),
                        gradFct.empty()? nullptr: gradFct.data(),
                        vVarVal.data(),
                        _nInpColl? vVarVal.data()+_nStaColl: nullptr,
@@ -944,7 +961,7 @@ const
                                                 _nCst,     vVarVal.data()+_nStaColl+_nInpColl );
 
   std::vector<size_t> nnz( nRes, 0 );
-  if( !_ptrObj->deriv( nnz.data(), nullptr ) )
+  if( !_ptrObj->deriv_horizon( nnz.data(), nullptr ) )
     throw std::runtime_error( "FFOCFERES::eval FADType<FFVar> ** Failure retrieving sparsity counts\n" );
 
   std::vector< std::vector<size_t> > col_store( nRes );
@@ -953,7 +970,7 @@ const
     col_store[irow].resize( nnz[irow] );
     col_ptr[irow] = col_store[irow].empty()? nullptr: col_store[irow].data();
   }
-  if( !_ptrObj->deriv( nnz.data(), col_ptr.data() ) )
+  if( !_ptrObj->deriv_horizon( nnz.data(), col_ptr.data() ) )
     throw std::runtime_error( "FFOCFERES::eval FADType<FFVar> ** Failure retrieving sparsity columns\n" );
 
   // the Jacobian operation shares the home of this one: the same solver in the DAG, the same options
@@ -1045,13 +1062,13 @@ const
   // FFGraph sparse external differentiation expects this method to size the
   // per-output derivative arrays.  OCFESLV::deriv(nnz,colnz) only fills user-
   // allocated column arrays, so allocate missing row storage here.
-  if( !_ptrObj->deriv( nnz, nullptr ) )
+  if( !_ptrObj->deriv_horizon( nnz, nullptr ) )
     throw std::runtime_error( "FFOCFERES::deriv ** Failure retrieving sparsity counts\n" );
 
   if( colnz ){
     for( size_t irow=0; irow<_nEqnColl+_nFctColl; ++irow )
       if( !colnz[irow] ) colnz[irow] = new size_t[nnz[irow]];
-    if( !_ptrObj->deriv( nnz, colnz ) )
+    if( !_ptrObj->deriv_horizon( nnz, colnz ) )
       throw std::runtime_error( "FFOCFERES::deriv ** Failure retrieving sparsity columns\n" );
   }
 
@@ -1182,7 +1199,7 @@ const
   assert( _ptrObj && nRes == _nnzEqnColl+ _nnzFctColl && nVar == _nStaColl+_nInpColl+_nCst );
 #endif
 
-  if( !_ptrObj->deriv( vRes, vRes+_nnzEqnColl, vVar, vVar+_nStaColl, vVar+_nStaColl+_nInpColl ) )
+  if( !_ptrObj->deriv_horizon( vRes, vRes+_nnzEqnColl, vVar, vVar+_nStaColl, vVar+_nStaColl+_nInpColl ) )
     throw std::runtime_error( "FFGradOCFERES::eval double ** Failure\n" );
 }
 

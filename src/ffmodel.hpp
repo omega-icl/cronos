@@ -145,10 +145,12 @@ public:
 
 protected:
 public:
-  //! @brief Replace this model by a copy of @p src's DECLARED model, before any transformation: constants and
-  //! values, domains, inputs with their declared collocation and continuity, states, equations, outputs, the
-  //! evolution domain and the classification references.  Nothing derived is copied -- reduction, classification
-  //! and the working DAG are reset, because none of them is part of the model as declared.
+  //! @brief Replace this model by a copy of @p src's DECLARED model, before any transformation: every declaration
+  //! (the list is _usr_remap()'s -- constants and values, domains, inputs with their fixed values, declared
+  //! collocation and continuity, states, equations with their options, outputs with their sides, transitions, maps,
+  //! moving meshes, the evolution domain, the references and bounds) and the inputs registered as controls.  Nothing
+  //! derived is copied -- reduction, classification, the working DAG, and what @p src's setup wrote for its moving
+  //! meshes are not part of the model as declared.  Options are not copied either.
   //! @p src's declared roots are imported into THIS model's user DAG, so the two models are independent
   //! afterwards; set() the user DAG first.
   //! @return false if no user DAG has been set here, or if the import fails
@@ -1214,6 +1216,8 @@ protected:
       _vCstValUsr.clear();
       _mDomUsr.clear();
       _mInpUsr.clear();
+      _mInpFixUsr.clear();
+      _mInpDiscUsr.clear();
       _mInpContUsr.clear();
       _mVarUsr.clear();
       _mEqnUsr.clear();
@@ -1239,6 +1243,17 @@ protected:
       _dagUsr = nullptr;
     }
   };
+
+  //! @brief The declarations @p in with every variable they hold -- constants, domains, inputs, fixed inputs, input
+  //! collocation and continuity, states, equations (with EqnOptions::defines, each equation's options a copy of its
+  //! own), outputs, transitions, maps, moving meshes, the evolution direction, references and bounds -- replaced by
+  //! @p f( variable ), called in that order and for a numeric FFVar too.  The ONE list of what the declarations hold:
+  //! set_model() goes through it twice, to collect the variables to import and then to rebind them.  A reference
+  //! function keeps reading the coordinates it was given: it is called with the domains of @p in for those of the
+  //! result.  The user-DAG pointer is copied as is.
+  template <typename F>
+  static UsrData _usr_remap
+    ( UsrData const& in, F const& f );
 
   //! @brief Private working DAG created by setup(); null before setup() and after its release.
   //! Never the user DAG.
@@ -11742,6 +11757,83 @@ FFModel::_copy_usr_to_local
   return true;
 }
 
+template <typename F>
+inline FFModel::UsrData
+FFModel::_usr_remap
+( UsrData const& in, F const& f )
+{
+  auto vec = [&]( std::vector<FFVar> const& v ){ std::vector<FFVar> o;  o.reserve( v.size() );  for( auto const& x : v ) o.push_back( f( x ) );  return o; };
+  auto set = [&]( std::set<FFVar,lt_FFVar> const& v ){ std::set<FFVar,lt_FFVar> o;  for( auto const& x : v ) o.insert( f( x ) );  return o; };
+  auto keys = [&]( auto const& m ){ std::decay_t<decltype( m )> o;  for( auto const& [k, val] : m ) o.emplace( f( k ), val );  return o; };
+  auto vars = [&]( t_Var const& m ){ t_Var o;  for( auto const& [k, dom] : m ) o.emplace( f( k ), set( dom ) );  return o; };
+  auto nest = [&]( auto const& m ){ std::decay_t<decltype( m )> o;  for( auto const& [k, inner] : m ) o.emplace( f( k ), keys( inner ) );  return o; };
+
+  UsrData out;
+  out._dagUsr = in._dagUsr;
+  // registration order, as everywhere else: constants, domains, states, inputs, equations, outputs; then the rest
+  out._vCstUsr    = vec( in._vCstUsr );
+  out._vCstValUsr = in._vCstValUsr;
+  out._mDomUsr    = keys( in._mDomUsr );
+  out._mVarUsr    = vars( in._mVarUsr );
+  out._mInpUsr    = vars( in._mInpUsr );
+  out._mInpFixUsr  = keys( in._mInpFixUsr );
+  out._mInpDiscUsr = nest( in._mInpDiscUsr );
+  out._mInpContUsr = nest( in._mInpContUsr );
+  out._mEqnUsr.reserve( in._mEqnUsr.size() );
+  for( auto const& eqn : in._mEqnUsr ){
+    std::shared_ptr<EqnOptions> opt = eqn.opt? eqn.opt->clone(): nullptr;   // a copy of its own: setup re-resolves roles in it
+    if( opt ) opt->defines = f( eqn.opt->defines );
+    out._mEqnUsr.push_back( { f( eqn.var ), keys( eqn.dom ), opt } );
+  }
+  out._mFctUsr.reserve( in._mFctUsr.size() );
+  for( auto const& fct : in._mFctUsr ){
+    t_Fct o;
+    o.var   = f( fct.var );   o.kind = fct.kind;
+    o.point = keys( fct.point );   o.side = keys( fct.side );   o.grid = keys( fct.grid );
+    o.row0  = fct.row0;   o.nrow = fct.nrow;
+    out._mFctUsr.push_back( std::move( o ) );
+  }
+  for( auto const& tr : in._mTrnUsr ){
+    t_Transition o;
+    o.left  = vec( tr.left );   o.right = vec( tr.right );   o.dom = f( tr.dom );
+    o.tau   = tr.tau;   o.evaluated = tr.evaluated;   o.states = vec( tr.states );
+    out._mTrnUsr.push_back( std::move( o ) );
+  }
+  for( auto const& [x, mv] : in._mMoveUsr ){
+    t_Move o;  o.X = f( mv.X );  o.J = f( mv.J );  o.has_J = mv.has_J;
+    out._mMoveUsr.emplace( f( x ), o );
+  }
+  for( auto const& [x, M] : in._mMeshUsr ){
+    t_Mesh o = M;
+    o.monitor = f( M.monitor );
+    o.opt.TAU = f( M.opt.TAU );   o.opt.SIGMA = f( M.opt.SIGMA );   o.opt.STATES = vec( M.opt.STATES );
+    o.s = vec( M.s );   o.sv = vec( M.sv );   o.W = vec( M.W );   o.states = vec( M.states );   o.rows = vec( M.rows );
+    out._mMeshUsr.emplace( f( x ), std::move( o ) );
+  }
+  out._evolution_dom_setUsr  = in._evolution_dom_setUsr;
+  out._evolution_dom_userUsr = in._evolution_dom_userUsr;
+  if( in._evolution_dom_setUsr ) out._evolution_dom_varUsr = f( in._evolution_dom_varUsr );
+  out._classVarRefUsr  = keys( in._classVarRefUsr );
+  out._classInpRefUsr  = keys( in._classInpRefUsr );
+  out._classDomRefUsr  = keys( in._classDomRefUsr );
+  out._classVarBndUsr  = keys( in._classVarBndUsr );
+  out._classRateBndUsr = keys( in._classRateBndUsr );
+  // a reference function is called with the coordinates of the result's domains: it reads them as those of in's
+  std::vector<std::pair<FFVar,FFVar>> dom_in_out;
+  for( auto const& [d, dom] : in._mDomUsr ){ (void)dom;  dom_in_out.emplace_back( d, f( d ) ); }
+  auto funs = [&]( std::map<FFVar,t_Fun,lt_FFVar> const& m ){
+    std::map<FFVar,t_Fun,lt_FFVar> o;
+    for( auto const& [v, fun] : m )
+      o.emplace( f( v ), [fun, dom_in_out]( t_Coord const& c ) -> double {
+        t_Coord cin = c;
+        for( auto const& [din, dout] : dom_in_out ){ auto it = c.find( dout );  if( it != c.end() ) cin[din] = it->second; }
+        return fun( cin ); } );
+    return o; };
+  out._classVarRefFunUsr = funs( in._classVarRefFunUsr );
+  out._classInpRefFunUsr = funs( in._classInpRefFunUsr );
+  return out;
+}
+
 inline bool
 FFModel::set_model
 ( FFModel const& src )
@@ -11754,24 +11846,23 @@ FFModel::set_model
   _usr.clear_model();
   _release_working_dag();
   _on_model_replaced();
-  _usr._dagUsr = dag;
 
-  // Registration order, as everywhere else: constants, domains, states, inputs, equations, outputs.
+  // The source's declarations, less what its last setup WROTE into them for its moving meshes -- the boundaries,
+  // the smoothed monitor, their rows and the map: this model's own setup writes those, with variables of its own.
+  _usr = src._usr;
+  for( auto& [x, M] : _usr._mMeshUsr ){
+    _unwrite_moving_mesh( x, M );
+    M.n_elem = 0;  M.s.clear();  M.sv.clear();  M.W.clear();
+  }
+
+  // Every variable they hold, and the inputs flagged as controls, imported into this model's user DAG at once
   std::vector<FFVar> rootsSrc, rootsLoc;
   std::map<FFVar::pt_idVar,size_t> ndx;
-  auto reg = [&]( FFVar const& v ){
-    if( !v.dag() ) return;
-    if( ndx.find( v.id() ) != ndx.end() ) return;
-    ndx[v.id()] = rootsSrc.size();
-    rootsSrc.push_back( v );
-  };
-  for( auto const& cst : src._usr._vCstUsr )        reg( cst );
-  for( auto const& [var, dom] : src._usr._mDomUsr ) reg( var );
-  for( auto const& [var, dom] : src._usr._mVarUsr ) reg( var );
-  for( auto const& [var, dom] : src._usr._mInpUsr ) reg( var );
-  for( auto const& eqn : src._usr._mEqnUsr )        reg( eqn.var );
-  for( auto const& fct : src._usr._mFctUsr )        reg( fct.var );
-  if( src._usr._evolution_dom_setUsr )              reg( src._usr._evolution_dom_varUsr );
+  auto reg = [&]( FFVar const& v ) -> FFVar {
+    if( v.dag() && ndx.emplace( v.id(), rootsSrc.size() ).second ) rootsSrc.push_back( v );
+    return v; };
+  _usr_remap( _usr, reg );
+  for( auto const& u : src._decisionFlag ) reg( u );
   try{
     if( src._usr._dagUsr && src._usr._dagUsr != dag )
       dag->insert( src._usr._dagUsr, rootsSrc, rootsLoc );
@@ -11779,54 +11870,18 @@ FFModel::set_model
       rootsLoc = rootsSrc;                   // same user DAG: the variables are already the right ones
   }
   catch(...){
+    _usr.clear_model();  _usr._dagUsr = dag;
+    clear_controls();
     return false;
   }
 
-  _usr._vCstUsr    = _copy( src._usr._vCstUsr, rootsLoc, ndx );
-  _usr._vCstValUsr = src._usr._vCstValUsr;
-  _usr._mDomUsr.clear();
-  for( auto const& [var, dom] : src._usr._mDomUsr )
-    _usr._mDomUsr.insert( { _local( var, rootsLoc, ndx ), dom } );
-  _usr._mVarUsr.clear();
-  for( auto const& [var, dom] : src._usr._mVarUsr )
-    _usr._mVarUsr.insert( { _local( var, rootsLoc, ndx ), _copy( dom, rootsLoc, ndx ) } );
-  _usr._mInpUsr.clear();
-  for( auto const& [var, dom] : src._usr._mInpUsr )
-    _usr._mInpUsr.insert( { _local( var, rootsLoc, ndx ), _copy( dom, rootsLoc, ndx ) } );
-  _usr._mInpDiscUsr.clear();
-  for( auto const& [inp, decl] : src._usr._mInpDiscUsr ){
-    std::map<FFVar,InpColloc,lt_FFVar> d;
-    for( auto const& [dvar, ic] : decl ) d[ _local( dvar, rootsLoc, ndx ) ] = ic;
-    _usr._mInpDiscUsr[ _local( inp, rootsLoc, ndx ) ] = std::move( d );
-  }
-  _usr._mInpContUsr = _copy_inp_cont( src._usr._mInpContUsr, rootsLoc, ndx );
-  _usr._mEqnUsr.clear();
-  _usr._mEqnUsr.reserve( src._usr._mEqnUsr.size() );
-  for( auto const& eqn : src._usr._mEqnUsr )
-    _usr._mEqnUsr.push_back( { _local( eqn.var, rootsLoc, ndx ), _copy( eqn.dom, rootsLoc, ndx ), eqn.opt } );
-  _usr._mFctUsr.clear();
-  _usr._mFctUsr.reserve( src._usr._mFctUsr.size() );
-  for( auto const& fct : src._usr._mFctUsr ){
-    t_Fct f;
-    f.var   = _local( fct.var, rootsLoc, ndx );
-    f.kind  = fct.kind;
-    f.point = _copy( fct.point, rootsLoc, ndx );
-    f.grid  = _copy( fct.grid,  rootsLoc, ndx );
-    f.row0  = fct.row0;
-    f.nrow  = fct.nrow;
-    _usr._mFctUsr.push_back( std::move( f ) );
-  }
-  _usr._evolution_dom_setUsr  = src._usr._evolution_dom_setUsr;
-  _usr._evolution_dom_userUsr = src._usr._evolution_dom_userUsr;
-  if( src._usr._evolution_dom_setUsr )
-    _usr._evolution_dom_varUsr = _local( src._usr._evolution_dom_varUsr, rootsLoc, ndx );
-  _usr._classVarBndUsr  = _copy( src._usr._classVarBndUsr,  rootsLoc, ndx );
-  _usr._classRateBndUsr = _copy( src._usr._classRateBndUsr, rootsLoc, ndx );
-  _usr._classVarRefUsr = _copy( src._usr._classVarRefUsr, rootsLoc, ndx );
-  _usr._classInpRefUsr = _copy( src._usr._classInpRefUsr, rootsLoc, ndx );
-  _usr._classDomRefUsr = _copy( src._usr._classDomRefUsr, rootsLoc, ndx );
-  _usr._classVarRefFunUsr = _copy( src._usr._classVarRefFunUsr, src._usr._mDomUsr, rootsLoc, ndx );
-  _usr._classInpRefFunUsr = _copy( src._usr._classInpRefFunUsr, src._usr._mDomUsr, rootsLoc, ndx );
+  auto loc = [&]( FFVar const& v ){ return _local( v, rootsLoc, ndx ); };
+  _usr = _usr_remap( _usr, loc );
+  _usr._dagUsr = dag;
+  _decisionFlag.clear();
+  for( auto const& u : src._decisionFlag ) _decisionFlag.push_back( loc( u ) );
+  _reindex_controls();
+  _on_controls_changed();
 
   _issetup    = false;
   _classified = false;

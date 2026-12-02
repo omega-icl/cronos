@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+### Python: FFModel.set_model
+
+* **`FFModel.set_model(model)`** (new in Python; the C++ call was there): replaces a model by a copy of the DECLARED
+  model of another -- a model or a solver (`ODESLV`, `DAESLV`, `OCFESLV`), set up or not: constants and their values,
+  domains, states, inputs with their collocation and continuity, equations, outputs and the evolution domain. The
+  options are not copied and the copy is not set up. On the same DAG the copy holds the user's own variables; on
+  another DAG, copies of them (read them from `var_state`, `var_declared_input`, ...). A model declared once is
+  handed to another solver: `OCFE = OCFESLV(G); OCFE.set_model(IVP)`; a declaration made afterwards (`add_domain`
+  with another node family or number of nodes) replaces the copied one. A copy that fails raises `RuntimeError`.
+  Gate: `check_ffmodel.py` (6 checks).
+
+### FFModel::set_model carries every declaration
+
+* `set_model` copied the declarations member by member and left out transitions, fixed inputs (`fix_input`), the
+  side of a point output, coordinate maps, moving meshes and the control registry; the equations' options were
+  shared with the source, with `EqnOptions::defines` naming the source's variable. Measured, a copy solved another
+  model, silently but for one: a transition lost (2/e became 1/e), an output read on the left of its point
+  (7.61 became 3.61), four gradient rows for one control, an integral over the reference coordinate in place of the
+  physical one (4 became 1.5), a fixed mesh in place of a moving one -- or, on `OCFESLV`, the rows and states the
+  source's setup wrote for its mesh, without the map -- and a role the copy re-resolved changed in the source too.
+  A fixed input was refused at the solve ("missing: k").
+* **One traversal of every variable the declarations hold** (`FFModel::_usr_remap`), which `set_model` goes
+  through twice: to collect the variables imported into the copy's user DAG, then to rebind them. The copy is the
+  source's declarations, its control registry, and options of its own; what the source's setup wrote for its moving
+  meshes is taken out, as its own next setup would -- from Python too (`FFModel.set_model`, above).
+  `UsrData::clear_model` clears the fixed inputs and the input collocation, which it kept.
+* **Gate:** `DAESLV_setmodel` (new, 9 checks; none passes without the change): A-D on `ODESLV`, E-F on `DAESLV`,
+  F2 on `OCFESLV`, G the options. `OCFE_setmodel` and `OCFE_ffmodel` are unchanged.
+
 ### MC++ 5.2.0
 
 * CRONOS is built against MC++ 5.2.0 and requires `pymcpp~=5.2.0` (`MCPP_REF` in the wheel workflow, the three

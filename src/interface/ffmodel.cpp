@@ -466,6 +466,34 @@ masks of its distributed dimensions.
       .def_readwrite("options", &M::options,
                      "Model options (the solvers extend them).")
       .def(
+          "set_model",
+          [](M& self, M const& src)
+          {
+            if (!self.set_model(src))
+              throw std::runtime_error(
+                  "FFModel.set_model: the declared model could not be copied");
+          },
+          py::arg("model"), R"doc(
+Replace this model by a copy of the DECLARED model of ``model``: constants and
+their values, domains, states, inputs with their collocation and continuity,
+equations, outputs and the evolution domain. Nothing derived is copied, and
+neither are the options: call ``setup()`` afterwards.
+
+``model`` may be another model or solver (ODESLV, DAESLV, OCFESLV), so a model
+declared once can be handed to another solver:
+
+>>> IVP = ODESLV(G)
+>>> ... declare domains, states, inputs, equations, outputs ...
+>>> OCFE = OCFESLV(G)
+>>> OCFE.set_model(IVP)
+
+The two models are independent afterwards, and a declaration made afterwards
+(``add_domain`` with another node family, say) replaces the copied one. With
+``model`` on the same DAG, the copy holds the user's own variables; with
+``model`` on another DAG, copies of them in the DAG of this model (``var_state``,
+``var_declared_input``, ...).
+)doc")
+      .def(
           "set_constant",
           [](M& self, std::vector<mc::FFVar> const& c,
              std::vector<double> const& v) { self.set_constant(c, v); },

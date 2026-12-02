@@ -334,6 +334,51 @@ check(_bi["license"] == ("GPL-2.0-or-later" if _gpl else "EPL-2.0"),
       % (_bi["license"], _bi["backends"]["UMFPACK"], _bi["backends"]["SPQR"]))
 
 # %% [markdown]
+# ## A model handed to another model or solver: set_model (2026-12-01)
+#
+# `set_model` replaces a model by a copy of the DECLARED model of another -- a model or a solver, set up or not --
+# on the same DAG, where the copy holds the user's own variables, or on another DAG, where it holds copies of them.
+# The options are not copied, and a declaration made afterwards replaces the copied one.
+
+# %%
+from cronos import ODESLV, OCFESLV
+
+M1 = FFModel(G)
+M1.options.DISPLAY_LEVEL = 0
+M1.set_model(A)
+tA = next(iter(M1.var_domain))          # the time variable of model A (`t` is another DAG's by now)
+check(tA.dag() is G and x0 in M1.var_state and x1 in M1.var_state and p0 in M1.var_declared_input,
+      "set_model on the same DAG: the copy holds the user's own variables")
+check(M1.options.DISPLAY_LEVEL == 0 and A.options.DISPLAY_LEVEL == 1, "set_model does not copy the options")
+check(not M1.is_setup() and M1.setup() and str(M1) == str(A), "the copy is not set up; set up, it has the report of the source")
+G6 = FFGraph()
+M2 = FFModel(G6)
+M2.set_model(A)
+check(all(v.dag() is G6 for v in M2.var_state) and sorted(names(M2.var_state)) == ["x0(t)", "x1(t)"],
+      "set_model on another DAG: the copy holds copies of the variables in that DAG, with their names")
+check(M2.setup() and str(M2) == str(A), "... and has the report of the source")
+
+# a model declared once and handed to two solvers: the integrator, then the collocation solver on a finer mesh
+I1 = ODESLV(G)
+I1.set_model(A)
+I1.setup()
+I1.options.SOLVE.VERBOSE = 0
+I1.options.SOLVE.RTOL = I1.options.SOLVE.ATOL = 1e-10
+st = I1.solve({p0: 1., p1: .5})
+f_ivp = I1.val_function()
+O1 = OCFESLV(G)
+O1.set_model(I1)
+O1.add_domain(tA, FFDom(0., 10., 8, FFDom.LGR, 6))    # declared again: 8 elements of 6 nodes, for 4 of 4
+O1.options.SOLVE.MARCHING = False
+O1.options.DISPLAY_LEVEL = 0
+ok = O1.setup()
+st2 = O1.solve({p0: 1., p1: .5})
+f_oc = O1.val_function()
+check(st == ODESLV.NORMAL and ok and st2 == OCFESLV.NORMAL and max(abs(a - b) for a, b in zip(f_ivp, f_oc)) < 1e-3,
+      "ODESLV.set_model(model), then OCFESLV.set_model(solver) with the domain declared again: the same outputs "
+      "(%.6f, %.6f | %.6f, %.6f)" % (*f_ivp, *f_oc))
+
+# %% [markdown]
 # ## Summary
 
 # %%

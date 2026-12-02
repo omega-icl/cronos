@@ -90,21 +90,23 @@ Return a string describing the error.
 )doc");
 
   // --- FFDom Main Class ---
+  // Without a type, Legendre-Gauss-Radau nodes: the default of MC++'s constructors (since the MC++ change of 2 Dec
+  // 2026; before, LG), and of a default-constructed domain.
   pyFFDom.def(py::init<>(), "Empty domain.")
       .def(py::init<double const&, double const&, size_t,
                     mc::FFDom::TYPE const&, size_t>(),
            py::arg("lo"), py::arg("up"), py::arg("n_elem") = 1,
-           py::arg_v("type", mc::FFDom::LG, "FFDom.LG"), py::arg("n_node") = 4,
+           py::arg_v("type", mc::FFDom::LGR, "FFDom.LGR"), py::arg("n_node") = 4,
            "Uniform finite elements on [lo, up] (one element by default).")
       .def(py::init<std::vector<double> const&, mc::FFDom::TYPE const&,
                     size_t>(),
-           py::arg("elem_bnd"), py::arg_v("type", mc::FFDom::LG, "FFDom.LG"),
+           py::arg("elem_bnd"), py::arg_v("type", mc::FFDom::LGR, "FFDom.LGR"),
            py::arg("n_node") = 4,
            "Finite elements from their boundaries (size n_elem+1).")
       .def(py::init<double const&, std::vector<double> const&,
                     mc::FFDom::TYPE const&, size_t>(),
            py::arg("lo"), py::arg("elem_len"),
-           py::arg_v("type", mc::FFDom::LG, "FFDom.LG"), py::arg("n_node") = 4,
+           py::arg_v("type", mc::FFDom::LGR, "FFDom.LGR"), py::arg("n_node") = 4,
            "Finite elements from the lower bound and the element lengths.")
       .def(py::init<mc::FFDom const&>(), py::arg("other"), "Copy.")
       .def_readonly("lo_dom", &mc::FFDom::lo_dom, "Lower bound.")

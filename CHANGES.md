@@ -31,6 +31,15 @@
 * **Gate:** `DAESLV_setmodel` (new, 9 checks; none passes without the change): A-D on `ODESLV`, E-F on `DAESLV`,
   F2 on `OCFESLV`, G the options. `OCFE_setmodel` and `OCFE_ffmodel` are unchanged.
 
+### Python: FFDom defaults to Legendre-Gauss-Radau nodes, as MC++
+
+* `FFDom( lo, up, n_elem )` and the two other constructors take Legendre-Gauss-Radau nodes (`FFDom.LGR`) when no type
+  is given, as MC++'s constructors do from the same date (they took `LG`, while a default-constructed domain has
+  `LGR`). **Source change** for a domain declared without a type that is collocated (`OCFESLV`, an input's own
+  collocation): give `FFDom.LG` to keep Gauss nodes. Measured: nothing in the drivers, the checks or the tutorials
+  moves -- every domain declared without a type there is an integrator's (`ODESLV`, `DAESLV`).
+* **Requires** the MC++ change (`FFDom`'s constructors default to `LGR`); without it C++ and Python differ.
+
 ### MC++ 5.2.0
 
 * CRONOS is built against MC++ 5.2.0 and requires `pymcpp~=5.2.0` (`MCPP_REF` in the wheel workflow, the three

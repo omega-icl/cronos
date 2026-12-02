@@ -111,6 +111,59 @@
 * **Gate:** `DAESLV_molsetup` L (113 checks, was 102). The method of lines of `DAESLV` (`declare_semidiscrete`,
   `SHALLOW` on the integrator's own solver) is unchanged.
 
+### OCFESLV: an output that is not a sum of integrals of one kind
+
+* `OCFESLV` evaluates an output's whole expression on each element of the directions it integrates and sums the
+  values. That is exact for a sum of integrals of one kind (the same directions, under the same reductions along
+  the evolution direction), up to constants and parameters -- and for nothing else. Measured, all silent:
+  a remainder is added on every element (`2 * OpI( OpI( u, t ), z ) + 1` = the right value + 3 on four elements;
+  `OpE( 2 * OpI( u, z ) + 1, t, 1 )`; a steady `2 * OpI( u, z ) + 1`; an evaluation beside an integral,
+  `OpI( u, z ) + OpE( u, z, 0.3 )`); a function is taken of each element's integral (`sqr( OpI( OpI( u, t ), z ) )`:
+  0.106, 0.053, 0.027 at 2, 4, 8 elements for 0.370); integrals of two kinds lose one
+  (`OpE( OpI( u, z ), t, 1 ) + OpI( OpI( u, t ), z )`); under marching an integral over the evolution direction and
+  space times a value reduced along it is summed window by window with that value as it then stands. The lift of
+  9 Nov made a hidden state of a spatial reduction the output is not AFFINE in; it left the affine cases, did not
+  see an integral over the evolution direction and space, and lifted a spatial integral of values reduced along
+  the evolution direction into a row that held them -- refused as "equation #5", a row the user did not write.
+* **The lift's test is what the assembly sums exactly** (`OCFEBASE::_sums_exactly`), not affinity alone: anything
+  else in-solve is lifted. **An integral over the evolution direction and space** is a candidate: where the output is
+  not such a sum it becomes `OpI( J, t )`, J the hidden state of its spatial integral at every time, which
+  `FFModel` defers -- the output is then a function of values reduced along the evolution direction, in a monolithic
+  and in a marching solve alike. A reduction in space of an expression that holds a reduction along the evolution
+  direction is never lifted: it exists after the solve only.
+* **An output composed over its reductions** (`OCFEBASE::t_FctCompose`): an output that is not such a sum, whose
+  reductions do not involve the evolution direction and which reads nothing else distributed -- the integral over
+  space of a function of a profile reduced along the evolution direction, plus or inside anything -- is evaluated
+  in two steps: each outermost reduction a part of its own, summed over ITS elements; then the output's function
+  once over the parts' values. In every arithmetic the outputs are evaluated in, so the Jacobians, the
+  sensitivities and the dependencies follow. `C + K`, `exp( C )`, `C / B`, `C * K` with
+  `C = OpI( sqr( OpI( u, t ) ), z )` are now the sum, the function, the ratio and the product of their parts'
+  values, monolithic = marching; forward = adjoint = central differences.
+* Unchanged, to the last digit: an output that is an integral, a constant or a parameter times one, a sum of
+  integrals of one kind, and everything the lift already took.
+* **A value reduced along the evolution direction and distributed over space is written, at a node two elements
+  share, from each copy's own element** (`OCFESLV::_fill_captures`, `_fill_capture_sens`, by `sample_input`'s
+  own-element rule). Written from one element for both copies, the value was the same on a continuous state, but
+  it was not the map whose transpose the adjoint applies: the derivative of an output over such a value through
+  `deferred_value_weights()` -- `FFOCFERES`'s output rows since the entry "FFOCFERES: the derivative of an output
+  with a reduction along the evolution direction" below -- had HALF the weight on each copy of the shared node where
+  finite differences have it all on one (`OpI( sqr( OpI( u, t ) ), z )`: 1.5e-2 from central differences; a value
+  not distributed over space was right, and so were the solver's own gradients). That entry's claim did not hold
+  for such outputs; it does now (2e-10).
+* **`DAESLV` (method of lines): a spatial part may read more than its reductions.** The function of a nested
+  reduction in space times a parameter, plus the state `FFModel` makes of an evaluation in space, or with the
+  evolution variable -- `OpE( sqr( OpI( u, z ) ) * p, t, T )`, `OpE( OpI( u, z ) + OpE( u, z, 0.3 ), t, T )`,
+  `OpE( OpI( u, z ) * exp( -t ) + t, t, T )` -- threw from setup ("Subgraph evaluation failed -- missing variable
+  p / Evz_u / t"). Each such leaf is a scalar part of its own (`OCFEMOL::_split_output_time`).
+* **Gates:** `OCFE_capture_nested` [7], [8] (52 checks, was 25; 21 failed before): on `x = z t`, marching and
+  monolithic, the function, the affine remainder and the product of the integral over t and space, the remainder
+  and the sum of two kinds under an evaluation at a time, and the outputs composed over the spatial integral of a
+  squared profile; a steady remainder and an evaluation beside an integral. `OCFE_ffocfe` (7 more checks): the
+  output rows over a profile (2 failed before: 1e-2 from central differences) and the composed rows (their model
+  did not set up), forward and reverse.
+  `DAESLV_moltime` (J) (54 checks, was 50; 4 failed before: setup threw). `check_ocfeslv.py` (60 checks, was 56),
+  `check_daeslv_mol.py` (85, was 84).
+
 ### Outputs: an operation in space of a reduction along the evolution direction (FFModel, OCFESLV, DAESLV)
 
 * An output's integral over the evolution direction, or its value at a time, is a value written AFTER the solve (a
@@ -141,11 +194,10 @@
 * **`DAESLV`: a function of reductions may read a parameter** (`p * OpI( OpE( u, z, 0.3 ), t )`): a declared input
   with no time. It was refused under the method of lines ("also reads p directly") where `ODESLV` and a pointwise
   `DAESLV` took it.
-* NOT changed, an open item on `OCFESLV`: an output is assembled element by element at its root, so an integral over
-  space -- or over space and the evolution direction, which is not deferred -- is right as the output itself or
-  times a constant, and wrong inside anything else: `sqr( OpI( OpI( u, t ), z ) )` gives the sum of the squares of
-  the elements' integrals, `2 * OpI( OpI( u, t ), z ) + 1` adds the 1 once per element, `OpI( sqr( OpI( u, t ) ), z )
-  + OpI( OpE( u, z, 0.3 ), t )` the second term once per element of z. `DAESLV` is right on these.
+* On `OCFESLV` an output is assembled element by element at its root, so an integral over space -- or over space
+  and the evolution direction -- was right as the output itself or times a constant, and wrong inside anything
+  else; `DAESLV` was right on these. Closed by the entry above ("an output that is not a sum of integrals of one
+  kind").
 * **Gates:** `OCFE_capture_nested` [5], [6] (25 checks, was 11; 7 failed before): on `x = z t`, marching and
   monolithic, the evaluation in space of an integral over t and of a function of a value at a time, the derivative in
   space of an integral over t, the integral over space of a squared profile, and the refusal with its status.

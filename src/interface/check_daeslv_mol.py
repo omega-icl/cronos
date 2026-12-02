@@ -516,5 +516,36 @@ Fo = list(O.val_function()) if ok else [0.] * 3
 print("  OCFESLV %.8e %.8e %.8e" % tuple(Fo))
 check(ok and max(rel(a, b) for a, b in zip(Fo, FK)) < 1e-7, "OCFESLV (monolithic, time order 7): values = closed forms, to 1e-7")
 
+# ---- (K, continued) a spatial part that reads more than its reductions (2 Dec 2026): a parameter and the state made of
+#      an evaluation in space beside the integral -- setup threw "missing variable".  With U = u(T) = 1 + p (1 - e^-T):
+#      (p int u dz + u(.3))(T) = U (p + 1).
+def rod_k2():
+    G = FFGraph()
+    t, z, u, p = G.add_var("t"), G.add_var("z"), G.add_var("u"), G.add_var("p")
+    S = DAESLV(G)
+    S.add_domain(t, FFDom(0., TEND, 2, FFDom.LGR, 3))
+    S.add_domain(z, FFDom(0., 1., 3, FFDom.LGL, 5))
+    S.set_evolution_domain(t)
+    S.add_state(u, [t, z], ref=1.)
+    S.add_input(p, ref=1.)
+    S.add_equation(OpP(u, t) - OpP(ALPHA * OpP(u, z), z) - p * ffexp(-t), [t, z], [TI, ZI], io)
+    S.add_equation(OpP(u, z), [t, z], [TI, FFDom.LB], ib)
+    S.add_equation(OpP(u, z), [t, z], [TI, FFDom.UB], ib)
+    S.add_equation(u - 1.,    [t, z], [FFDom.LB, FFDom.ALL], ii)
+    S.add_output(OpE(p * OpI(u, z) + OpE(u, z, 0.3), t, TEND))
+    S.options.INTERFACE.IMPOSITION = CollocationOptions.IC_STRONG
+    S.options.INTERFACE.SAT_SIGMA0 = 10.
+    tight(S)
+    return S, p
+UK = 1. + PK * (1. - math.exp(-TEND))
+try:
+    S, p = rod_k2()
+    ok = S.setup() and S.solve_fsens({p: PK}) == DAESLV.NORMAL
+    Fk, dFk = (S.val_function()[0], S.val_function_gradient()[0][0]) if ok else (0., 0.)
+except Exception as e:
+    ok, Fk, dFk = False, 0., 0.
+check(ok and rel(Fk, UK * (PK + 1.)) < 1e-8 and rel(dFk, (1. - math.exp(-TEND)) * (PK + 1.) + UK) < 1e-7,
+      "DAESLV: (p int u dz + u(.3))(T) and its gradient = closed forms (%.8e, %.8e)" % (Fk, dFk))
+
 print("\ncheck_daeslv_mol: %d passed, %d failed -- %s" % (npass, nfail, "FAILURES" if nfail else "ALL PASS"))
 sys.exit(1 if nfail else 0)

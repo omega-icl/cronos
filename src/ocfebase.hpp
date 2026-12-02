@@ -5483,6 +5483,62 @@ protected:
   mutable std::vector<OCVar<t_FAD>>  _wrkOCF;
   //! @brief Cached output evaluation domains used by eval_fct().
   std::vector< std::set<FFVar,lt_FFVar> > _fctEvalDom;
+  //! @brief AN OUTPUT COMPOSED OVER ITS REDUCTIONS (2 Dec 2026).  _eval_fct evaluates an output's whole expression on
+  //! each element of its free directions and sums: exact for a sum of integrals of one kind (_sums_exactly()), wrong
+  //! for anything else -- a remainder is added on every element (`int f dz + c`), a function is taken of each element's
+  //! integral (`exp( int f dz )`).  An output that is not such a sum, whose reductions do not involve the evolution
+  //! direction and which reads nothing else distributed, is evaluated in two steps: each outermost reduction a scalar
+  //! of its own, summed over ITS elements (a part: _fctPart, its subgraph, dependencies and plan stored after the
+  //! outputs' in _sgFct, _depFct, _depPlanFct, _fctEvalDom), then the output's function @a h once over those values.
+  //! This is what an output over deferred values needs -- the integral over space of a function of a profile reduced
+  //! along the evolution direction exists after the solve only, and cannot be a hidden state as OCFESLV's lift makes
+  //! of an in-solve reduction.
+  struct t_FctCompose
+  {
+    std::vector<FFVar>       ph;      //!< placeholders for the parts in h (empty: the output is not composed)
+    FFVar                    h;       //!< the output over the placeholders, scalar inputs and lumped states, constants
+    std::vector<size_t>      parts;   //!< the parts' indices in _fctPart
+    std::vector<t_DepUpdate> plan;    //!< the scalar states and inputs h reads
+  };
+  std::vector<t_FctCompose>          _fctCompose;   //!< per output
+  std::vector<t_Fct>                 _fctPart;      //!< the parts: scalar records, row0 their index
+  mutable std::vector<FFSubgraph>    _sgFctH;       //!< per output: the subgraph of h
+  //! @brief Decide which outputs are composed and build their parts (after the outputs' subgraphs, before their
+  //! dependencies).
+  void _setup_fct_composition
+    ();
+  //! @brief Whether the element-wise assembly sums @p v exactly: @p v is, up to factors @p constlike accepts and to
+  //! sign, a sum of terms of ONE signature -- a term what @p term accepts (an integral, with its signature), possibly
+  //! under reductions @p wrap accepts (each adds to the signature).  @p constlike is told whether the factor stands
+  //! under such a reduction (@p inside).  @p sig receives the signature.
+  template <typename TERM, typename CONSTLIKE, typename WRAP>
+  static bool _sums_exactly
+    ( FFVar const& v, std::string& sig, TERM const& term, CONSTLIKE const& constlike, WRAP const& wrap, bool const inside = false )
+    {
+      if( term( v, sig ) ) return true;
+      FFOp const* op = v.opdef().first;
+      if( !op ) return false;
+      switch( op->type ){
+        case FFOp::PLUS: case FFOp::MINUS:{
+          std::string a, b;
+          if( op->varin.size() != 2 || !_sums_exactly( *op->varin[0], a, term, constlike, wrap, inside )
+                                    || !_sums_exactly( *op->varin[1], b, term, constlike, wrap, inside ) || a != b ) return false;
+          sig = a;  return true; }
+        case FFOp::NEG:
+          return op->varin.size() == 1 && _sums_exactly( *op->varin[0], sig, term, constlike, wrap, inside );
+        case FFOp::TIMES: case FFOp::SCALE:
+          if( op->varin.size() != 2 ) return false;
+          if( constlike( *op->varin[1], inside ) && _sums_exactly( *op->varin[0], sig, term, constlike, wrap, inside ) ) return true;
+          return constlike( *op->varin[0], inside ) && _sums_exactly( *op->varin[1], sig, term, constlike, wrap, inside );
+        case FFOp::DIV:
+          return op->varin.size() == 2 && constlike( *op->varin[1], inside ) && _sums_exactly( *op->varin[0], sig, term, constlike, wrap, inside );
+        case FFOp::EXTERN:{
+          std::string w, a;
+          if( op->varin.size() != 1 || !wrap( op, w ) || !_sums_exactly( *op->varin[0], a, term, constlike, wrap, true ) ) return false;
+          sig = w + "(" + a + ")";  return true; }
+        default: return false;
+      }
+    }
   //! @brief Build dependency update plans for residual and output evaluation.
   void _setup_eval_plans
     ();
@@ -18497,8 +18553,9 @@ OCFEBASE::_setup_eval_plans
   }
 
   _fctEvalDom.clear();
-  _fctEvalDom.resize( _mFct.size() );
-  for( size_t nfct = 0; nfct < _mFct.size(); ++nfct ){
+  _fctEvalDom.resize( _mFct.size() + _fctPart.size() );           // the parts of composed outputs after the outputs
+  for( size_t nfct = 0; nfct < _mFct.size() + _fctPart.size() && nfct < _sgFct.size(); ++nfct ){
+    auto const& fctrec = nfct < _mFct.size()? _mFct[nfct]: _fctPart[nfct - _mFct.size()];
     auto& evaldom = _fctEvalDom[nfct];
     for( auto itop = _sgFct[nfct].l_op.cbegin(); itop != _sgFct[nfct].l_op.cend(); ++itop ){
       auto const& op = *itop;
@@ -18514,14 +18571,114 @@ OCFEBASE::_setup_eval_plans
         continue;
       }
     }
-    for( auto const& [dvar, val] : _mFct[nfct].point ){
+    for( auto const& [dvar, val] : fctrec.point ){
       (void)val;
       evaldom.insert( dvar );
     }
-    for( auto const& [dvar, lim] : _mFct[nfct].grid ){
+    for( auto const& [dvar, lim] : fctrec.grid ){
       (void)lim;
       evaldom.insert( dvar );
     }
+  }
+}
+
+inline void
+OCFEBASE::_setup_fct_composition
+()
+{
+  _fctPart.clear();
+  _fctCompose.assign( _mFct.size(), t_FctCompose() );
+  _sgFctH.clear();  _sgFctH.resize( _mFct.size() );
+  if( _sgFct.size() > _mFct.size() ) _sgFct.resize( _mFct.size() );     // the parts of an earlier setup
+  auto scalar_var = [&]( FFVar const& v )->bool{                        // a constant, a lumped state, an input with no domain
+    if( _constant( v ) ) return true;
+    if( auto it = _mVar.find( v ); it != _mVar.end() ) return it->second.empty();
+    if( auto it = _mInp.find( v ); it != _mInp.end() ) return it->second.empty();
+    return false; };
+  auto constlike = [&]( FFVar const& a, bool )->bool{
+    if( a.cst() ) return true;
+    FFSubgraph const sg = _dag->subgraph( 1, &a );
+    for( auto const* op : sg.l_op ) if( op && op->type == FFOp::EXTERN ) return false;
+    for( auto const* v : sg.v_indep ) if( v && !scalar_var( *v ) ) return false;
+    return true; };
+  for( size_t k = 0; k < _mFct.size(); ++k ){
+    auto const& f = _mFct[k];
+    if( f.kind != FctKind::POINT || !f.grid.empty() || !f.var.dag() || f.var.cst() ) continue;
+    // the outermost reductions of the output
+    std::vector<FFVar> cand;
+    for( auto const* op : _dag->subgraph( 1, &f.var ).l_op ){
+      bool red = false;
+      if( auto const* pi = mc::type_cast<FFIntegral const>( op ) )  red = !pi->Indep().expr.empty();
+      else if( auto const* pe = mc::type_cast<FFEval const>( op ) ) red = !pe->Coord().empty();
+      if( red ) for( auto const* vo : op->varout ) if( vo ) cand.push_back( *vo );
+    }
+    if( cand.empty() ) continue;
+    std::vector<FFVar> red;
+    for( size_t i = 0; i < cand.size(); ++i ){
+      bool inner = false;
+      for( size_t j = 0; j < cand.size() && !inner; ++j ){
+        if( i == j ) continue;
+        for( auto const* vo : _dag->subgraph( 1, &cand[j] ).l_op )
+          for( auto const* v : vo->varout ) if( v && v->id() == cand[i].id() && vo->varout[0]->id() != cand[j].id() ){ inner = true; break; }
+      }
+      if( !inner ) red.push_back( cand[i] );
+    }
+    if( red.size() == 1 && red[0].id() == f.var.id() ) continue;       // the output IS a reduction: summed exactly
+    // none may involve the evolution direction: such a reduction is an in-solve quantity, summed window by window
+    // under marching -- OCFESLV lifts it, or FFModel defers it
+    bool timed = false;
+    std::map<FFVar::pt_idVar,std::string> term;
+    for( auto const& r : red ){
+      FFSubgraph const sg = _dag->subgraph( 1, &r );
+      for( auto const* op : sg.l_op ){
+        if( !op ) continue;
+        if( auto const* pi = mc::type_cast<FFIntegral const>( op ) ){ for( auto const& [dv, o] : pi->Indep().expr ){ (void)o; if( _evolution_dom_var.dag() && dv.id() == _evolution_dom_var.id() ) timed = true; } }
+        if( auto const* pe = mc::type_cast<FFEval const>( op ) ){     for( auto const& [dv, c] : pe->Coord() ){ (void)c; if( _evolution_dom_var.dag() && dv.id() == _evolution_dom_var.id() ) timed = true; } }
+      }
+      for( auto const* v : sg.v_indep ){
+        if( !v || !_evolution_dom_var.dag() ) continue;
+        if( auto it = _mVar.find( *v ); it != _mVar.end() && it->second.count( _evolution_dom_var ) ) timed = true;
+        if( auto it = _mInp.find( *v ); it != _mInp.end() && it->second.count( _evolution_dom_var ) ) timed = true;
+      }
+      if( auto const* pi = mc::type_cast<FFIntegral const>( r.opdef().first ) ){
+        std::string sg1 = "int";
+        for( auto const& [dv, o] : pi->Indep().expr ) sg1 += ":" + dv.name() + "^" + std::to_string( o );
+        term[ r.id() ] = sg1;
+      }
+    }
+    if( timed ) continue;
+    std::string sig;
+    if( _sums_exactly( f.var, sig,
+          [&]( FFVar const& v, std::string& s ){ auto it = term.find( v.id() );  if( it == term.end() ) return false;  s = it->second;  return true; },
+          constlike,
+          []( FFOp const*, std::string& ){ return false; } ) ) continue;
+    // the output over its reductions: it may read nothing else distributed
+    t_FctCompose K;
+    for( size_t i = 0; i < red.size(); ++i ) K.ph.push_back( _dag->add_var( "fct" + std::to_string( k ) + "_part" + std::to_string( i ) ) );
+    K.h = _dag->substitute( std::vector<FFVar>{ f.var }, red, K.ph )[0];
+    FFSubgraph const sgh = _dag->subgraph( 1, &K.h );
+    bool composable = true;
+    for( auto const* op : sgh.l_op ) if( op && ( mc::type_cast<FFIntegral const>( op ) || mc::type_cast<FFEval const>( op ) || mc::type_cast<FFPartial const>( op ) ) ) composable = false;
+    for( auto const* v : sgh.v_indep ){
+      if( !v || !composable ) continue;
+      bool isph = false;  for( auto const& q : K.ph ) if( q.id() == v->id() ){ isph = true; break; }
+      if( isph ) continue;
+      if( !scalar_var( *v ) ){ composable = false; break; }
+      for( size_t i = 0; i < _vVar.size(); ++i ) if( _vVar[i].id() == v->id() ) K.plan.push_back( { STATE, i } );
+      for( size_t i = 0; i < _vInp.size(); ++i ) if( _vInp[i].id() == v->id() ) K.plan.push_back( { INPUT, i } );
+    }
+    if( !composable ) continue;
+    for( auto const& r : red ){
+      t_Fct part = f;
+      part.var = r;  part.kind = FctKind::POINT;  part.grid.clear();  part.row0 = _fctPart.size();  part.nrow = 1;
+      K.parts.push_back( _fctPart.size() );
+      _fctPart.push_back( part );
+      _sgFct.push_back( _dag->subgraph( 1, &r ) );
+    }
+    _sgFctH[k] = _dag->subgraph( 1, &K.h );
+    _fctCompose[k] = std::move( K );
+    _disp( 1 ) << "OCFEBASE::setup ** output " << k << " is composed over its " << red.size()
+               << " reduction(s): each summed over its own elements, the output evaluated once over their values\n";
   }
 }
 
@@ -18750,14 +18907,14 @@ OCFEBASE::_build_colloc_plan
   }
 #endif // MC__OCFESLV_DEPEQN_PROBE
 
-  // Map output dependencies
-  _depFct.resize( _mFct.size() );
-  ndx = 0;
-  for( auto const& fct : _mFct ){
-    _dag->eval( _sgFct[ndx], 1, &fct.var, &_depFct[ndx], _vVar.size(), _vVar.data(), _depVar.data(),
+  // Map output dependencies -- the outputs, then the parts of those composed over their reductions
+  _setup_fct_composition();
+  _depFct.resize( _mFct.size() + _fctPart.size() );
+  for( ndx = 0; ndx < _depFct.size(); ++ndx ){
+    FFVar const& fvar = ndx < _mFct.size()? _mFct[ndx].var: _fctPart[ndx - _mFct.size()].var;
+    _dag->eval( _sgFct[ndx], 1, &fvar, &_depFct[ndx], _vVar.size(), _vVar.data(), _depVar.data(),
                 _vInp.size(), _vInp.data(), _depInp.data(), _vCst.size(), _vCst.data(), _depCst.data(),
                 _vDom.size(), _vDom.data(), _depDom.data() );
-    ndx++;
   }
 
   // Build compact dependency-update plans used during repeated eval() calls.
@@ -18852,6 +19009,7 @@ OCFEBASE::_reset_colloc_state
   _depPlanEqn.clear();
   _depPlanFct.clear();
   _fctEvalDom.clear();
+  _fctCompose.clear();  _fctPart.clear();  _sgFctH.clear();
   _nodeBlockCache.clear();
   _OCFVar.clear();
   _OCFInp.clear();
@@ -19156,10 +19314,17 @@ const
   // appended to the fct[] array only; they never participate in equation row
   // counts, classification, or interface residual/SAT assembly.
   // =========================================================================
-  size_t nfct = 0;
   U* fct_base = fct;
 
-  for( auto const& fctrec : _mFct ){
+  // the outputs, then the PARTS of the outputs composed over their reductions (t_FctCompose): a part is a scalar
+  // output of its own, into part_val; a composed output is evaluated after them, once (below)
+  size_t const nOut = _mFct.size();
+  std::vector<U> part_val( _fctPart.size() );
+  for( size_t nfct = 0; nfct < nOut + _fctPart.size(); ++nfct ){
+    bool const is_part = nfct >= nOut;
+    if( !is_part && nfct < _fctCompose.size() && !_fctCompose[nfct].ph.empty() ) continue;
+    auto const& fctrec = is_part? _fctPart[nfct - nOut]: _mFct[nfct];
+    U* const dst = is_part? part_val.data(): fct;
     auto const& fctvar   = fctrec.var;
     auto const& fctpoint = fctrec.point;
     auto const& fctgrid  = fctrec.grid;
@@ -19389,11 +19554,11 @@ const
       if( fctrec.kind == FctKind::POINT ){
         if( acc.size() != 1 )
           throw Exceptions( Exceptions::INTERNAL );
-        fct[out_row++] = acc[0];
+        dst[out_row++] = acc[0];
       }
       else{
         for( U const& val : acc )
-          fct[out_row++] = val;
+          dst[out_row++] = val;
       }
 
       if( grid_once ) break;
@@ -19409,7 +19574,28 @@ const
     _disp( 3 ) << "eval output " << nfct << " assigned rows "
               << fctrec.row0 << ":" << out_row << "\n";
 #endif
-    ++nfct;
+  }
+
+  // the composed outputs: h once, over the parts' values and the scalars it reads
+  for( size_t k = 0; k < nOut && k < _fctCompose.size(); ++k ){
+    auto const& K = _fctCompose[k];
+    if( K.ph.empty() ) continue;
+    std::map<FFVar,size_t,lt_FFVar> const none;
+    for( auto const& upd : K.plan ){
+      if( upd.typ == STATE )      OCvar[upd.pos].update( &var[ pos_state( _vVar[upd.pos], none ) ], none );
+      else if( upd.typ == INPUT ) OCinp[upd.pos].update( &inp[ pos_input( _vInp[upd.pos], none ) ], none );
+    }
+    std::vector<OCVar<U>> OCph( K.ph.size() );
+    for( size_t i = 0; i < K.ph.size(); ++i ) OCph[i].set( *this, part_val.at( K.parts[i] ) );
+    _dag->eval( _sgFctH[k], OCwrk,
+                1, &K.h, &OCres,
+                _vVar.size(), _vVar.data(), OCvar.data(),
+                _vInp.size(), _vInp.data(), OCinp.data(),
+                _vCst.size(), _vCst.data(), OCcst.data(),
+                _vDom.size(), _vDom.data(), OCdom.data(),
+                K.ph.size(), K.ph.data(), OCph.data() );
+    if( OCres.coef().size() != 1 ) throw Exceptions( Exceptions::INTERNAL );
+    fct[ _mFct[k].row0 ] = OCres.coef()[0];
   }
 
   (void)fct_base;

@@ -25,6 +25,11 @@
 //     them.  A reduction in t distributed over space is one scalar reduction per degree of freedom of its input, and the
 //     reduction in space an output row read at those values (OCFEMOL::t_OutputTime::dsp).  Values, forward and adjoint
 //     against closed forms on the elements' own quadrature.
+// (J) A SPATIAL PART THAT READS MORE THAN ITS REDUCTIONS (2 Dec 2026), on the field of (I): the function of a nested
+//     reduction in space times a parameter, plus the state FFModel makes of an evaluation in space, with the evolution
+//     variable -- OpE( sqr( OpI( u, z ) ) * p, t, T ), OpE( OpI( u, z ) + OpE( u, z, .3 ), t, T ),
+//     OpE( OpI( u, z ) * exp( -t ) + t, t, T ).  The declaration composes that function over VALUES: each such leaf is a
+//     scalar part of its own (setup threw "missing variable p / Evz_u / t").
 #include <iostream>
 #include <iomanip>
 #include <cmath>
@@ -551,6 +556,55 @@ int main()
     check( "(I) values = closed forms on the elements' quadrature, to 1e-10", ev < 1e-10 );
     check( "(I) forward gradients = closed forms, to 1e-10",                 ef < 1e-10 );
     check( "(I) adjoint gradients = closed forms, to 1e-7",                  ea < 1e-7 );
+  }
+  // ---- (J) A SPATIAL PART THAT READS MORE THAN ITS REDUCTIONS (2 Dec 2026): on u = (1 + p t) q(z), at T = 1 the inventory
+  //      is (1 + p) Q1 with Q1 = int q dz = 31/30 and u(T,.3) = (1 + p) q(.3).
+  std::cout << "(J) a spatial part reading a parameter, an evaluation in space, t: p (int u dz)^2, int u dz + u(.3), ... at T\n";
+  {
+    double const P = 0.7, Q1 = 31./30., q3 = 1. + 0.09*0.49, b = 1. + P, e1 = std::exp( -TEND );
+    double const Fe[3]  = { P*b*b*Q1*Q1, b*( Q1 + q3 ), b*Q1*e1 + TEND };
+    double const dFe[3] = { b*b*Q1*Q1 + 2.*P*b*Q1*Q1, Q1 + q3, Q1*e1 };
+    auto rodJ = [&]( int mode, double* F, double* dF, std::string& w ){
+      try{
+        FFGraph G;  DAESLV_IDAS S( &G );
+        FFVar t = G.add_var("t"), z = G.add_var("z"), u = G.add_var("u"), p = G.add_var("p");
+        S.add_domain( t, FFDom( 0., TEND, 2, FFDom::LGR, 3 ) );
+        S.add_domain( z, FFDom( 0., 1., 3, FFDom::LGL, 5 ) );
+        S.set_evolution_domain( t );
+        S.add_state( u, {t,z} ); S.update_ref( u, 1. );
+        S.add_input( p, {} );
+        FFPartial OpP;  FFIntegral OpI;  FFEval OpE;
+        int const TI = FFDom::ALL - FFDom::LB, ZI = FFDom::ALL - FFDom::LB - FFDom::UB;
+        DAESLV_IDAS::EqnOptions io( DAESLV_IDAS::EqnRole::INTERIOR, 0 ), ib( DAESLV_IDAS::EqnRole::BOUNDARY, 0 ), ii( DAESLV_IDAS::EqnRole::INITIAL, 0 );
+        FFVar const qz = 1. + sqr( z )*sqr( 1. - z ), qzz = 2. - 12.*z + 12.*sqr( z );
+        S.add_equation( OpP(u,t) - OpP( ALPHA*OpP(u,z), z ) - ( p*qz - ALPHA*( 1. + p*t )*qzz ), {t,z}, {TI, ZI}, io );
+        S.add_equation( OpP(u,z), {t,z}, {TI, FFDom::LB},         ib );
+        S.add_equation( OpP(u,z), {t,z}, {TI, FFDom::UB},         ib );
+        S.add_equation( u - qz,   {t,z}, {FFDom::LB, FFDom::ALL}, ii );
+        S.add_output( OpE( sqr( OpI( u, z ) )*p, t, TEND ) );
+        S.add_output( OpE( OpI( u, z ) + OpE( u, z, 0.3 ), t, TEND ) );
+        S.add_output( OpE( OpI( u, z )*exp( -t ) + t, t, TEND ) );
+        colloc_options( S );
+        if( !S.setup() ){ w = "setup: " + S.extract_error(); return false; }
+        std::vector<FFModel::InputVal> const in{ { p, { P } } };
+        auto const st = mode == 0? S.solve( in ): mode == 1? S.solve_fsens( in ): S.solve_asens( in );
+        if( st != DAESLV_IDAS::NORMAL ){ w = "solve: " + S.extract_error(); return false; }
+        for( int i = 0; i < 3; ++i ){ F[i] = S.val_function().at( i );  if( mode ) dF[i] = S.val_function_gradient().at( 0 ).at( i ); }
+        return S.nf() == 3;
+      }
+      catch( ... ){ w = "setup threw";  return false; } };
+    double F0[3], Ff[3], Fa[3], dF[3], dA[3], d0[3];  std::string w;
+    bool const rv = rodJ( 0, F0, d0, w ), rf = rv && rodJ( 1, Ff, dF, w ), ra = rf && rodJ( 2, Fa, dA, w );
+    check( "(J) three outputs set up and solve, value, forward and adjoint" + ( rv && rf && ra? std::string(): " -- " + w.substr( 0, 60 ) ), rv && rf && ra );
+    double ev = 1., ef = 1., ea = 1.;
+    if( rv && rf && ra ){
+      ev = ef = ea = 0.;
+      for( int i = 0; i < 3; ++i ){ ev = std::max( ev, rel( F0[i], Fe[i] ) );  ef = std::max( ef, rel( dF[i], dFe[i] ) );  ea = std::max( ea, rel( dA[i], dFe[i] ) ); }
+      std::cout << "    values " << F0[0] << " " << F0[1] << " " << F0[2] << "   max rel: value " << ev << " fwd " << ef << " adj " << ea << "\n";
+    }
+    check( "(J) values = closed forms, to 1e-9",            ev < 1e-9 );
+    check( "(J) forward gradients = closed forms, to 1e-8", ef < 1e-8 );
+    check( "(J) adjoint gradients = closed forms, to 1e-6", ea < 1e-6 );
   }
   std::cout << "==========  DAESLV_moltime: " << ( nfail? std::to_string( nfail ) + " FAILED": std::string( "ALL PASS" ) ) << "  ==========\n";
   return nfail? 1: 0;

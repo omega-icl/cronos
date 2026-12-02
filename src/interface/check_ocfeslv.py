@@ -461,6 +461,44 @@ for what, call, err in [
         check(True, "%s refused (%s)" % (what, err.__name__))
 
 # %% [markdown]
+# ## Sums and functions of integrals in an output
+#
+# An output is assembled element by element and summed: exact for a sum of integrals of one kind. Anything else is
+# either lifted into a hidden state (what is in-solve; the integral over t and space as the integral over t of that
+# state) or composed over its integrals (what exists after the solve only). `x = z t` on 3 x 2 elements: with
+# `B = int int x = 1/4`, `K = int x(., .3) dt = .15`, `C = int (int x dt)^2 dz = 1/12`.
+
+# %%
+def sums(outs, marching):
+    G9 = FFGraph(); t9, z9, x9 = G9.add_var("t"), G9.add_var("z"), G9.add_var("x")
+    S9 = OCFESLV(G9); S9.set_evolution_domain(t9)
+    S9.add_domain(t9, FFDom(0., 1., 3, FFDom.LGR, 4)); S9.add_domain(z9, FFDom(0., 1., 2, FFDom.LGL, 3))
+    S9.add_state(x9, [t9, z9])
+    S9.add_equation(OpP(x9, t9) - z9, [t9, z9], [FFDom.ALL - FFDom.LB, FFDom.ALL], OCFESLV.EqnOptions(Role.INTERIOR))
+    S9.add_equation(x9, [t9, z9], [FFDom.LB, FFDom.ALL], OCFESLV.EqnOptions(Role.INITIAL))
+    B9 = OpI(OpI(x9, t9), z9); K9 = OpI(OpE(x9, z9, .3), t9); C9 = OpI(pymcpp.sqr(OpI(x9, t9)), z9)
+    for o in outs(B9, K9, C9, x9, t9, z9): S9.add_output(o)
+    S9.options.SOLVE.MARCHING = marching; S9.options.DISPLAY_LEVEL = 0
+    try:
+        if not S9.setup(): return None
+        v9, i9 = S9.init()
+        return list(S9.val_functions()) if S9.solve(v9, i9).converged else None
+    except Exception:
+        return None
+
+def close(got, want):
+    return got is not None and len(got) == len(want) and max(abs(a - b) for a, b in zip(got, want)) < 1e-9
+
+lifted = lambda B, K, C, x, t, z: [pymcpp.sqr(B), 2. * B + 1., B * K, OpE(2. * OpI(x, z) + 1., t, 1.)]
+composed = lambda B, K, C, x, t, z: [C + K, pymcpp.exp(C), C / B]
+for marching in (False, True):
+    how = "marching" if marching else "monolithic"
+    check(close(sums(lifted, marching), [1. / 16., 1.5, .0375, 2.]),
+          "%s: B^2, 2 B + 1, B K, (2 int x dz + 1)(t = 1) = 1/16, 3/2, .0375, 2" % how)
+    check(close(sums(composed, marching), [1. / 12. + .15, math.exp(1. / 12.), 1. / 3.]),
+          "%s: C + K, exp(C), C / B = 1/12 + .15, e^(1/12), 1/3" % how)
+
+# %% [markdown]
 # ## Summary
 
 # %%

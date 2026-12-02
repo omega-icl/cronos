@@ -312,6 +312,87 @@ static bool outputs_along_t
   return ok;
 }
 
+// Outputs over a value reduced along t and DISTRIBUTED OVER SPACE (2 Dec 2026): x' = -p x at every z, x(0,z) = 1 + z, on
+// 2 x 3 Lobatto nodes in t and in z -- the node z = 1/2 is shared by two elements, and the value has one degree of
+// freedom there per element.  Each must be written from ITS OWN element's states: written from one element for both, the
+// value was the same on a continuous state, but the output rows' derivative (taken through the adjoint's scatters, which
+// give each copy its own element) had half the weight on each copy of the shared node where the differences have it all on
+// one.  Also an output COMPOSED over such an integral (a sum with another reduction, a function of it): each reduction a
+// part summed over its own elements, the output evaluated once.
+static bool outputs_over_space
+()
+{
+  bool ok = true;
+  std::cout << "\n-- FFOCFERES: outputs over a value reduced along t and distributed over space --\n";
+  for( int composed = 0; composed < 2; ++composed ){
+    FFGraph M;  OCFESLV oc( &M );  FFPartial OpP;  FFEval OpE;  FFIntegral OpI;
+    FFVar t = M.add_var( "t" ), z = M.add_var( "z" ), x = M.add_var( "x" ), p = M.add_var( "p" );
+    oc.add_domain( t, FFDom( 0., 1., 2, FFDom::LGL, 3 ) );  oc.set_evolution_domain( t );
+    oc.add_domain( z, FFDom( 0., 1., 2, FFDom::LGL, 3 ) );
+    oc.add_state( x, {t,z} );  oc.update_ref( x, 1. );  oc.add_input( p, {} );  oc.update_ref( p, .7 );
+    oc.add_equation( OpP( x, t ) + p * x, {t,z}, {FFDom::ALL - FFDom::LB, FFDom::ALL}, OCFESLV::EqnOptions( OCFESLV::EqnRole::INTERIOR, 0 ) );
+    oc.add_equation( x - 1. - z, {t,z}, {FFDom::LB, FFDom::ALL}, OCFESLV::EqnOptions( OCFESLV::EqnRole::INITIAL, 0 ) );
+    FFVar const It = OpI( x, t ), C = OpI( sqr( It ), z ), K = OpI( OpE( x, z, .3 ), t );
+    oc.add_output( C );                                      // the integral over space of a squared profile
+    if( !composed ) oc.add_output( OpI( z * OpE( x, t, 1. ), z ) );   // of a profile at a time, weighted
+    else{
+      oc.add_output( K );
+      oc.add_output( C + K );                                // composed: a sum with another reduction
+      oc.add_output( exp( C ) );                             // composed: a function of it
+    }
+    oc.options.SOLVE.MARCHING = false;  oc.options.SOLVE.RES_TOL = 1e-12;  oc.options.DISPLAY_LEVEL = 0;
+    std::vector<double> var, inp;
+    if( !oc.setup() || !oc.init( var, inp, nullptr ) ){ std::cerr << "ERROR: setup of the model with outputs over space\n"; return false; }
+    oc.set_input_values( p, { .7 }, inp.data() );
+    if( !oc.solve( var.data(), inp.data(), nullptr ).converged ){ std::cerr << "ERROR: solve of the model with outputs over space\n"; return false; }
+    size_t const nv = oc.n_colloc_sta(), ni = oc.n_colloc_inp(), ne = oc.n_colloc_eqn(), nf = oc.n_colloc_fct(), nc = nv + ni;
+    std::vector<double> const F = oc.val_functions();
+    if( composed ){     // a composed output is the sum / the function of its parts' own values
+      double const eC = F.size() == 4? std::max( std::fabs( F[2] - ( F[0] + F[1] ) ), std::fabs( F[3] - std::exp( F[0] ) ) ): 1.;
+      print_check( "C + K, exp( C ) = sum / function of the parts' values", eC, 1e-12, ok );
+    }
+
+    FFGraph G;  std::vector<FFVar> X( nv ), U( ni ), XU;
+    for( size_t i = 0; i < nv; ++i ) XU.push_back( X[i] = G.add_var( "X" + std::to_string( i ) ) );
+    for( size_t i = 0; i < ni; ++i ) XU.push_back( U[i] = G.add_var( "U" + std::to_string( i ) ) );
+    FFOCFERES Op;
+    std::vector<FFVar> R = Op( X, U, {}, &oc, FFOCFERES::SHALLOW, composed? "over_space_composed": "over_space" );
+    std::vector<double> z0( var );  z0.insert( z0.end(), inp.begin(), inp.end() );
+    std::vector<double> r0( ne + nf );  G.eval( R, r0, XU, z0 );
+    double ev = 0.;  for( size_t i = 0; i < nf && i < F.size(); ++i ) ev = std::max( ev, std::fabs( r0[ne+i] - F[i] ) );
+    print_check( std::string( composed? "composed": "profile" ) + ": output rows at the solution = the solver's values", ev, 1e-10, ok );
+
+    std::vector<double> FD( ( ne + nf ) * nc, 0. ), rp( ne + nf ), rm( ne + nf );
+    double const h = 1e-6;
+    for( size_t j = 0; j < nc; ++j ){
+      std::vector<double> zp( z0 ), zm( z0 );  zp[j] += h;  zm[j] -= h;
+      G.eval( R, rp, XU, zp );  G.eval( R, rm, XU, zm );
+      for( size_t i = 0; i < ne + nf; ++i ) FD[ i * nc + j ] = ( rp[i] - rm[i] ) / ( 2. * h );
+    }
+    auto dense = [&]( std::vector<unsigned> const& ir, std::vector<unsigned> const& jc, std::vector<FFVar> const& d ){
+      std::vector<double> dv( d.size(), 0. ), J( ( ne + nf ) * nc, 0. );
+      if( !d.empty() ) G.eval( d, dv, XU, z0 );
+      for( size_t k = 0; k < d.size(); ++k ) J[ size_t( ir[k] ) * nc + jc[k] ] = dv[k];
+      return J; };
+    auto rows_err = [&]( std::vector<double> const& J, size_t r0_, size_t r1_ ){
+      double e = 0.;  for( size_t i = r0_; i < r1_; ++i ) for( size_t j = 0; j < nc; ++j ) e = std::max( e, std::fabs( J[ i*nc+j ] - FD[ i*nc+j ] ) );
+      return e; };
+    auto sF = G.SFAD( R, XU );
+    std::vector<double> const JF = dense( std::get<0>( sF ), std::get<1>( sF ), std::get<2>( sF ) );
+    auto sB = G.SBAD( R, XU );
+    std::vector<double> const JB = dense( std::get<0>( sB ), std::get<1>( sB ), std::get<2>( sB ) );
+    if( !composed ){
+      print_check( "output rows over a profile (C, int z x(1,.) dz): forward vs FD", rows_err( JF, ne, ne + nf ), 1e-6, ok );
+      print_check( "output rows over a profile: reverse vs FD", rows_err( JB, ne, ne + nf ), 1e-6, ok );
+    }
+    else{
+      print_check( "composed output rows (C + K, exp C): forward vs FD", rows_err( JF, ne + 2, ne + nf ), 1e-6, ok );
+      print_check( "composed output rows: reverse vs FD", rows_err( JB, ne + 2, ne + nf ), 1e-6, ok );
+    }
+  }
+  return ok;
+}
+
 int main()
 {
   bool ok = true;
@@ -512,6 +593,7 @@ int main()
                              xAll, row_ref, jac_ref, col_store, nnz );
 
   ok &= outputs_along_t();
+  ok &= outputs_over_space();
 
   std::cout << "\nExternal collocation operation checks: "
             << ( ok? "PASS": "FAIL" ) << "\n";

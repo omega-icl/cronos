@@ -28,9 +28,20 @@
 //   and what cannot be moved is REFUSED by name:
 //     [6] d/dz ( ( INT_t x )^2 ) (z=.3)        (a derivative in space of an EXPRESSION of the reduction)
 //
+//   SUMS AND FUNCTIONS OF INTEGRALS (2 Dec 2026) -- an output is assembled element by element and summed, exact only for
+//   a sum of integrals of one kind.  With B = INT_t INT_z x = 1/4, K = INT_t x(.,.3) = .15, C = INT_z ( INT_t x )^2 = 1/12
+//   on two elements of z and three of t:
+//     [7] B^2 (was the sum of the elements' squares), 2 B + 1 (the 1 on every element), B K (under marching B was summed
+//         window by window, K as it then stood), ( 2 INT_z x + 1 )(t=1), ( INT_z x )(t=1) + B;  C + K, C / B;
+//         exp( C ), C K (refused: a hidden row held the integral over t).
+//         What is in-solve is LIFTED into a hidden state (the integral over t and space as INT_t J, J its spatial
+//         integral); what exists after the solve only (C) is a PART of the output, summed over its own elements, and
+//         the output is evaluated once over the parts' values.
+//     [8] steady, u'' = -1, u(0) = u(1) = 0 on three elements:  2 INT u + 1 = 7/6,  INT u + u(.3) = 1/12 + .105
+//
 //  x(t)   = t          (1-D cases [1],[2];  x from dx/dt=1, x(0)=0)
 //  x(t,z) = t          (2-D cases [3],[4];  z in [0,1] so INT_z x dz = t)
-//  x(t,z) = z t        (2-D cases [5],[6];  x from dx/dt=z, x(0,z)=0)
+//  x(t,z) = z t        (2-D cases [5],[6],[7];  x from dx/dt=z, x(0,z)=0)
 //
 //  Build: -DOCFE_OCFESLV_HEADER='"ocfeslv.hpp"'
 // ============================================================================
@@ -93,7 +104,7 @@ static void build_2d( FFGraph& DAG, OCFESLV& oc, FFVar& t, FFVar& z, FFVar& x )
 }
 
 // ---- shared 2-D model with a profile in z:  x(t,z)=z t,  t evolution (3 windows), z spatial --
-static void build_2d_profile( FFGraph& DAG, OCFESLV& oc, FFVar& t, FFVar& z, FFVar& x )
+static void build_2d_profile( FFGraph& DAG, OCFESLV& oc, FFVar& t, FFVar& z, FFVar& x, size_t const nez = 1, size_t const nnz = 4 )
 {
   t = DAG.add_var( "t" );
   z = DAG.add_var( "z" );
@@ -101,7 +112,7 @@ static void build_2d_profile( FFGraph& DAG, OCFESLV& oc, FFVar& t, FFVar& z, FFV
   FFPartial OpP;
   oc.set_evolution_domain( t );
   oc.add_domain( t, FFDom( 0., 1., 3, FFDom::LGR, 4 ) );
-  oc.add_domain( z, FFDom( 0., 1., 1, FFDom::LGL, 4 ) );
+  oc.add_domain( z, FFDom( 0., 1., nez, FFDom::LGL, nnz ) );
   oc.add_state ( x, { t, z } );
   oc.add_equation( OpP( x, t ) - z, { t, z }, { FFDom::ALL - FFDom::LB, FFDom::ALL },
                    OCFESLV::EqnOptions( OCFESLV::EqnRole::INTERIOR, 0 ) );
@@ -253,6 +264,91 @@ static void test_refuse_space_of_evolution()
            oc.setup_status() == OCFESLV::SetupStatus::CAPTURE_NESTED_REFUSED );
 }
 
+// ============================================================================
+//  [7] SUMS AND FUNCTIONS OF INTEGRALS: lifted, or composed over its parts
+// ============================================================================
+static void test_sums_of_integrals( bool const marching )
+{
+  std::cout << "\n[7] SUMS AND FUNCTIONS OF INTEGRALS, x = z t on 3 x 2 elements  ("
+            << ( marching ? "marching" : "monolithic" ) << ")\n";
+  FFIntegral OpI; FFEval OpE;
+  auto solve = [&]( OCFESLV& oc, size_t const nf, std::vector<double>& F ){
+    F.assign( nf, -1. );
+    set_opts( oc );  oc.options.SOLVE.MARCHING = marching;
+    if( !oc.setup() ) return false;
+    std::vector<double> vi, ii; oc.init( vi, ii, nullptr );
+    std::vector<double> xv = vi, iv = ii;
+    OCFESLV::SolveReport r = oc.solve( xv.data(), iv.empty() ? nullptr : iv.data(), nullptr );
+    if( !r.converged || oc.val_functions().size() != nf ) return false;
+    F = oc.val_functions();
+    return true; };
+  std::vector<double> F;
+  {   // what is in-solve: lifted
+    FFGraph DAG; OCFESLV oc( &DAG ); FFVar t, z, x; build_2d_profile( DAG, oc, t, z, x, 2, 3 );
+    FFVar const B = OpI( OpI( x, t ), z ), K = OpI( OpE( x, z, 0.3 ), t );
+    oc.add_output( sqr( B ) );
+    oc.add_output( 2.*B + 1. );
+    oc.add_output( B*K );
+    oc.add_output( OpE( 2.*OpI( x, z ) + 1., t, 1. ) );
+    oc.add_output( OpE( OpI( x, z ), t, 1. ) + B );
+    ok_flag( "five outputs over B: set up, converged", solve( oc, 5, F ) );
+    ok_near( "B^2                    == 1/16",  F[0], 1./16. );
+    ok_near( "2 B + 1                == 3/2",   F[1], 1.5 );
+    ok_near( "B K                    == .0375", F[2], 0.0375 );
+    ok_near( "(2 INT_z x + 1)(t=1)   == 2",     F[3], 2. );
+    ok_near( "(INT_z x)(t=1) + B     == 3/4",   F[4], 0.75 );
+  }
+  {   // what exists after the solve only: a part of the output
+    FFGraph DAG; OCFESLV oc( &DAG ); FFVar t, z, x; build_2d_profile( DAG, oc, t, z, x, 2, 3 );
+    FFVar const B = OpI( OpI( x, t ), z ), K = OpI( OpE( x, z, 0.3 ), t ), C = OpI( sqr( OpI( x, t ) ), z );
+    oc.add_output( C + K );
+    oc.add_output( C / B );
+    ok_flag( "C + K, C / B: set up, converged", solve( oc, 2, F ) );
+    ok_near( "C + K                  == 1/12+.15", F[0], 1./12. + 0.15 );
+    ok_near( "C / B                  == 1/3",      F[1], 1./3. );
+  }
+  {
+    FFGraph DAG; OCFESLV oc( &DAG ); FFVar t, z, x; build_2d_profile( DAG, oc, t, z, x, 2, 3 );
+    FFVar const K = OpI( OpE( x, z, 0.3 ), t ), C = OpI( sqr( OpI( x, t ) ), z );
+    oc.add_output( exp( C ) );
+    oc.add_output( C*K );
+    ok_flag( "exp( C ), C K: set up, converged", solve( oc, 2, F ) );
+    ok_near( "exp( C )               == e^(1/12)", F[0], std::exp( 1./12. ) );
+    ok_near( "C K                    == .0125",    F[1], 0.0125 );
+  }
+}
+
+// ============================================================================
+//  [8] the same in a steady model: a remainder beside an integral
+// ============================================================================
+static void test_steady_remainder()
+{
+  std::cout << "\n[8] STEADY  u'' = -1, u(0) = u(1) = 0 on 3 elements: 2 INT u + 1, INT u + u(.3)\n";
+  FFGraph DAG; OCFESLV oc( &DAG );
+  FFVar z = DAG.add_var( "z" ), u = DAG.add_var( "u(z)" );
+  FFPartial OpP; FFIntegral OpI; FFEval OpE;
+  oc.add_domain( z, FFDom( 0., 1., 3, FFDom::LGL, 4 ) );
+  oc.add_state ( u, { z } );
+  oc.add_equation( OpP( OpP( u, z ), z ) + 1., { z }, { FFDom::ALL - FFDom::LB - FFDom::UB }, OCFESLV::EqnOptions( OCFESLV::EqnRole::INTERIOR, 0 ) );
+  oc.add_equation( u, { z }, { FFDom::LB }, OCFESLV::EqnOptions( OCFESLV::EqnRole::BOUNDARY, 0 ) );
+  oc.add_equation( u, { z }, { FFDom::UB }, OCFESLV::EqnOptions( OCFESLV::EqnRole::BOUNDARY, 0 ) );
+  oc.add_output( 2.*OpI( u, z ) + 1. );
+  oc.add_output( OpI( u, z ) + OpE( u, z, 0.3 ) );
+  oc.options.DISPLAY_LEVEL = 0;
+  bool ok = oc.setup();
+  std::vector<double> F( 2, -1. );
+  if( ok ){
+    std::vector<double> vi, ii; oc.init( vi, ii, nullptr );
+    std::vector<double> xv = vi;
+    OCFESLV::SolveReport r = oc.solve( xv.data(), nullptr, nullptr );
+    ok = r.converged && oc.val_functions().size() == 2;
+    if( ok ) F = oc.val_functions();
+  }
+  ok_flag( "set up, converged", ok );
+  ok_near( "2 INT u + 1            == 7/6",       F[0], 7./6. );
+  ok_near( "INT u + u(.3)          == 1/12+.105", F[1], 1./12. + 0.105 );
+}
+
 int main()
 {
   std::cout << "===============================================================\n"
@@ -266,6 +362,9 @@ int main()
   test_space_of_evolution( true );
   test_space_of_evolution( false );
   test_refuse_space_of_evolution();
+  test_sums_of_integrals( true );
+  test_sums_of_integrals( false );
+  test_steady_remainder();
 
   std::cout << "\n  RESULT: " << ( g_fail == 0 ? "ALL PASS" : "FAIL" )
             << "  (" << g_fail << " failing checks)\n";

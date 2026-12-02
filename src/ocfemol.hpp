@@ -1957,6 +1957,33 @@ OCFEMOL::_split_output_time
             _fctSpatial.insert( _mFct.size() );
             T.sparts.push_back( _mFct.size() );  _mFct.push_back( part );   // a reduction at its root: its rows summed over the elements
           }
+          // WHAT ELSE hs READS (2 Dec 2026): a lumped state, an input, the evolution variable -- anything that is not
+          // a constant.  The declaration composes hs over VALUES, so each is a scalar part of its own too (its row is
+          // the variable itself).  hs over a parameter, t, or the state FFModel makes of an evaluation in space
+          // (`OpE( sqr( OpI( u, z ) ) * p, t, 1 )`, `OpE( OpI( u, z ) + OpE( u, z, .3 ), t, 1 )`) threw "missing variable".
+          { std::vector<FFVar> leaf, lph;
+            for( auto const* v : _dag->subgraph( 1, &T.hs ).v_indep ){
+              if( !v ) continue;
+              bool known = false;
+              for( auto const& q : T.sph ) if( q.id() == v->id() ){ known = true; break; }
+              for( auto const& c : _vCst ) if( c.id() == v->id() ){ known = true; break; }
+              if( known ) continue;
+              if( auto itv = _mVar.find( *v ); itv != _mVar.end() && !itv->second.empty() )
+                return fail( k, "its spatial part reads " + v->name() + ", distributed over space, outside a reduction in space" );
+              if( auto iti = _mInp.find( *v ); iti != _mInp.end() && !iti->second.empty() )
+                return fail( k, "its spatial part reads " + v->name() + ", distributed over space, outside a reduction in space" );
+              leaf.push_back( *v );
+              lph.push_back( _dag->add_var( "fct" + std::to_string( k ) + "_sleaf" + std::to_string( leaf.size() - 1 ) ) );
+            }
+            if( !leaf.empty() ){
+              T.hs = _dag->substitute( std::vector<FFVar>{ T.hs }, leaf, lph )[0];
+              for( size_t i = 0; i < leaf.size(); ++i ){
+                t_Fct part = base;  part.var = leaf[i];  part.point.clear();  part.side.clear();
+                _fctSpatial.insert( _mFct.size() );
+                T.sph.push_back( lph[i] );
+                T.sparts.push_back( _mFct.size() );  _mFct.push_back( part );
+              }
+            } }
           E = red[0];                                                 // a valid spatial part of its own; its rows are not read
         }
       } }

@@ -1002,6 +1002,15 @@ protected:
   //! the fields: exact), and the output reads J.  Reductions consuming the evolution direction are left to FFModel's
   //! capture, which already serves them (`f(cap)` at completion).  One consuming EVERY direction of its fields gets a
   //! lumped state and a domain-less row (10 Nov 2026).
+  //! (2 Dec 2026) THE TEST IS WHAT THE ELEMENT-WISE ASSEMBLY SUMS EXACTLY, not affinity alone: an output that is, up to
+  //! constants and parameters, a sum of integrals of ONE kind (the same directions, under the same reductions along
+  //! the evolution direction) -- see _sums_exactly().  Anything else is lifted: an affine REMAINDER (`2 int u dz + 1`:
+  //! the 1 was added on every element), an integral beside an evaluation, integrals of two kinds.  AN INTEGRAL OVER
+  //! THE EVOLUTION DIRECTION AND SPACE is a candidate too -- FFModel defers the integral over the evolution direction
+  //! alone, and that one is summed window by window under marching: where the output is not such a sum it becomes
+  //! `int J dt` with J the hidden state of its spatial integral, which FFModel then defers.  A reduction in space of
+  //! an expression that HOLDS a reduction along the evolution direction is never lifted: it exists after the solve
+  //! only (its row was refused, as a row the user did not write); OCFEBASE's assembly composes the output over it.
   bool _lift_nested_reductions
     ();
   //! @brief FFModel's declaration hook: the nested-reduction lift, before any check processes the declared rows.
@@ -4547,6 +4556,7 @@ OCFESLV::deep_copy_from
   ndx = 0;
   for( auto const& fct : _mFct )
     _sgFct[ndx++] = _dag->subgraph( 1, &fct.var );
+  _setup_fct_composition();        // the outputs composed over their reductions, and their parts' subgraphs, on the cloned DAG
 
   // Deep-copy classification and rebuild face-data pointers into the
   // destination symbol vectors.  When classification is not active, do not
@@ -4690,19 +4700,54 @@ OCFESLV::_lift_nested_reductions
   if( !dag || _usr._mFctUsr.empty() ) return true;
   bool const hasT = _usr._evolution_dom_setUsr;
   FFVar const tvar = hasT? _usr._evolution_dom_varUsr: FFVar();
-  auto is_spatial_reduction = [&]( FFOp const* op )->bool{
-    if( auto const* pi = mc::type_cast<FFIntegral const>( op ) ) return !pi->Indep().expr.empty() && !( hasT && pi->Indep().expr.count( tvar ) );
-    if( auto const* pe = mc::type_cast<FFEval const>( op ) )     return !pe->Coord().empty() && !( hasT && pe->Coord().count( tvar ) );
+  auto is_t_reduction = [&]( FFOp const* op )->bool{
+    if( !hasT ) return false;
+    if( auto const* pi = mc::type_cast<FFIntegral const>( op ) ) return pi->Indep().expr.count( tvar ) > 0;
+    if( auto const* pe = mc::type_cast<FFEval const>( op ) )     return pe->Coord().count( tvar ) > 0;
     return false; };
-  std::map<FFVar::pt_idVar,FFVar> lifted;                        // reduction node -> its hidden state, one per DISTINCT reduction
+  auto holds_t_reduction = [&]( FFVar const& a )->bool{
+    for( auto const* op : dag->subgraph( 1, &a ).l_op ) if( op && is_t_reduction( op ) ) return true;
+    return false; };
+  // the candidates: 1 an integral over space, 2 an evaluation in space, 3 an integral over the evolution direction AND
+  // space; 0 anything else -- a reduction along the evolution direction alone (FFModel's), and a reduction in space of
+  // an expression that holds one (it exists after the solve only: never a row)
+  auto candidate = [&]( FFOp const* op )->int{
+    if( auto const* pi = mc::type_cast<FFIntegral const>( op ) ){
+      if( pi->Indep().expr.empty() || !op->varin[0] ) return 0;
+      if( hasT && pi->Indep().expr.count( tvar ) ) return pi->Indep().expr.size() > 1? 3: 0;
+      return holds_t_reduction( *op->varin[0] )? 0: 1;
+    }
+    if( auto const* pe = mc::type_cast<FFEval const>( op ) ){
+      if( pe->Coord().empty() || !op->varin[0] || ( hasT && pe->Coord().count( tvar ) ) ) return 0;
+      return holds_t_reduction( *op->varin[0] )? 0: 2;
+    }
+    return 0; };
+  // a factor the assembly may carry outside a sum: constants and parameters only (the same on every element, and in
+  // every window of a march -- a deferred value is not: it is written as the windows go).  UNDER a reduction along the
+  // evolution direction the factor is taken with the sum at each time: anything that holds no reduction and none of
+  // the candidates -- a lumped state, an input over t
+  auto constlike = [&]( FFVar const& a, bool const inside )->bool{
+    if( a.cst() ) return true;
+    FFSubgraph const sg = dag->subgraph( 1, &a );
+    for( auto const* op : sg.l_op ) if( op && op->type == FFOp::EXTERN ) return false;
+    for( auto const* v : sg.v_indep ){
+      if( !v ) continue;
+      bool ok = false;
+      for( auto const& c : _usr._vCstUsr ) if( c.id() == v->id() ){ ok = true; break; }
+      if( !ok ){ auto iti = _usr._mInpUsr.find( *v );  ok = iti != _usr._mInpUsr.end() && ( iti->second.empty() || inside ); }
+      if( !ok && inside ) ok = _usr._mVarUsr.count( *v ) > 0;
+      if( !ok ) return false;
+    }
+    return true; };
+  std::map<FFVar::pt_idVar,FFVar> lifted;                        // reduction node -> what replaces it, one per DISTINCT reduction
   for( auto& fct : _usr._mFctUsr ){
     FFVar const E = fct.var;
     FFOp const* root = E.opdef().first;
     if( !root ) continue;
     std::vector<FFVar> cand;
-    for( auto const* op : dag->subgraph( 1, &E ).l_op ) if( op && is_spatial_reduction( op ) ) for( auto const* vo : op->varout ) if( vo ) cand.push_back( *vo );
+    for( auto const* op : dag->subgraph( 1, &E ).l_op ) if( op && candidate( op ) ) for( auto const* vo : op->varout ) if( vo ) cand.push_back( *vo );
     if( cand.empty() ) continue;
-    std::vector<FFVar> red;                                       // the OUTERMOST spatial reductions
+    std::vector<FFVar> red;                                       // the OUTERMOST candidates
     for( size_t i = 0; i < cand.size(); ++i ){
       bool inner = false;
       for( size_t j = 0; j < cand.size() && !inner; ++j ){
@@ -4712,7 +4757,7 @@ OCFESLV::_lift_nested_reductions
       }
       if( !inner ) red.push_back( cand[i] );
     }
-    // affine in them (every dE/dR free of the reductions): the element-wise assembly is exact -- leave it
+    // affine in them (every dE/dR free of the reductions) AND summed exactly by the element-wise assembly: leave it
     std::vector<FFVar> ph;  for( size_t i = 0; i < red.size(); ++i ) ph.push_back( dag->add_var( "nest_ph" + std::to_string( i ) ) );
     FFVar const h = dag->substitute( std::vector<FFVar>{ E }, red, ph )[0];
     std::vector<FFVar> dh;
@@ -4721,7 +4766,32 @@ OCFESLV::_lift_nested_reductions
     bool affine = dh.size() == ph.size();
     for( auto const& d : dh ){ if( !affine ) break;  if( d.cst() ) continue;
       for( auto const* v : dag->subgraph( 1, &d ).v_indep ) if( v && phid.count( v->id() ) ){ affine = false; break; } }
-    if( affine ) continue;
+    if( affine ){
+      // what an integral is summed as: its kind and the directions it consumes
+      std::map<FFVar::pt_idVar,std::string> term;
+      for( size_t i = 0; i < red.size(); ++i ){
+        auto const* pi = mc::type_cast<FFIntegral const>( red[i].opdef().first );
+        if( !pi ) continue;                                       // an evaluation: a value, not a sum over the elements
+        std::string sg = "int";
+        for( auto const& [dv, o] : pi->Indep().expr ) sg += ":" + dv.name() + "^" + std::to_string( o );
+        term[ ph[i].id() ] = sg;
+      }
+      if( term.empty() ) continue;                                // evaluations only: FFModel makes each a state, nothing is summed
+      std::string sg;
+      if( _sums_exactly( h, sg,
+            [&]( FFVar const& v, std::string& s ){ auto it = term.find( v.id() );  if( it == term.end() ) return false;  s = it->second;  return true; },
+            constlike,
+            [&]( FFOp const* op, std::string& s ){              // a reduction along the evolution direction ALONE around a sum
+              if( !hasT ) return false;
+              if( auto const* pi = mc::type_cast<FFIntegral const>( op ) ){
+                if( pi->Indep().expr.size() != 1 || !pi->Indep().expr.count( tvar ) ) return false;
+                s = "int_t";  return true; }
+              if( auto const* pe = mc::type_cast<FFEval const>( op ) ){
+                if( pe->Coord().size() != 1 || !pe->Coord().count( tvar ) ) return false;
+                std::ostringstream os;  os << std::setprecision( 17 ) << "at_t=" << pe->Coord().at( tvar ) << "/" << pe->side( tvar );
+                s = os.str();  return true; }
+              return false; } ) ) continue;
+    }
     // the hidden states, one per distinct reduction, over the directions the reduction does not consume
     std::vector<FFVar> sub;
     for( auto const& r : red ){
@@ -4729,7 +4799,17 @@ OCFESLV::_lift_nested_reductions
       if( itl != lifted.end() ){ sub.push_back( itl->second ); continue; }
       FFOp const* op = r.opdef().first;
       std::set<FFVar,lt_FFVar> consumed, remaining;
-      if( auto const* pi = mc::type_cast<FFIntegral const>( op ) ) for( auto const& [dv, o] : pi->Indep().expr ) consumed.insert( dv );
+      // an integral over the evolution direction AND space: the hidden state is its SPATIAL integral, at every time, and
+      // the output reads the integral of that state over the evolution direction -- a deferred value (FFModel)
+      bool const over_t = candidate( op ) == 3;
+      FFVar pinned = r;                                           // what the hidden state is pinned to
+      if( auto const* pi = mc::type_cast<FFIntegral const>( op ) ){
+        FFIntegral::t_SMon space;
+        for( auto const& [dv, o] : pi->Indep().expr ){
+          if( over_t && dv.id() == tvar.id() ) continue;
+          consumed.insert( dv );  space += FFIntegral::t_SMon( dv, o ); }
+        if( over_t ){ FFIntegral OpS;  pinned = OpS( *op->varin[0], space ); }
+      }
       if( auto const* pe = mc::type_cast<FFEval const>( op ) )     for( auto const& [dv, c] : pe->Coord() ) consumed.insert( dv );
       FFVar const operand = *op->varin[0];
       for( auto const* v : dag->subgraph( 1, &operand ).v_indep ){
@@ -4754,9 +4834,11 @@ OCFESLV::_lift_nested_reductions
       FFVar J = dag->add_var( "nest_" + std::to_string( lifted.size() ) );
       std::vector<FFVar> doms( remaining.begin(), remaining.end() );
       std::vector<int> masks( doms.size(), FFDom::ALL );
-      if( doms.empty() ){ add_state( J, {} );  update_ref( J, refJ );  add_equation( J - r, {}, {}, EqnOptions( EqnRole::INTERIOR, 0 ) ); }
-      else{ add_state( J, doms );  update_ref( J, refJ );  add_equation( J - r, doms, masks, EqnOptions( EqnRole::INTERIOR, 0 ) ); }
-      lifted.emplace( r.id(), J );  sub.push_back( J );
+      if( doms.empty() ){ add_state( J, {} );  update_ref( J, refJ );  add_equation( J - pinned, {}, {}, EqnOptions( EqnRole::INTERIOR, 0 ) ); }
+      else{ add_state( J, doms );  update_ref( J, refJ );  add_equation( J - pinned, doms, masks, EqnOptions( EqnRole::INTERIOR, 0 ) ); }
+      FFVar repl = J;
+      if( over_t ){ FFIntegral OpT;  repl = OpT( J, tvar ); }
+      lifted.emplace( r.id(), repl );  sub.push_back( repl );
       if( options.DISPLAY_LEVEL >= 1 )
         std::cerr << "OCFESLV::setup ** nested reduction " << _expr_text( dag, r ) << " of an output lifted into the hidden state " << J.name()
                   << " (an algebraic row at every node of its " << doms.size() << " remaining direction(s))" << std::endl;
@@ -7309,6 +7391,13 @@ OCFESLV::_fill_captures( double const* var, double* inp, double const* cst,
                        int k, std::vector<int> const& cap_window ) const
 {
   if( _deferredValue.empty() || !inp ) return;
+  // A value distributed over space has, at a node two elements share, one degree of freedom per element: EACH READS ITS
+  // OWN ELEMENT (as sample_input does for a marching transfer, and as the transposed scatters of the adjoint do).  Read
+  // at the coordinate itself both copies took one element's states -- the same number where the states are continuous,
+  // but not the map whose transpose the adjoint applies: the derivative of an output over such a value, taken through
+  // those scatters (deferred_value_weights(), FFOCFERES's output rows), put half the weight on each copy where finite
+  // differences have it all on one; and a source that jumps across the boundary (a one-sided derivative) lost a side.
+  struct t_OwnElement { bool& f; bool const was; t_OwnElement( bool& b ): f( b ), was( b ){ f = true; } ~t_OwnElement(){ f = was; } } const own( _sampleOwnElement );
   auto const edit = ( _evolution_dom_var.dag() ? _mDom.find( _evolution_dom_var ) : _mDom.end() );
   for( size_t li = 0; li < _deferredValue.size(); ++li ){
     t_DeferredValue const& C = _deferredValue[li];
@@ -7365,6 +7454,7 @@ OCFESLV::_fill_capture_sens( double const* s_var, int k,
                            std::vector<int> const& cap_window, double* dcap ) const
 {
   if( _deferredValue.empty() || !dcap ) return;
+  struct t_OwnElement { bool& f; bool const was; t_OwnElement( bool& b ): f( b ), was( b ){ f = true; } ~t_OwnElement(){ f = was; } } const own( _sampleOwnElement );   // as _fill_captures
   auto const edit = ( _evolution_dom_var.dag() ? _mDom.find( _evolution_dom_var ) : _mDom.end() );
   for( size_t li = 0; li < _deferredValue.size(); ++li ){
     t_DeferredValue const& C = _deferredValue[li];

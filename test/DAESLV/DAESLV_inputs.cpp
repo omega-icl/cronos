@@ -12,6 +12,9 @@
 //     and under OCFESLV the row read ZERO).  Along t, on an integrator: REFUSED BY NAME for an input with more than
 //     one value per element (ODESLV and DAESLV integrated x' = OpP( g, t ) to x(0), silently; a constraint x - g(t)
 //     reduced from index 2 gave x(1) = 0 for g(1)); zero, as it is on each element, for one held piecewise constant.
+//  G  A ROW THAT READS AN INPUT ON ITS OWN NODES (3 Dec 2026): the row is written on the ROW's nodes.  (Under the method
+//     of lines the remainder of u_t = w(z) came out on w's nodes -- 6 values for 15 rows -- and an input on MORE nodes
+//     than the state set the grid of any row that read it: setup failed.)
 #include <cmath>
 #include <iomanip>
 #include <iostream>
@@ -271,6 +274,52 @@ int main()
       M.options.DISPLAY_LEVEL = 0;
       std::cout << "    (the refusal that follows is the check)\n";
       check_bool( "MoL u_t = OpP( g, t ) ( 1 + z ): refused at setup", !M.setup() ); }
+  }
+
+
+  // ---------------------------------------------------------------- G  a row reading an input on its own nodes
+  { std::cout << "\n--- G. a row that reads an input on its own nodes: written on the row's nodes\n";
+    FFPartial OpP; FFIntegral OpI; int const TI = FFDom::ALL - FFDom::LB;
+    auto io=FFModel::EqnOptions(FFModel::EqnRole::INTERIOR,0), ii=FFModel::EqnOptions(FFModel::EqnRole::INITIAL,0);
+    FFDom const ZD( 0., 1., 3, FFDom::LGL, 5 );
+    std::vector<double> const w2{ 0.1, 0.3, 0.3, 0.2, 0.2, 0.8 };       // 2 nodes per element: int w dz = 19/60, w(1) - w(0) = .7
+    std::vector<double> w6;                                             // 6 nodes per element: w = 1 + z^2
+    { FFDom ZQ( ZD ); ZQ.set_lgnodes( FFDom::LGL, 6 );
+      for( size_t e = 0; e < ZD.n_elem; ++e ) for( double zn : ZQ.lgnodes( ZD.elem_lo( e ), ZD.elem_up( e ) ) ) w6.push_back( 1. + zn*zn ); }
+    char const* nm[5] = { "MoL u_t = w, w on 2 nodes (u on 5): int u(1,.) = int w", "MoL u_t = OpP( w, z ), w on 2 nodes: w(1) - w(0)",
+                          "MoL u_t = w, w = 1 + z^2 on 6 nodes: 4/3", "MoL u_t = w + u/2, w on 6 nodes", "MoL u_t = w u, w on 6 nodes, u(0) = 1" };
+    double const want[5] = { 19./60., 0.7, 4./3., 0., 0. };
+    double val[5] = { 0., 0., 0., 0., 0. };  bool ok[5];
+    for( int form = 0; form < 5; ++form ){
+      FFGraph G; DAESLV_IDAS M; M.set_dag( &G );
+      FFVar t=G.add_var("t"), z=G.add_var("z"), u=G.add_var("u"), w=G.add_var("w");
+      M.add_domain( t, FFDom( 0., 1., 2, FFDom::LGR, 3 ) ); M.add_domain( z, ZD ); M.set_evolution_domain( t );
+      M.add_state( u, {t,z} ); M.update_ref( u, form == 4? 1.: 0. );
+      M.add_input( w, {z}, FFDom::LGL, form < 2? 2: 6 );
+      M.add_equation( OpP(u,t) - ( form == 0 || form == 2? w: form == 1? OpP( w, z ): form == 3? w + 0.5*u: w*u ), {t,z}, {TI, FFDom::ALL}, io );
+      M.add_equation( u - ( form == 4? 1.: 0. ), {t,z}, {FFDom::LB, FFDom::ALL}, ii );
+      M.add_output( OpI( u, z ), {t}, {1.} );
+      M.options.DISPLAY_LEVEL = 0; M.options.SOLVE.RTOL = M.options.SOLVE.ATOL = 1e-11;
+      ok[form] = M.setup() && M.solve( std::vector<FFModel::InputVal>{ { w, form < 2? w2: w6 } } ) == DAESLV_IDAS::NORMAL;
+      if( ok[form] ) val[form] = M.val_function().at( 0 );
+      else std::cout << "    " << nm[form] << ": setup or solve failed\n";
+    }
+    // the references of the last two: the same rows with w written through the coordinate, on the states' nodes
+    double ref[2] = { 0., 0. };  bool okr = true;
+    for( int form = 3; form < 5; ++form ){
+      FFGraph G; DAESLV_IDAS M; M.set_dag( &G );
+      FFVar t=G.add_var("t"), z=G.add_var("z"), u=G.add_var("u");
+      M.add_domain( t, FFDom( 0., 1., 2, FFDom::LGR, 3 ) ); M.add_domain( z, ZD ); M.set_evolution_domain( t );
+      M.add_state( u, {t,z} ); M.update_ref( u, form == 4? 1.: 0. );
+      M.add_equation( OpP(u,t) - ( form == 3? ( 1. + sqr( z ) ) + 0.5*u: ( 1. + sqr( z ) )*u ), {t,z}, {TI, FFDom::ALL}, io );
+      M.add_equation( u - ( form == 4? 1.: 0. ), {t,z}, {FFDom::LB, FFDom::ALL}, ii );
+      M.add_output( OpI( u, z ), {t}, {1.} );
+      M.options.DISPLAY_LEVEL = 0; M.options.SOLVE.RTOL = M.options.SOLVE.ATOL = 1e-11;
+      if( M.setup() && M.solve( std::vector<double>{} ) == DAESLV_IDAS::NORMAL ) ref[form-3] = M.val_function().at( 0 ); else okr = false;
+    }
+    for( int form = 0; form < 3; ++form ){ if( ok[form] ) check( nm[form], val[form], want[form], 1e-8 ); else ++n_fail; }
+    check_bool( "the two references (w through the coordinate) solve", okr );
+    for( int form = 3; form < 5; ++form ){ if( ok[form] && okr ) check( nm[form], val[form], ref[form-3], 1e-8 ); else ++n_fail; }
   }
 
   std::cout << "\n==========  DAESLV_inputs: " << n_pass << " passed, " << n_fail << " failed -- "

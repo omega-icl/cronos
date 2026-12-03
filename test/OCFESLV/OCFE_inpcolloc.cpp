@@ -7,6 +7,9 @@
 //      values, along a space direction or along t.  (The order reduction's chain rule took the coordinate and the
 //      STATES for its leaves: a bare OpP( g, z ) was ZERO in a row, a product lost the input's part -- silently.  The
 //      high-index reduction lost the input's rate the same way, and its audit counted input columns as unknowns.)
+//  (f) AN INPUT ON MORE NODES THAN THE STATE (3 Dec 2026), checked: the row is written on the ROW's nodes.  (The input's
+//      finer grid became the residual's: "attempted to emit more residual rows than _nCollEqn", setup failed.  With as
+//      many nodes of another family the row was collocated at the input's nodes when written input first, silently.)
 #include <iostream>
 #include <iomanip>
 #include <cmath>
@@ -115,6 +118,75 @@ static void derivatives_of_inputs()
   std::cout << "  (e): " << n_pass << " passed, " << n_fail << " failed\n";
 }
 
+// (f) an input on more nodes than the state
+static void finer_inputs()
+{
+  std::cout << "\n(f) an input on more nodes than the state: the row is written on the row's nodes\n";
+  FFPartial OpP; FFEval OpE; FFIntegral OpI;
+  OCFESLV::EqnOptions const io( OCFESLV::EqnRole::INTERIOR, 0 ), ib( OCFESLV::EqnRole::BOUNDARY, 0 ), ii( OCFESLV::EqnRole::INITIAL, 0 );
+  // x' = -x + w(t), x(0) = 0, w = t^2: x(1) = 1 - 2/e.  x on 5 Radau nodes; w on 7 of its own, or on the states'
+  double xs[4] = { -1., -1., -1., -1. };
+  for( int form = 0; form < 4; ++form ){
+    FFGraph G; OCFESLV S( &G );
+    FFVar t = G.add_var( "t" ), x = G.add_var( "x" ), w = G.add_var( "w" );
+    S.add_domain( t, FFDom( 0., 1., 4, FFDom::LGR, 5 ) ); S.set_evolution_domain( t );
+    S.add_state( x, {t} ); S.update_ref( x, 0. );
+    if( form < 2 ) S.add_input( w, {t}, FFDom::LGL, 7 ); else S.add_input( w, {t} );
+    S.update_ref( w, [t]( OCFESLV::t_Coord const& c ){ return c.at( t )*c.at( t ); } );
+    S.add_equation( OpP( x, t ) + x - w, {t}, { FFDom::ALL - FFDom::LB }, io ); S.add_equation( x, {t}, { FFDom::LB }, ii );
+    S.options.DISPLAY_LEVEL = 0;  S.options.SOLVE.RES_TOL = 1e-13;  S.options.SOLVE.MARCHING = ( form & 1 );
+    if( !S.setup() ){ std::cout << "    form " << form << ": setup failed\n"; continue; }
+    std::vector<double> var, inp;  S.init( var, inp );
+    if( !S.solve( var.data(), inp.data(), nullptr ).converged ) continue;
+    OCFESLV::t_Coord c;  c[t] = 1.;  xs[form] = S.eval_solution( x, c );
+  }
+  check( "x' = -x + w, w = t^2 on 7 nodes (x on 5), monolithic: 1 - 2/e", xs[0], 1. - 2./std::exp( 1. ), 1e-6 );
+  check( "... marching", xs[1], 1. - 2./std::exp( 1. ), 1e-6 );
+  check( "... = w on the states' nodes (t^2 is exact on both), monolithic", xs[0], xs[2], 1e-12 );
+  check( "... marching", xs[1], xs[3], 1e-12 );
+  // a coefficient on more nodes than the field: u_t = ( w u_z )_z, w = 1 + z, u = 0 at both ends, u(0,z) = sin pi z
+  double us[2] = { -1., -2. };
+  for( int form = 0; form < 2; ++form ){
+    FFGraph G; OCFESLV S( &G );
+    FFVar t = G.add_var( "t" ), z = G.add_var( "z" ), u = G.add_var( "u" ), w = G.add_var( "w" );
+    S.add_domain( t, FFDom( 0., .2, 2, FFDom::LGR, 3 ) ); S.add_domain( z, FFDom( 0., 1., 3, FFDom::LGL, 5 ) ); S.set_evolution_domain( t );
+    S.add_state( u, {t,z} ); S.update_ref( u, .5 );
+    if( form == 0 ) S.add_input( w, {z}, FFDom::LGL, 7 ); else S.add_input( w, {z} );
+    S.update_ref( w, [z]( OCFESLV::t_Coord const& c ){ return 1. + c.at( z ); } );
+    int const TI = FFDom::ALL - FFDom::LB, ZI = FFDom::ALL - FFDom::LB - FFDom::UB;
+    S.add_equation( OpP( u, t ) - OpP( w*OpP( u, z ), z ), {t,z}, {TI, ZI}, io );
+    S.add_equation( u, {t,z}, {TI, FFDom::LB}, ib ); S.add_equation( u, {t,z}, {TI, FFDom::UB}, ib );
+    S.add_equation( u - sin( 3.14159265358979*z ), {t,z}, {FFDom::LB, FFDom::ALL}, ii );
+    S.add_output( OpE( OpI( u, z ), t, .2 ) );
+    S.options.DISPLAY_LEVEL = 0;  S.options.SOLVE.RES_TOL = 1e-12;
+    if( !S.setup() ){ std::cout << "    coefficient form " << form << ": setup failed\n"; continue; }
+    std::vector<double> var, inp;  S.init( var, inp );
+    if( !S.solve( var.data(), inp.data(), nullptr ).converged ) continue;
+    us[form] = S.val_function().at( 0 );
+  }
+  check( "u_t = ( w u_z )_z, w = 1 + z on 7 nodes (u on 5) = w on the states' nodes", us[0], us[1], 1e-10 );
+  // as many nodes as the state, of another family: the row does not depend on the order it is written in
+  double xo[3] = { -1., -2., -3. };
+  for( int form = 0; form < 3; ++form ){
+    FFGraph G; OCFESLV S( &G );
+    FFVar t = G.add_var( "t" ), x = G.add_var( "x" ), w = G.add_var( "w" );
+    S.add_domain( t, FFDom( 0., 1., 4, FFDom::LGR, 5 ) ); S.set_evolution_domain( t );
+    S.add_state( x, {t} ); S.update_ref( x, 0. );
+    if( form < 2 ) S.add_input( w, {t}, FFDom::LGL, 5 ); else S.add_input( w, {t} );
+    S.update_ref( w, [t]( OCFESLV::t_Coord const& c ){ return c.at( t )*c.at( t ); } );
+    S.add_equation( form == 1? w - x - OpP( x, t ): OpP( x, t ) + x - w, {t}, { FFDom::ALL - FFDom::LB }, io );
+    S.add_equation( x, {t}, { FFDom::LB }, ii );
+    S.options.DISPLAY_LEVEL = 0;  S.options.SOLVE.RES_TOL = 1e-13;
+    if( !S.setup() ){ std::cout << "    order form " << form << ": setup failed\n"; continue; }
+    std::vector<double> var, inp;  S.init( var, inp );
+    if( !S.solve( var.data(), inp.data(), nullptr ).converged ) continue;
+    OCFESLV::t_Coord c;  c[t] = 1.;  xo[form] = S.eval_solution( x, c );
+  }
+  check( "w on 5 Lobatto nodes (x on 5 Radau): the row written input first = state first", xo[1], xo[0], 1e-12 );
+  check( "... = w on the states' nodes", xo[1], xo[2], 1e-12 );
+  std::cout << "  (e) + (f): " << n_pass << " passed, " << n_fail << " failed\n";
+}
+
 int main()
 {
   std::cout << "OCFESLV ** header: " << OCFESLV::HEADER_ID << "\n";
@@ -132,5 +204,6 @@ int main()
   oc.add_domain( t, FFDom( 0., 1., 2, FFDom::LGL, 5 ) );   // redeclared coarser, higher order
   std::cout << "setup #3: " << oc.setup() << "\n";  report( "after domain redeclared", oc, u, x );
   derivatives_of_inputs();
+  finer_inputs();
   return n_fail? 1: 0;
 }

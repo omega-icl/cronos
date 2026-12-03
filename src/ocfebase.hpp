@@ -1416,6 +1416,34 @@ protected:
       std::vector<OCVar<U>>& OCdom, std::vector<OCVar<U>>& OCcst )
     const;
 
+  //! @brief A row's residual on the ROW's nodes (3 Dec 2026).  The arithmetic keeps, along a direction two operands
+  //! share, the grid with more nodes; a residual can therefore come back on an INPUT's own nodes -- fewer than the
+  //! row's when the row reads nothing else along that direction (the method of lines' remainder of u_t = w(z): 6 values
+  //! for 15 rows), more whenever the input is the finer one (OCFESLV too) -- and the rows were then written from a
+  //! vector of the wrong length: setup failed ("row-count imbalance", "more residual rows than _nCollEqn").  With as
+  //! many nodes of another family the first operand's grid is kept: the row was collocated at the input's nodes when
+  //! written input first, silently (2e-7 on x' = -x + w).  Here the residual's interpolant is evaluated at the nodes
+  //! of the equations' collocation, direction by direction; a residual already on them is left as it is.
+  template <typename U>
+  void _on_row_nodes
+    ( OCVar<U>& R )
+    const
+    {
+      if( R.dom().empty() ) return;
+      auto dout = R.dom();
+      bool any = false;
+      for( auto& [pd, od] : dout ){
+        auto const it = pd? _mDom.find( *pd ): _mDom.end();
+        if( it == _mDom.end() || !od || od == &it->second ) continue;
+        if( od->n_node == it->second.n_node && od->type == it->second.type ) continue;   // the same nodes
+        od = &it->second;  any = true;
+      }
+      if( !any ) return;
+      std::vector<U> c;
+      if( !OCBase::lift_colloc( c, R.coef(), dout, R.dom(), true ) ) throw Exceptions( Exceptions::INTERNAL );
+      R.set( *this, dout, c.data() );
+    }
+
   //! @brief Templated evaluation of collocated equation residuals
   template <typename U>
   void _eval_eqn
@@ -16862,6 +16890,7 @@ const
                       _vInp.size(), _vInp.data(), OCinp.data(),
                       _vCst.size(), _vCst.data(), OCcst.data(),
                       _vDom.size(), _vDom.data(), OCdom.data() );
+        _on_row_nodes( OCres );   // an input on its own nodes may have set the residual's grid
       };
 
       // section 4 (OpEval): point-reduced directions of this equation.  pt_el pins the resident

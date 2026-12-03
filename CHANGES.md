@@ -2,6 +2,36 @@
 
 ## Unreleased
 
+### A row that reads an input on its own nodes is written on the row's nodes
+
+* **A row's residual came back on an INPUT's nodes, and the rows were written from it as it stood.** The arithmetic on
+  collocated values keeps, along a direction two operands share, the grid with more nodes. So a row that reads an input
+  with MORE nodes than the states along a direction did not set up, whatever else it reads, on OCFESLV and under the
+  method of lines alike (`x' = -x + w(t)`, w on 7 nodes, x on 5: "attempted to emit more residual rows than
+  _nCollEqn"); and under the method of lines, where `u_t` goes to the mass matrix, a remainder that reads ONLY an input
+  on FEWER nodes did not either (`u_t = w(z)`, `u_t = OpP( w, z )`: "row-count imbalance", 6 values for 15 rows). Both
+  loud.
+* **Silent:** an input on AS MANY nodes as the states, of another family (states Radau, input Lobatto). The grid of the
+  first operand is kept, so a row written with the input first was collocated at the input's nodes: `w - x - x' = 0`
+  gave `x(1) = 0.2642407515` and `x' + x - w = 0` gave `0.2642409521`, w = t^2 on 5 nodes each (2e-7, the size of the
+  discretisation error here; 5e-7 with Gauss nodes).
+* **Now the residual of every row is brought onto the nodes of the equations' collocation** after it is evaluated
+  (`OCFEBASE::_on_row_nodes`): its interpolant on each element is evaluated at those nodes, direction by direction --
+  interpolated up from fewer nodes, sampled from more. A residual already on them is not touched. The three cases
+  above set up and equal the same row with the input declared on the states' nodes (to 1e-12 where both grids hold the
+  input exactly), and the order a row is written in no longer matters.
+* What this means for an input FINER than the states: the row is the collocation, at the states' nodes, of the
+  expression with the input's own interpolant in it. Nothing is gained on the row's order by the extra nodes; the
+  input's values between the states' nodes are seen through that interpolant only.
+* The entry below says "Not changed, found on the way: under the method of lines a row whose remainder reads ONLY an
+  input on its own nodes ... does not set up": it does now.
+* Not changed: under the method of lines `u_t = p` (a parameter) and `u_t = 1` are refused by the model's check ("DOMAIN
+  VARIABLE z DECLARED BUT NOT USED IN EQUATION"): the remainder reads nothing over z.
+* No other driver of the corpora has such a row: a census over 105 drivers of OCFESLV and of the method of lines, the
+  24 that give an input its own nodes among them, found every residual on its row's nodes; their outputs are unchanged.
+* **Gates:** `OCFE_inpcolloc` (f), 7 checks, 7 failing before; `DAESLV_inputs` G, 6 checks, 5 failing before.
+
+
 ### The derivative of an input in a row
 
 * **A derivative of an INPUT in a row was zero, silently.** The order reduction's chain rule on a first derivative took

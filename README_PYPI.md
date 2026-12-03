@@ -42,6 +42,8 @@ for building from source.
   resulting DAE integrated in time -- from the same declaration as `OCFESLV` takes.
 * **PDE and DAE models by space-time collocation** (`OCFESLV`): orthogonal collocation on finite elements, solved as
   one system or by marching through the time elements.
+* **Moving meshes** (`set_moving_mesh`): element boundaries that follow the solution, from the same declaration, on
+  both PDE solvers.
 * **Sensitivities**, forward and adjoint, of the outputs with respect to the inputs, set and read by name.
 * **Embedding** (`FFODESLV`, `FFDAESLV`, `FFOCFESLV`): a solver as an operation of a pymcpp graph, to compose,
   evaluate in parallel and differentiate.

@@ -4,9 +4,13 @@
 // Gates: (A) the internal path reproduces the explicit one -- OCFEMOL + export_semidiscrete + DAESLV, on the same
 // declarations -- BIT FOR BIT at every stage time, through solve(P) and through the by-name solve; (B) ODESLV refuses
 // such a model, naming DAESLV; (C) what 7'b does not take yet -- inputs, outputs -- is refused by name.
+// (H) constants by name (2 Dec 2026): a constant of the model takes its value at the solve, as on OCFESLV and on a
+// pointwise model -- with or without a declared value, beside an input over t.
 #include <iostream>
 #include <iomanip>
 #include <cmath>
+#include <optional>
+#include <memory>
 #include "daeslv_idas.hpp"
 #include "odeslv_cvodes.hpp"
 #include "ocfeslv.hpp"
@@ -305,6 +309,71 @@ int main()
     }
     check( ok && d == 0., "(C) outputs distributed over t: u(t_k, 1) and the field at the " + std::to_string( nst )
                           + " stage times, the stored states bit for bit" + ( ok? std::string(): " -- " + S.extract_error() ) );
+  }
+  {
+    // (H) u_t = a u_zz + p e^-t, zero flux, u(0,z) = 1 + cos(pi z)/2, a a CONSTANT: int u dz (T) = 1 + p (1 - e^-T)
+    // whatever a, int u^2 dz (T) = (1 + p (1 - e^-T))^2 + e^(-2 a pi^2 T)/8.  The method of lines composed the DECLARED
+    // value into its rows as a number -- 0 where none was declared, silently -- refused one by name, and refused any
+    // constant beside an input over t.
+    double const PL = 0.7, PI = 3.14159265358979323846;
+    struct R { bool ok = false; std::string why; std::vector<double> f; };
+    auto run = [&]( bool ocfe, std::optional<double> declared, std::optional<double> by_name, bool tvar ) -> R {
+      R r;
+      try{
+        FFGraph G;  FFPartial OpP;  FFIntegral OpI;
+        FFVar t = G.add_var( "t" ), z = G.add_var( "z" ), u = G.add_var( "u" ), p = G.add_var( "p" ), a = G.add_var( "a" ), g = G.add_var( "g" );
+        std::unique_ptr<FFModel> M;  DAESLV_IDAS* D = nullptr;  OCFESLV* O = nullptr;
+        if( ocfe ){ O = new OCFESLV( &G );  M.reset( O ); } else { D = new DAESLV_IDAS( &G );  M.reset( D ); }
+        M->add_domain( t, FFDom( 0., TEND, 8, FFDom::LGR, 3 ) );  M->add_domain( z, FFDom( 0., 1., 2, FFDom::LGL, 6 ) );
+        M->set_evolution_domain( t );
+        M->add_state( u, {t,z} );  M->update_ref( u, 1. );  M->add_input( p, {}, 1. );
+        if( tvar ) M->add_input( g, {t}, FFDom::LGL, 1, 0. );
+        M->set_constant( { a }, declared? std::vector<double>{ *declared }: std::vector<double>{} );
+        int const TI = FFDom::ALL - FFDom::LB, ZI = FFDom::ALL - FFDom::LB - FFDom::UB;
+        FFModel::EqnOptions io( FFModel::EqnRole::INTERIOR, 0 ), ib( FFModel::EqnRole::BOUNDARY, 0 ), ii( FFModel::EqnRole::INITIAL, 0 );
+        M->add_equation( OpP( u, t ) - a*OpP( OpP( u, z ), z ) - p*exp( -t ) - ( tvar? 0.*g: FFVar( 0. ) ), {t,z}, {TI, ZI}, io );
+        M->add_equation( OpP( u, z ), {t,z}, {TI, FFDom::LB}, ib );  M->add_equation( OpP( u, z ), {t,z}, {TI, FFDom::UB}, ib );
+        M->add_equation( u - 1. - 0.5*cos( PI*z ), {t,z}, {FFDom::LB, FFDom::ALL}, ii );
+        M->add_output( OpI( u, z ), {t}, {TEND} );  M->add_output( OpI( sqr( u ), z ), {t}, {TEND} );
+        std::vector<FFModel::InputVal> in{ { p, {PL} } };
+        if( tvar ) in.push_back( { g, std::vector<double>( 8, 0. ) } );
+        if( by_name ) in.push_back( { a, {*by_name} } );
+        if( D ){
+          D->options.DISPLAY_LEVEL = 0;  D->options.SOLVE.VERBOSE = 0;  D->options.SOLVE.RTOL = D->options.SOLVE.ATOL = 1e-10;
+          D->options.INTERFACE.IMPOSITION = OCFEMOL::Options::IC_STRONG;
+          if( !D->setup() ){ r.why = "setup: " + D->extract_error();  return r; }
+          r.ok = D->solve( in ) == DAESLV_IDAS::NORMAL;  if( r.ok ) r.f = D->val_function();  else r.why = D->extract_error();
+        }
+        else{
+          O->options.DISPLAY_LEVEL = 0;  O->options.SOLVE.MARCHING = false;  O->options.SOLVE.RES_TOL = 1e-12;
+          O->options.INTERFACE.IMPOSITION = OCFESLV::Options::IC_STRONG;
+          if( !O->setup() ){ r.why = "setup";  return r; }
+          r.ok = O->solve( in ) == OCFESLV::NORMAL;  if( r.ok ) r.f = O->val_function();
+        }
+      }
+      catch( std::exception const& e ){ r.why = e.what();  r.ok = false; }
+      return r; };
+    auto exact = [&]( double av ){ double const U = 1. + PL*( 1. - std::exp( -TEND ) );
+      return std::vector<double>{ U, U*U + std::exp( -2.*av*PI*PI*TEND )/8. }; };
+    auto near = [&]( R const& r, std::vector<double> const& v, double tol ){
+      if( !r.ok || r.f.size() < 2 || v.size() < 2 ) return false;
+      for( size_t i = 0; i < 2; ++i ) if( !( std::fabs( r.f[i] - v[i] ) <= tol*( 1. + std::fabs( v[i] ) ) ) ) return false;
+      return true; };
+    auto show = [&]( char const* what, R const& r ){
+      std::cout << "  (H) " << std::left << std::setw(40) << what << std::right << std::setprecision(10);
+      if( r.ok ) std::cout << " " << r.f[0] << " " << r.f[1] << "\n";  else std::cout << " -- " << r.why.substr( 0, 90 ) << "\n"; };
+    R const r1 = run( false, std::nullopt, .1, false ), r1d = run( false, .1, .1, false ), r2 = run( false, std::nullopt, .2, false ),
+            r2d = run( false, .1, .2, false ), rn = run( false, .1, std::nullopt, false ), rt = run( false, .1, .1, true ),
+            o1 = run( true, std::nullopt, .1, false );
+    show( "a = .1 by name, none declared", r1 );   show( "a = .1 declared and by name", r1d );
+    show( "a = .2 by name, none declared", r2 );   show( "a = .1 declared, .2 by name", r2d );
+    show( "a = .1 declared, not given", rn );      show( "a = .1 by name, beside an input over t", rt );
+    show( "OCFESLV, a = .1 by name", o1 );
+    check( near( r1, exact( .1 ), 2e-4 ) && near( r2, exact( .2 ), 2e-4 ), "(H) a constant by name, none declared: the closed forms at a = .1, .2" );
+    check( r1d.ok && r2d.ok && r1d.f == r1.f && r2d.f == r2.f, "(H) a declared value is overridden by the value by name, bit for bit" );
+    check( !rn.ok && rn.why.find( "missing" ) != std::string::npos, "(H) a constant not given is refused at the solve, as on OCFESLV" );
+    check( near( rt, r1.f, 1e-8 ), "(H) a constant beside an input over t: the same values (to the integrator's tolerance)" );
+    check( near( o1, r1.f, 2e-4 ), "(H) DAESLV = OCFESLV on the same call, to its collocation in t" );
   }
   std::cout << "\n==========  DAESLV_molpde: " << npass << " passed, " << nfail << " failed" << ( nfail? "": " -- ALL PASS" ) << "  ==========\n";
   return nfail? 1: 0;

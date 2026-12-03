@@ -43,6 +43,11 @@ for model development and analysis -- can compose, evaluate and differentiate.
   checked at setup (the index raised by trace multipliers removed exactly), inputs varying in time or distributed in
   space, transitions, outputs at points of, over or along `t`, and forward and adjoint sensitivities; what it does
   not take is refused by name at setup.
+* **Moving meshes** (`FFModel::set_moving_mesh`): the element boundaries of a space direction move with the
+  solution, by a mesh equation (MMPDE5) that setup writes, on `DAESLV` and `OCFESLV`; the model stays declared in the
+  physical coordinate.  A map given by the model (`set_coordinate_map`) is the layer below.
+* **Interface closures** (`INTERFACE.CLOSURE`): besides the collocated one, a Galerkin closure -- on Lobatto nodes
+  the spectral-element method -- with natural flux boundary conditions, on both solvers.
 * **Embedding in DAGs** (`FFODESLV`, `FFDAESLV`, `FFOCFESLV`, `FFOCFERES`): a solver, or the collocation residuals, as an
   external operation of an MC++ DAG: the simulation becomes a function that can be composed with other DAG
   operations, evaluated and sampled in parallel, and differentiated -- forward and reverse -- through the
@@ -63,7 +68,10 @@ The tutorials in `notebook/`, each a Jupyter notebook and a Python script:
 * `MOL_tutorial` -- the same rod by the method of lines on `DAESLV`: one declaration for both solvers, the
   semi-discrete system, convergence in time, and sensitivities to the heater schedule;
 * `PSA_tutorial` -- breakthrough in a non-isothermal two-component adsorption column, by either solver: the
-  breakthrough curves, their sensitivities, and the affinity's effect.
+  breakthrough curves, their sensitivities, and the affinity's effect;
+* `MovingMesh_tutorial` -- Burgers' equation by the method of lines on a fixed and on a moving mesh, against the
+  exact solution: the one call that moves the mesh, the mesh started at rest, and a sharper front, where the fixed
+  mesh fails.
 
 ## Configuration
 

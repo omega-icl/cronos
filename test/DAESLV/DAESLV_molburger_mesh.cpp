@@ -37,7 +37,7 @@ static void burger( double const eps, size_t const N, bool const moving )
   S.options.INTERFACE.CLOSURE    = OCFEMOL::Options::CLOSURE_GALERKIN;
   S.options.SOLVE.RTOL = S.options.SOLVE.ATOL = 1e-8;  S.options.SOLVE.NMAX = 20000;
   S.options.DISPLAY_LEVEL = 0;  S.options.SOLVE.VERBOSE = 0;
-  if( !S.setup() || S.solve( std::vector<FFModel::InputVal>{} ) != DAESLV_IDAS::NORMAL ){
+  if( !S.setup() || S.solve( { { Eps, { eps } } } ) != DAESLV_IDAS::NORMAL ){   // the constant by name, as for any model
     std::printf( "%s mesh: failed -- %s\n", moving? "moving": "fixed", S.extract_error().c_str() );  return; }
 
   // the nodal values of u at each output time, and the element boundaries (fixed: the declared ones)

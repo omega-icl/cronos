@@ -265,7 +265,7 @@ public:
       SOLVER* pODESLV, std::vector<FFVar>& saved, std::vector<FFVar>& vPar, std::vector<FFVar>& vCst )
     {
       if( !pODESLV ) throw std::runtime_error( "FFODESLV ** Null pointer to ODE solver\n" );
-      auto const& vC = pODESLV->var_constant();
+      auto const& vC = pODESLV->var_declared_constant();   // the caller names the declared ones (DAESLV's MoL: not the working)
       auto cst_index = [&]( FFVar const& v )->int {
         for( size_t c=0; c<vC.size(); ++c ) if( vC[c].id().second == v.id().second ) return (int)c;
         return -1; };

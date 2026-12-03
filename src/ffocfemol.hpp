@@ -662,10 +662,12 @@ configure_semidiscrete
 //! The model's inputs: each slot of a time-invariant input becomes an input of @p M with no domain -- a parameter of the
 //! integrator -- in input_dofs() order; @p uc, if given, receives the collocated input vector (t in time_slot(), the
 //! parameter of each other slot; a time-varying input's slots are inputs over t, with its declared collocation).
+//! The slots of the time-invariant inputs listed in @p own are variables of the rows but are not declared in @p M: the
+//! caller declares them -- DAESLV, whose constants are such inputs of @p mol, declares them constants of @p M.
 inline bool
 declare_semidiscrete
 ( OCFEMOL& mol, FFGraph& dag, FFModel& M, FFDom const& tdom, std::vector<FFVar>& xc, FFVar& t, std::string* err = nullptr,
-  std::vector<FFVar>* uc = nullptr )
+  std::vector<FFVar>* uc = nullptr, std::vector<FFVar> const* own = nullptr )
 {
   auto fail = [&]( std::string const& m ){ if( err ) *err = m; return false; };
   auto const& D = mol.semi_discrete();
@@ -697,11 +699,15 @@ declare_semidiscrete
   for( auto const& L : mol.inputs_layout() ){
     FFDom::TYPE ttype = FFDom::LGR;  size_t tnode = 0;
     bool const tcoll = L.time_varying && mol.input_time_collocation( L.input, ttype, tnode );
+    bool owned = false;
+    if( own && !L.time_varying ) for( auto const& c : *own ) if( c.id() == L.input.id() ) owned = true;
     for( size_t k = 0; k < L.cols.size(); ++k ){
       FFVar const p = dag.add_var( L.input.name() + "_" + std::to_string( k ) );
-      if( !L.time_varying ) M.add_input( p, {} );
-      else if( tcoll )      M.add_input( p, {t}, ttype, tnode );
-      else                  M.add_input( p, {t} );
+      if( !owned ){                                               // else the caller declares it (DAESLV: a constant)
+        if( !L.time_varying ) M.add_input( p, {} );
+        else if( tcoll )      M.add_input( p, {t}, ttype, tnode );
+        else                  M.add_input( p, {t} );
+      }
       U.at( L.cols[k] ) = p;
     }
   }

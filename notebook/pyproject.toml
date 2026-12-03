@@ -1,11 +1,11 @@
 [project]
 name = "cronos-tutorials"
-version = "5.2.0"
-description = "Tutorials of CRONOS (Jupyter notebooks and Python scripts): FFModel, ODESLV, DAESLV, OCFESLV, the method of lines, a PSA column"
+version = "5.3.0"
+description = "Tutorials of CRONOS (Jupyter notebooks and Python scripts): FFModel, ODESLV, DAESLV, OCFESLV, the method of lines, a PSA column, a moving mesh"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
-    "cronos-mcpp>=5.2.0",   # imports as `cronos`; brings pymcpp and numpy; the MOL and PSA tutorials need 5.2
+    "cronos-mcpp>=5.3.0",   # imports as `cronos`; brings pymcpp and numpy; the MovingMesh tutorial needs 5.3
     "graphviz>=0.21",
     "matplotlib>=3.11.0",
     "scipy>=1.17.1",

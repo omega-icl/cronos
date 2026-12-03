@@ -1,17 +1,61 @@
-# Generated documentation (cd doc && doxygen CRONOS.dox)
-doc/html/
+# Drivers built in test/ by the makefiles: the files without an extension (makefiles aside), and what the drivers and the reader checks write there.
+# This block comes first: the rules below it apply in test/ too.
+/test/**/*
+!/test/**/
+!/test/**/*.*
+!/test/**/makefile
+/test/**/*.gp
+/test/**/*.out
+/test/**/*.dat
+/test/**/*.dot
+/test/**/*.eps
+/test/**/*.svg
 
 # CMake build trees (cmake -S . -B build ...)
 build/
 build-*/
 build_*/
 
-# Python
+# Generated documentation (cd doc && doxygen CANON.dox)
+doc/html/
+
+# Make setup: objects, libraries, the executable, the links made by "make install",
+# and the GAMS API files that the makefiles copy from the GAMS installation (into src/: those of extern/gams-api are
+# part of the repository)
+*.o
+*.a
+*.so
+/src/deprecated/
+/include/
+/lib/
+/bin/
+/tmp/
+
+# Python packaging: wheels and sdists (pip wheel ., python -m build, cibuildwheel)
+/dist/
+/tools/ci/snapshot/
+/wheelhouse/
+*.egg-info/
+
+# Python and Jupyter
 __pycache__/
 *.pyc
 .ipynb_checkpoints/
+.virtual_documents/
+anaconda_projects/
 
-# Libraries
-notebook/*.so
-src/interface/*.so
+# Written by the solvers, the readers and the checks
+*.log
 
+
+# Local notes, patches waiting to be applied, archives
+/MYINSTALL.txt
+/*.patch
+*.zip
+
+# Editors and systems
+*~
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

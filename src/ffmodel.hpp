@@ -1524,6 +1524,14 @@ public:
     const
     { return _issetup ? _vCst : _usr._vCstUsr; }
 
+  //! @brief The constants the MODELLER declared, before and after setup() alike, in declaration order.  The working
+  //! ones (var_constant() after setup) are a copy of them in the same order -- under DAESLV's method of lines, the
+  //! semi-discrete model's, in another DAG.  Use this to find a constant the caller names.
+  std::vector<FFVar> const& var_declared_constant
+    ()
+    const
+    { return _usr._vCstUsr; }
+
   //! @brief Constant values: the working copy after setup(), the declared ones before.
   std::vector<double> const& val_constant
     ()
@@ -4432,8 +4440,10 @@ public:
   //! input (except a fixed one) and every constant exactly once, an input's values a flat list in input_dofs()
   //! order or a generator sampled over it, a constant one value.  Each input's list goes to @p sink_input, which
   //! stores it in the solver's own representation and returns false with the reason in its third argument (an
-  //! input the solver does not take, a wrong count); each constant, by its index in var_constant(), to
-  //! @p sink_const.  Returns false with the reason in @p err on the first offending entry.
+  //! input the solver does not take, a wrong count); each constant, by its index among the DECLARED constants, to
+  //! @p sink_const -- the working model's are a copy of them in the same order, except under the method of lines,
+  //! where they are the semi-discrete model's (DAESLV), declared in that order too.  Returns false with the reason
+  //! in @p err on the first offending entry.
   bool resolve_values
     ( std::vector<InputVal> const& vIn,
       std::function<bool(FFVar const&, std::vector<double> const&, std::string&)> const& sink_input,
@@ -4441,7 +4451,7 @@ public:
     const
     {
       err.clear();
-      auto const& vC = var_constant();
+      auto const& vC = var_declared_constant();
       std::vector<FFVar> seen;
       for( auto const& a : vIn ){
         for( auto const& u : seen ) if( u.id().second == a.input.id().second ){ err = a.input.name() + " is given more than once"; return false; }

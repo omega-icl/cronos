@@ -15,13 +15,15 @@ mirror the C++ gates (DAESLV_molpde, DAESLV_moltime) with closed forms where one
       moving mesh and on a map; the same call on OCFESLV.
   (K) reductions in space of reductions in t: the integral over space of the square of a profile integrated over t,
       an evaluation in space of an integral over t, a parameter times a reduction -- DAESLV and OCFESLV.
+  (L) constants by name: a constant of the model given at solve, as on OCFESLV and a pointwise model -- with or without
+      a declared value, beside an input over t, through FFDAESLV.
 """
 import math, os, sys
 for d in reversed(os.environ.get("CRONOS_PYPATH", "").split(":")):
     if d and d not in sys.path:
         sys.path.insert(0, d)
-from pymcpp import FFGraph, FFVar, FFPartial, FFIntegral, FFEval, exp as ffexp, sqrt as ffsqrt, sin as ffsin
-from cronos import FFDom, FFModel, DAESLV, OCFESLV, CollocationOptions
+from pymcpp import FFGraph, FFVar, FFPartial, FFIntegral, FFEval, exp as ffexp, sqrt as ffsqrt, sin as ffsin, cos as ffcos
+from cronos import FFDom, FFModel, DAESLV, OCFESLV, CollocationOptions, FFDAESLV
 
 npass = nfail = 0
 def check(cond, what):
@@ -546,6 +548,83 @@ except Exception as e:
     ok, Fk, dFk = False, 0., 0.
 check(ok and rel(Fk, UK * (PK + 1.)) < 1e-8 and rel(dFk, (1. - math.exp(-TEND)) * (PK + 1.) + UK) < 1e-7,
       "DAESLV: (p int u dz + u(.3))(T) and its gradient = closed forms (%.8e, %.8e)" % (Fk, dFk))
+
+# ---- (L) constants by name (2 Dec 2026): u_t = a u_zz + p e^-t, zero flux, u(0,z) = 1 + cos(pi z)/2, a a CONSTANT.
+#      int u dz (T) = 1 + p (1 - e^-T) whatever a; int u^2 dz (T) = (1 + p (1 - e^-T))^2 + e^(-2 a pi^2 T)/8.  The method of
+#      lines composed the DECLARED value into its rows as a number -- 0 where none was declared, silently -- refused a
+#      value by name, and refused any constant beside an input over t.
+print("(L) constants by name")
+def rod_l(cls, aval, tvar=False):
+    G = FFGraph()
+    t, z, u, p, a, g = [G.add_var(n) for n in "tzupag"]
+    S = cls(G)
+    S.add_domain(t, FFDom(0., TEND, 8, FFDom.LGR, 3))
+    S.add_domain(z, FFDom(0., 1., 2, FFDom.LGL, 6))
+    S.set_evolution_domain(t)
+    S.add_state(u, [t, z], ref=1.)
+    S.add_input(p, ref=1.)
+    if tvar: S.add_input(g, [t], ref=0., type=FFDom.LGL, n_node=1)
+    S.set_constant([a], [aval] if aval is not None else [])
+    S.add_equation(OpP(u, t) - a * OpP(u, {z: 2}) - p * ffexp(-t) - (0. * g if tvar else 0.), [t, z], [TI, ZI], io)
+    S.add_equation(OpP(u, z), [t, z], [TI, FFDom.LB], ib)
+    S.add_equation(OpP(u, z), [t, z], [TI, FFDom.UB], ib)
+    S.add_equation(u - 1. - 0.5 * ffcos(math.pi * z), [t, z], [FFDom.LB, FFDom.ALL], ii)
+    S.add_output(OpI(u, z), [t], point=[TEND])
+    S.add_output(OpI(u * u, z), [t], point=[TEND])
+    S.options.INTERFACE.IMPOSITION = CollocationOptions.IC_STRONG
+    if cls is OCFESLV: S.options.SOLVE.MARCHING = False
+    tight(S)
+    return S, p, a, g, G
+PL = 0.7
+def solve_l(cls, aval, by_name, tvar=False):
+    """(int u, int u^2) at T, or the first line of the reason it failed"""
+    try:
+        S, p, a, g, G = rod_l(cls, aval, tvar)
+        if not S.setup(): return "setup refused"
+        vals = {p: [PL]}
+        if tvar: vals[g] = [0.] * 8
+        if by_name is not None: vals[a] = [by_name]
+        st = S.solve(vals)
+        return tuple(S.val_function()[:2]) if st == cls.NORMAL else "solve failed"
+    except Exception as e:
+        return str(e).splitlines()[0]
+def exact_l(aval):
+    U = 1. + PL * (1. - math.exp(-TEND))
+    return U, U * U + math.exp(-2. * aval * math.pi**2 * TEND) / 8.
+r01  = solve_l(DAESLV, None, .1)                 # no value declared, 0.1 by name
+r01d = solve_l(DAESLV, .1, .1)                   # 0.1 declared, 0.1 by name
+r02  = solve_l(DAESLV, None, .2)
+r02d = solve_l(DAESLV, .1, .2)                   # 0.1 declared, 0.2 by name: the value by name
+rnone = solve_l(DAESLV, .1, None)                # declared, not given
+rtv  = solve_l(DAESLV, .1, .1, tvar=True)        # beside an input over t
+o01  = solve_l(OCFESLV, None, .1)
+print("  DAESLV  a = .1 by name %s; declared .1 and .1 by name %s" % (r01, r01d))
+print("  DAESLV  a = .2 by name %s; declared .1 and .2 by name %s" % (r02, r02d))
+print("  DAESLV  declared, not given: %s;  beside an input over t: %s" % (rnone, rtv))
+print("  OCFESLV a = .1 by name %s" % (o01,))
+num = lambda r: isinstance(r, tuple)
+check(num(r01) and all(rel(x, y) < 2e-4 for x, y in zip(r01, exact_l(.1))), "a = .1 by name, none declared: the closed forms")
+check(num(r02) and all(rel(x, y) < 2e-4 for x, y in zip(r02, exact_l(.2))), "a = .2 by name, none declared: the closed forms")
+check(num(r01d) and num(r02d) and r01d == r01 and r02d == r02, "a declared value is overridden by the value by name")
+check(not num(rnone) and "missing" in rnone and "a" in rnone, "a constant not given is refused at the solve, as on OCFESLV")
+check(num(rtv) and num(r01) and all(rel(x, y) < 1e-8 for x, y in zip(rtv, r01)), "a constant beside an input over t: the same, to the integrator's tolerance")
+check(num(o01) and num(r01) and all(rel(x, y) < 2e-4 for x, y in zip(o01, r01)), "DAESLV = OCFESLV on the same call, to its collocation in t")
+# through FFDAESLV: p in map 1, the constant in map 2
+try:
+    S, p, a, g, G = rod_l(DAESLV, None)
+    ok = S.setup()
+    P, A = G.add_var("P"), G.add_var("A")
+    Y = FFDAESLV()({p: [P]}, {a: [A]}, S)
+    yv = G.eval(Y, [P, A], [PL, .2])
+    rows, cols, dY = G.fdiff(Y, [P])
+    dv = G.eval(dY, [P, A], [PL, .2])
+    dJ = [v for r, c, v in zip(rows, cols, dv) if r == 0]
+    yd = (yv[0], yv[1], dJ[0] if dJ else float("nan"))
+except Exception as e:
+    ok, yd = False, str(e).splitlines()[0]
+print("  FFDAESLV at p = .7, a = .2: %s" % (yd,))
+check(ok and num(r02) and isinstance(yd, tuple) and rel(yd[0], r02[0]) < 1e-9 and rel(yd[1], r02[1]) < 1e-9
+      and rel(yd[2], 1. - math.exp(-TEND)) < 1e-6, "FFDAESLV with the constant in map 2: the solve's values, d int u dz/dp")
 
 print("\ncheck_daeslv_mol: %d passed, %d failed -- %s" % (npass, nfail, "FAILURES" if nfail else "ALL PASS"))
 sys.exit(1 if nfail else 0)

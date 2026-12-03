@@ -86,7 +86,7 @@ def burger(eps, N=10, moving=False, at_rest=False):
     S.options.DISPLAY_LEVEL = 0
 
     S.setup()
-    status = S.solve({})
+    status = S.solve({Eps: [eps]})  # the constant by name, as every input
     print("%s mesh, eps = %g, %d elements, %d unknowns: %s" % ("moving" if moving else "fixed", eps, N, S.nx(), status))
     return S, t, x, u
 

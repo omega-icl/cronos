@@ -202,7 +202,7 @@ public:
     ( std::vector<FFModel::InputVal> const& vIn, std::vector<double>& P, std::vector<double>& C, std::string& err )
     {
       if( !_mol ) return assemble_values( vIn, P, C, err );
-      P.assign( _np, 0. );  C.clear();
+      P.assign( _np, 0. );  C.assign( var_declared_constant().size(), 0. );   // the working constants: the declared, in order
       return resolve_values( vIn,
         [&]( FFVar const& u, std::vector<double> const& v, std::string& e ){
           auto const itp = _molParam.find( u.id().second );
@@ -212,7 +212,7 @@ public:
             return false; }
           for( size_t k = 0; k < v.size(); ++k ) P[ itp->second[k] ] = v[k];
           return true; },
-        [&]( size_t, double ){}, err );
+        [&]( size_t k, double v ){ C[k] = v; }, err );
     }
 
   //! @brief Solve the consistent-initialisation system.  A thin forward to the SHARED solve in
@@ -1599,10 +1599,6 @@ DAESLV_IDAS::_setup_mol
     _extractError = "the model is inconsistent (see the refusal above)";
     return false;
   }
-  for( auto const& [w, dom] : _usr._mInpUsr )
-    for( auto const& d : dom )
-      if( _usr._evolution_dom_setUsr && d.id() == _usr._evolution_dom_varUsr.id() )
-  if( !_usr._vCstUsr.empty()  ) return refuse( "its constants are taken from MoL phase 6a" );
   if( !_usr._evolution_dom_setUsr ) return refuse( "the evolution direction must be declared (set_evolution_domain)" );
   auto const itd = _usr._mDomUsr.find( _usr._evolution_dom_varUsr );
   if( itd == _usr._mDomUsr.end() ) return refuse( "the evolution direction has no declared domain" );
@@ -1611,6 +1607,16 @@ DAESLV_IDAS::_setup_mol
   // the semi-discretisation, from this model's own declarations
   _mol.reset( new OCFEMOL( _usr._dagUsr ) );
   _mol->copy_declarations_from( *this );
+  // The constants take their values by name at each solve, as for a pointwise model (2 Dec 2026: the semi-
+  // discretisation took the DECLARED values, composed as numbers into what it declares -- 0 where none was declared,
+  // silently -- and a value by name was refused).  Each is a time-invariant input of the semi-discretisation, an operand
+  // of its rows like any parameter, and its slot a constant of the working model; the declared value, if any, is its
+  // reference there and its value at setup.
+  std::vector<FFVar> const cst = _usr._vCstUsr;
+  std::vector<double> const cstval = _usr._vCstValUsr;
+  _mol->set_constant( {} );
+  for( size_t i = 0; i < cst.size(); ++i )
+    _mol->add_input( cst[i], {}, i < cstval.size()? std::optional<double>( cstval[i] ): std::nullopt );
   static_cast<OCFEBASE::Options&>( _mol->options ) = options;  // the collocation groups, declared once
   _mol->options.IMPOSITION = options.MOL;                        // the method of lines' own                                       // the semi-discretisation's own options ...
   static_cast<FFModel::Options&>( _mol->options ) = static_cast<FFModel::Options const&>( options );   // ... the model's are this solver's
@@ -1623,7 +1629,7 @@ DAESLV_IDAS::_setup_mol
   FFModel semi;
   std::string err;
   std::vector<FFVar> uc;
-  if( !declare_semidiscrete( *_mol, *_molDag, semi, tdom, _molXc, _molT, &err, &uc ) )
+  if( !declare_semidiscrete( *_mol, *_molDag, semi, tdom, _molXc, _molT, &err, &uc, &cst ) )
     return refuse( "its semi-discrete system could not be declared: " + err );
   // A FIXED declared input is a constant of the declared model, so its working slots are fixed to its values and the
   // working model holds them as constants too (fix_input was silently lost under the method of lines until 12 Nov
@@ -1632,6 +1638,13 @@ DAESLV_IDAS::_setup_mol
     for( auto const& l : _mol->inputs_layout() ) if( l.input.id() == u.id() ) return &l;
     for( auto const& l : _mol->inputs_layout() ) if( l.input.name() == u.name() ) return &l;
     return nullptr; };
+  std::vector<FFVar> cslot;                                          // the constants' slots: constants of the working model
+  for( auto const& c : cst ){
+    t_InputLayoutRef const L = layout_of( c );
+    if( !L || L->time_varying || L->cols.size() != 1 ) return refuse( "its constant " + c.name() + " has no slot in the semi-discretisation" );
+    cslot.push_back( uc.at( L->cols[0] ) );
+  }
+  if( !cslot.empty() ) semi.set_constant( cslot, cstval );
   for( auto const& [u, dom] : _usr._mInpUsr ){
     std::vector<double> const* fv = fixed_input( u );
     if( !fv ) continue;

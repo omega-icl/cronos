@@ -7,10 +7,16 @@
 //  C  DISTRIBUTED input y' = -y + u with u = t, piecewise LINEAR (2 nodes per element, so u = t is
 //     EXACT)  -> y = t - 1 + exp(-t).  The other drivers only ever use one node per element, so the
 //     multi-node level packing is exercised here and nowhere else.
+//  F  THE DERIVATIVE OF AN INPUT IN A ROW (3 Dec 2026).  Along a space direction, under the method of lines: the
+//     derivative of the input's own values (it was dropped by the order reduction -- the model then failed to set up,
+//     and under OCFESLV the row read ZERO).  Along t, on an integrator: REFUSED BY NAME for an input with more than
+//     one value per element (ODESLV and DAESLV integrated x' = OpP( g, t ) to x(0), silently; a constraint x - g(t)
+//     reduced from index 2 gave x(1) = 0 for g(1)); zero, as it is on each element, for one held piecewise constant.
 #include <cmath>
 #include <iomanip>
 #include <iostream>
 #include "daeslv_idas.hpp"
+#include "odeslv_cvodes.hpp"
 
 using namespace mc;
 static int n_pass = 0, n_fail = 0;
@@ -203,6 +209,69 @@ int main()
         check( "x(1) = (1+2t)^(-1/2)", M.val_state().back()[0], 1./std::sqrt(3.), 1e-8 );
       else { std::cout << "    solve failed: " << M.extract_error() << "\n"; ++n_fail; }
     } }
+
+
+  // ---------------------------------------------------------------- F  the derivative of an input in a row
+  { std::cout << "\n--- F. the derivative of an input in a row: along z under the method of lines; along t, refused by name\n";
+    FFPartial OpP; FFIntegral OpI; int const TI = FFDom::ALL - FFDom::LB;
+    auto io=FFModel::EqnOptions(FFModel::EqnRole::INTERIOR,0), ii=FFModel::EqnOptions(FFModel::EqnRole::INITIAL,0);
+    FFDom const ZD( 0., 1., 3, FFDom::LGL, 5 );
+    std::vector<double> wst;                                           // w = .1 + .7 z^2 on the states' nodes
+    { FFDom ZQ( ZD ); ZQ.set_lgnodes( FFDom::LGL, 5 );
+      for( size_t e = 0; e < ZD.n_elem; ++e ) for( double zn : ZQ.lgnodes( ZD.elem_lo( e ), ZD.elem_up( e ) ) ) wst.push_back( 0.1 + 0.7*zn*zn ); }
+    std::vector<double> const wown{ 0.1, 0.3, 0.3, 0.2, 0.2, 0.8 };    // w on 2 nodes per element: slopes .6, -.3, 1.8
+    // u_t = (a derivative of w along z), u(0,.) = 0: int u(1,z) dz
+    for( int form = 0; form < 3; ++form ){
+      FFGraph G; DAESLV_IDAS M; M.set_dag( &G );
+      FFVar t=G.add_var("t"), z=G.add_var("z"), u=G.add_var("u"), w=G.add_var("w");
+      M.add_domain( t, FFDom( 0., 1., 2, FFDom::LGR, 3 ) ); M.add_domain( z, ZD ); M.set_evolution_domain( t );
+      M.add_state( u, {t,z} ); M.update_ref( u, 0. );
+      if( form == 2 ) M.add_input( w, {z}, FFDom::LGL, 2 ); else M.add_input( w, {z} );
+      M.add_equation( OpP(u,t) - ( form == 0? OpP( w, z ): form == 1? OpP( sqr( w ), z ): z*OpP( w, z ) ), {t,z}, {TI, FFDom::ALL}, io );
+      M.add_equation( u, {t,z}, {FFDom::LB, FFDom::ALL}, ii );
+      M.add_output( OpI( u, z ), {t}, {1.} );
+      M.options.DISPLAY_LEVEL = 0; M.options.SOLVE.RTOL = M.options.SOLVE.ATOL = 1e-10;
+      char const* nm[3] = { "MoL u_t = OpP( w, z ): int u(1,.) = w(1) - w(0)", "MoL u_t = OpP( sqr w, z ): w(1)^2 - w(0)^2", "MoL u_t = z OpP( w, z ), w on its own nodes" };
+      double const want[3] = { 0.7, 0.63, 0.6*( 1./18. ) - 0.3*( 3./18. ) + 1.8*( 5./18. ) };
+      if( !M.setup() ){ std::cout << "    " << nm[form] << ": setup failed: " << M.extract_error().substr( 0, 80 ) << "\n"; ++n_fail; continue; }
+      if( M.solve( std::vector<FFModel::InputVal>{ { w, form == 2? wown: wst } } ) != DAESLV_IDAS::NORMAL ){ std::cout << "    solve failed\n"; ++n_fail; continue; }
+      check( nm[form], M.val_function().at( 0 ), want[form], 1e-8 );
+    }
+    // along t: x' = OpP( g, t ), x(0) = 0
+    auto declare = [&]( auto& M, FFGraph& G, FFVar& g, size_t nn, bool index2 ){
+      FFVar t=G.add_var("t"), x=G.add_var("x"), v=G.add_var("v");  g = G.add_var("g");
+      M.add_domain( t, FFDom( 0., 1., 4, FFDom::LGR, 3 ) ); M.set_evolution_domain( t );
+      M.add_state( x, {t} ); M.update_ref( x, 0. ); M.add_input( g, {t}, FFDom::LGL, nn );
+      if( !index2 ) M.add_equation( OpP(x,t) - OpP(g,t), {t}, {TI}, io );
+      else{ M.add_state( v, {t} ); M.update_ref( v, 0. );
+            M.add_equation( OpP(x,t) - v, {t}, {TI}, io ); M.add_equation( x - g, {t}, {FFDom::ALL}, io ); }
+      M.add_equation( x, {t}, {FFDom::LB}, ii );
+      M.options.DISPLAY_LEVEL = 0; };
+    auto named = []( std::string const& e ){ return e.find( "differentiates the input g along t" ) != std::string::npos; };
+    { FFGraph G; DAESLV_IDAS M; M.set_dag( &G ); FFVar g; declare( M, G, g, 2, false );
+      bool const s = M.setup();
+      check_bool( "DAESLV x' = OpP( g, t ), g on 2 nodes: refused by name", !s && named( M.extract_error() ) ); }
+    { FFGraph G; ODESLV_CVODES M; M.set_dag( &G ); FFVar g; declare( M, G, g, 2, false );
+      bool const s = M.setup();
+      check_bool( "ODESLV likewise", !s && named( M.extract_error() ) ); }
+    { FFGraph G; DAESLV_IDAS M; M.set_dag( &G ); FFVar g; declare( M, G, g, 2, true );
+      bool const s = M.setup();
+      check_bool( "DAESLV x' = v, 0 = x - g(t): refused by name", !s && named( M.extract_error() ) ); }
+    { FFGraph G; DAESLV_IDAS M; M.set_dag( &G ); FFVar g; declare( M, G, g, 1, false );
+      M.options.SOLVE.RTOL = M.options.SOLVE.ATOL = 1e-10;
+      bool const s = M.setup() && M.solve( std::vector<FFModel::InputVal>{ { g, { .1, .4, .5, 1.3 } } } ) == DAESLV_IDAS::NORMAL;
+      check_bool( "DAESLV, g piecewise constant: sets up and solves", s );
+      if( s ) check( "... x(1) = 0: its derivative on each element", M.val_state().back()[0], 0., 1e-12 ); }
+    { FFGraph G; DAESLV_IDAS M; M.set_dag( &G );                       // under the method of lines: refused as well
+      FFVar t=G.add_var("t"), z=G.add_var("z"), u=G.add_var("u"), g=G.add_var("g");
+      M.add_domain( t, FFDom( 0., 1., 4, FFDom::LGR, 3 ) ); M.add_domain( z, ZD ); M.set_evolution_domain( t );
+      M.add_state( u, {t,z} ); M.update_ref( u, 0. ); M.add_input( g, {t}, FFDom::LGL, 2 );
+      M.add_equation( OpP(u,t) - OpP(g,t)*( 1. + z ), {t,z}, {TI, FFDom::ALL}, io );
+      M.add_equation( u, {t,z}, {FFDom::LB, FFDom::ALL}, ii );
+      M.options.DISPLAY_LEVEL = 0;
+      std::cout << "    (the refusal that follows is the check)\n";
+      check_bool( "MoL u_t = OpP( g, t ) ( 1 + z ): refused at setup", !M.setup() ); }
+  }
 
   std::cout << "\n==========  DAESLV_inputs: " << n_pass << " passed, " << n_fail << " failed -- "
             << ( n_fail? "FAILURES": "ALL PASS" ) << "  ==========\n\n";

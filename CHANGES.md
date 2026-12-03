@@ -2,6 +2,34 @@
 
 ## Unreleased
 
+### The derivative of an input in a row
+
+* **A derivative of an INPUT in a row was zero, silently.** The order reduction's chain rule on a first derivative took
+  the coordinate and the STATES for its leaves, so a bare `OpP( g, z )` of an input `g(z)` was differentiated as a
+  constant, and a product lost the input's part. Measured on OCFESLV: `( g u )' = 0`, `u(0) = 1`, `g = 1 + z` gave
+  `u(1) = 1` for 1/2, written `OpP( g*u, z )` or `g*OpP( u, z ) + u*OpP( g, z )`; a row `u - OpP( g, z ) = 0` gave 0; an
+  output `OpE( OpP( g, z ), z, .5 )` gave 0 (its auxiliary's row is such a row); `x' = OpP( g, t )` integrated to
+  `x(0)`, on OCFESLV (monolithic and marching), ODESLV and DAESLV alike. Under an integral in an output it was right.
+* **Now the input is a leaf of that chain rule like a state**, and its bare partial is kept: an ordinary partial of a
+  collocated variable, evaluated from the input's own values, on the states' nodes or on its own. The meaning is the
+  derivative of the input's interpolant ON EACH ELEMENT: a jump of the input between two elements contributes nothing,
+  and an input held piecewise constant along the direction (one value per element) has a zero derivative, for every
+  solver (`FFModel::_input_piecewise_constant`).
+* **The high-index reduction** differentiated a constraint the same way: `x' = v`, `0 = x - g(t)` gave `x(1) = 0` for
+  `g(1)` and `v = 0` on DAESLV, silently. The total derivative now takes the rate of an input that varies along t
+  within an element. On OCFESLV that model did not set up, for another reason: the audit of a reduced system counted
+  the Jacobian pattern's INPUT columns as unknowns ("not square", one column per input value read). It counts the
+  state columns; the model then gives `x = g` and `v = g'` (the derivative of g's interpolant: 5e-4 on 4 x 5 nodes).
+* **Refused by name where it cannot be evaluated:** a derivative along t of an input with more than one value per
+  element on an INTEGRATOR -- ODESLV, DAESLV, the method of lines -- which hold the input as its interpolant on each
+  element and have no rule for that interpolant's derivative ("a row differentiates the input g along t ..."):
+  declare the rate as an input of its own, or solve with OCFESLV. This includes the row the reduction derives from a
+  constraint that reads such an input. Along a SPACE direction the method of lines evaluates the derivative
+  (`u_t = OpP( w, z )`: the model did not set up before).
+* Not changed, found on the way: under the method of lines a row whose remainder reads ONLY an input on its own nodes
+  (`u_t = w(z)`, with or without a derivative) does not set up -- the row is emitted on the input's nodes.
+* **Gates:** `OCFE_inpcolloc` (e), 14 checks, 13 failing before; `DAESLV_inputs` F, 9 checks, 6 failing before.
+
 ### Reads after a march: `eval_colloc` reads the arrays it is given
 
 * **After a marching solve `OCFESLV::eval_colloc`, `eval_colloc_deriv` and `terminal_value` read the stored windows of

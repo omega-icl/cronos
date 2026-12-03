@@ -4302,6 +4302,21 @@ public:
     ( FFVar const& w ) const
     { return std::vector<size_t>(); }
 
+  //! @brief Whether the input @p u holds ONE value per element along @p dir (piecewise constant there): its derivative
+  //! along @p dir is zero on every element, for every solver.  From the declared function space -- the input's own
+  //! nodes along @p dir where it declares them, the domain's otherwise; @p u and @p dir may be the working copies.
+  bool _input_piecewise_constant
+    ( FFVar const& u, FFVar const& dir ) const
+    {
+      auto const same = []( FFVar const& a, FFVar const& b ){ return a.id() == b.id() || ( !a.name().empty() && a.name() == b.name() ); };
+      for( auto const& [v, disc] : _usr._mInpDiscUsr ){
+        if( !same( v, u ) ) continue;
+        for( auto const& [d, c] : disc ) if( same( d, dir ) && c.n_node ) return c.n_node == 1;
+      }
+      for( auto const& [d, dom] : _usr._mDomUsr ) if( same( d, dir ) ) return dom.n_node == 1;
+      return false;
+    }
+
   //! @brief The DOF count @p Var has as a control, from its DECLARED function space alone: the product,
   //! over the domains it is distributed over, of n_elem * n_node -- n_node taken from the input's own
   //! InpColloc where it declares one and from the domain otherwise.  1 for a time-invariant input, 0 if
@@ -9089,6 +9104,22 @@ FFModel::_reduce_order
             // ---- conservative-form chain-rule expansion -------------------
             FFVar const dir_var = full_indep.expr.begin()->first; // tord==1
 
+            // A bare INPUT distributed along the direction (3 Dec 2026): its partial is an ordinary partial of a
+            // collocated variable, evaluated by the differentiation operator from the input's own values -- kept as
+            // it is.  (The expansion below would differentiate it as a constant: its derivative was ZERO in a row,
+            // silently, as was the input's part of a product.)  An input that does not depend on the direction is
+            // a constant along it and takes the expansion, which gives 0.
+            // One held piecewise constant along the direction has a zero derivative on every element.
+            if( auto ii = _mInp.find( *operand ); ii != _mInp.end()
+             && std::any_of( ii->second.begin(), ii->second.end(), [&]( FFVar const& d ){ return d.id() == dir_var.id(); } ) ){
+              if( _input_piecewise_constant( *operand, dir_var ) ){
+                subst_map[ dag_out->id().second ] = { *dag_out, FFVar( 0. ) };
+                pass_changed = overall_changed = true;
+              }
+              tainted.insert( dag_out );
+              continue;
+            }
+
             // A PIECEWISE operand along the direction -- max, min or |.| of an expression of the coordinate: a hat
             // function, a ramp, the map of a moving direction through the breakpoints of its elements -- has no
             // derivative at its kinks for the chain rule to write (a step function there: one value for the two
@@ -9106,7 +9137,7 @@ FFModel::_reduce_order
               if( piecewise ){ tainted.insert( dag_out );  continue; }
             }
 
-            std::vector<FFVar> fstates;                // states inside operand
+            std::vector<FFVar> fstates;                // states inside operand, and the inputs distributed along the direction
             {
               auto fsg = _dag->subgraph( 1, operand );
               std::set<FFVar::pt_idVar> seen;
@@ -9114,7 +9145,13 @@ FFModel::_reduce_order
                 if( sop->type != FFOp::VAR || sop->varout.empty() || !sop->varout[0] )
                   continue;
                 FFVar const* v = sop->varout[0];
-                if( _mVar.find( *v ) == _mVar.end() ) continue;   // states only
+                if( _mVar.find( *v ) == _mVar.end() ){
+                  // an input is a leaf of the chain rule like a state when it varies along the direction (3 Dec 2026:
+                  // d_z( g u ) lost u d_z g); any other input is a constant along it
+                  auto ii = _mInp.find( *v );
+                  if( ii == _mInp.end()
+                   || std::none_of( ii->second.begin(), ii->second.end(), [&]( FFVar const& d ){ return d.id() == dir_var.id(); } ) ) continue;
+                }
                 if( !seen.insert( v->id() ).second ) continue;
                 fstates.push_back( *v );
               }
@@ -10311,6 +10348,21 @@ FFModel::_reduce_high_index()
     return bare;
   };
 
+  // the inputs of an expression that vary along the evolution direction within an element: leaves of its total time
+  // derivative like the states (3 Dec 2026: the derivative of a constraint reading g(t) lacked dG/dg g'(t) -- a rate of
+  // 0 for the pinned state)
+  auto inputs_along_t = [&]( FFVar const& expr ) -> std::vector<FFVar> {
+    std::vector<FFVar> out;
+    for( FFVar const* l : _dag->subgraph( 1, &expr ).v_indep ){
+      if( !l ) continue;
+      auto const ii = _mInp.find( *l );
+      if( ii != _mInp.end() && std::any_of( ii->second.begin(), ii->second.end(), [&]( FFVar const& d ){ return d.id() == tdom->id(); } )
+       && !_input_piecewise_constant( *l, *tdom ) )   // one value per element: a zero derivative on each
+        out.push_back( *l );
+    }
+    return out;
+  };
+
   for( auto const& a : _reductionPlan.assigns ){
     // ODE residual per dynamic state in this block
     std::map<FFVar,FFVar,lt_FFVar> ode_res;
@@ -10338,17 +10390,22 @@ FFModel::_reduce_high_index()
     }
 
     // total time derivative via FAD chain rule:
-    //   dG/dt = (dG/dt)|_explicit + sum_s (dG/ds) * RHS_s
+    //   dG/dt = (dG/dt)|_explicit + sum_s (dG/ds) * RHS_s + sum_g (dG/dg) * d_t g,  g the inputs that vary along t
     auto total_ddt = [&]( FFVar const& G ) -> FFVar {
       auto const bs = bare_states( G );
       std::vector<FFVar> wrt;  wrt.push_back( *tdom );
       std::vector<FFVar> sts;
       for( auto const& s : bs )
         if( pure_rhs.count( s ) ){ wrt.push_back( s ); sts.push_back( s ); }
-      auto dfd = _dag->FAD( std::vector<FFVar>{ G }, wrt );   // 1 x (1 + sts)
+      std::vector<FFVar> const inps = inputs_along_t( G );
+      for( auto const& g : inps ) wrt.push_back( g );
+      auto dfd = _dag->FAD( std::vector<FFVar>{ G }, wrt );   // 1 x (1 + sts + inps)
       FFVar out = dfd[0];                                     // explicit dG/dt
       for( size_t k = 0; k < sts.size(); ++k )
         out += dfd[1+k] * pure_rhs.at( sts[k] );
+      for( size_t k = 0; k < inps.size(); ++k )
+        if( !( dfd[1+sts.size()+k].cst() && dfd[1+sts.size()+k].num().val() == 0. ) )
+          out += dfd[1+sts.size()+k] * OpPt( inps[k], *tdom );
       return out;
     };
 
@@ -10387,6 +10444,7 @@ FFModel::_reduce_high_index()
       std::function<std::vector<FFVar>(FFVar const&)> states_of_fn;    // bound below, once the dummies exist
       auto ddt_nodes = [&]( FFVar const& E ) -> FFVar {
         std::vector<FFVar> sts = states_of_fn( E );
+        for( auto const& g : inputs_along_t( E ) ) sts.push_back( g );   // their derivative a node too: d_t g
         std::vector<FFVar> wrt;  wrt.push_back( *tdom );
         for( auto const& st : sts ) wrt.push_back( st );
         auto dfd = _dag->FAD( std::vector<FFVar>{ E }, wrt );

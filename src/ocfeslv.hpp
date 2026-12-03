@@ -5988,9 +5988,10 @@ OCFESLV::_audit_reduced_dof()
   if( !_ensure_deriv_cache() ) return;            // need the sparsity pattern
 
   size_t const nR = _jacPatternEqn.size();        // equation rows
-  size_t nC = 0;                                  // variable columns (max idx+1)
-  for( auto const& row : _jacPatternEqn )
-    for( size_t c : row ) if( c + 1 > nC ) nC = c + 1;
+  // The STATE columns: the pattern's columns run over the states and then the inputs, and an input is no degree of
+  // freedom of the solve.  (Until 3 Dec 2026 the count was the pattern's largest column: a reduced system with a row
+  // reading an input -- a constraint x - g(t) -- was reported "not square", one input column per value read.)
+  size_t const nC = _nCollVar;
 
   // Maximum bipartite matching: equation rows -> variable columns (augmenting
   // path; same primitive used by _build_reduction_plan / the iplan matcher).
@@ -5998,7 +5999,7 @@ OCFESLV::_audit_reduced_dof()
   std::function<bool(size_t,std::vector<char>&)> aug =
     [&]( size_t r, std::vector<char>& seen )->bool {
       for( size_t c : _jacPatternEqn[r] ){
-        if( seen[c] ) continue;
+        if( c >= nC || seen[c] ) continue;        // an input column
         seen[c] = 1;
         if( colMate[c] < 0 || aug( (size_t)colMate[c], seen ) ){
           colMate[c] = (long)r;

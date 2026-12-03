@@ -1344,6 +1344,36 @@ BASE_DE::_extract_from_model
   }
   _np = _mP.size();
 
+  // A DERIVATIVE ALONG THE EVOLUTION DIRECTION OF AN INPUT (3 Dec 2026).  An integrator holds an input over t as its
+  // interpolant on each element, substituted into the rows, and has no rule for that interpolant's derivative: the
+  // row is refused by name.  (Until then the order reduction differentiated the input as a constant: the derivative
+  // was ZERO in the row, silently -- x' = OpP( g, t ) integrated to x(0).  OCFESLV collocates t and differentiates
+  // the input from its values.)  The same for a row the high-index reduction derives from a constraint reading such
+  // an input.
+  { std::set<long> tv;
+    for( auto const& u : tv_declared ) tv.insert( u.id().second );
+    auto const refuse = [&]( FFVar const& expr, std::string const& what ) -> bool {
+      if( tv.empty() || !expr.dag() ) return false;
+      for( auto const* op : FFModel::_dag->subgraph( 1, &expr ).l_op ){
+        if( !op || op->type != FFOp::EXTERN || !op->sameid( typeid(FFPartial) ) ) continue;
+        if( !mc::type_cast<FFPartial const>( op )->Indep().expr.count( tvar ) ) continue;
+        for( auto const* v : op->varin ){
+          if( !v ) continue;
+          for( FFVar const* l : FFModel::_dag->subgraph( 1, v ).v_indep ){
+            if( !l || !tv.count( l->id().second ) ) continue;
+            _extractError = what + " differentiates the input " + l->name() + " along " + tvar.name() + " (" + op->name()
+                          + "): an integrator holds an input over " + tvar.name() + " as its interpolant on each element"
+                          + " and does not differentiate it -- declare the rate as an input of its own, or solve the"
+                          + " model with OCFESLV, which collocates " + tvar.name();
+            return true;
+          }
+        }
+      }
+      return false; };
+    for( auto const& eqn : var_equation() ) if( refuse( eqn.var, "a row" ) ) return false;
+    for( auto const& fct : var_output() )   if( refuse( fct.var, "an output" ) ) return false;
+  }
+
   FFPartial OpP;                                     // each state's row, read as L * dx/dt + R = 0
   _xlap( "A: stages/states/inputs" );
   std::vector<FFVar> rhs( _nx, FFVar( 0. ) );

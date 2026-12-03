@@ -1053,6 +1053,30 @@ OCFEMOL::_on_model_discretise
     }
   }
 
+  // 1d. A derivative along the evolution direction of an INPUT (3 Dec 2026).  The integrator holds an input over t as
+  //     its interpolant on each element and has no rule for that interpolant's derivative, and the semi-discretisation
+  //     does not collocate t: refused by name.  (Until then the order reduction differentiated the input as a
+  //     constant: zero in the row, silently.)
+  for( auto const& eqn : _mEqn ){
+    for( auto const* op : _dag->subgraph( 1, &eqn.var ).l_op ){
+      if( !op || op->type != FFOp::EXTERN || !op->sameid( typeid(FFPartial) ) ) continue;
+      if( !mc::type_cast<FFPartial const>( op )->Indep().expr.count( t ) ) continue;
+      for( auto const* v : op->varin ){
+        if( !v ) continue;
+        for( FFVar const* l : _dag->subgraph( 1, v ).v_indep ){
+          auto const ii = l? _mInp.find( *l ): _mInp.end();
+          if( ii == _mInp.end() || !ii->second.count( t ) ) continue;
+          std::cerr << "OCFEMOL::setup ** a row differentiates the input " << l->name() << " along " << t << " (" << op->name()
+                    << "): the method of lines holds an input over " << t << " as its interpolant on each element and does"
+                       " not differentiate it -- declare the rate as an input of its own, or solve the model with OCFESLV,"
+                       " which collocates " << t << std::endl;
+          _setupStatus = SetupStatus::INCONSISTENT_MODEL;
+          return false;
+        }
+      }
+    }
+  }
+
   // 2. the working model without t.  Row by row: an INTERIOR or BOUNDARY row becomes its remainder R (its d_t
   //    terms are Mc's, not Rc's); an INITIAL row leaves for the Ini stream; LINK, INTERFACE, SURFACE and
   //    DIAGNOSTIC rows stay as they are.  Every row loses its t mask.  _evoDerivRows -- the rows _defining_rows

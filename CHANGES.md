@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+### Reads after a march: `eval_colloc` reads the arrays it is given
+
+* **After a marching solve `OCFESLV::eval_colloc`, `eval_colloc_deriv` and `terminal_value` read the stored windows of
+  that solve, whatever arrays they were given** (a switch the last solve set): twice the states read as the states
+  (0.77 off on `x' = -p x`), `terminal_value` of other states the solution's -- and the solver's own steps went through
+  the same read (the deferred values, the terminals), which the horizon map of `FFOCFERES` had to switch off around
+  its sweep. **An input with its own partition of the evolution direction** (a control on its own nodes) was read in
+  its FIRST element at every time (0.02 for 0.22 at t = 0.3). All silent.
+* The read of the arrays given is now one function (`_eval_colloc`, `_eval_colloc_deriv`), which the solver's steps
+  call, and `eval_colloc` is that read wherever the arrays hold the point: a marching solver holds its evolution
+  direction as one window -- after a march the last -- and a point of that window is read from the arrays. A point in
+  ANOTHER window of the last march is read from the march's stored windows (`OUTPUT.MARCH_STORE`) when the arrays are
+  the march's own -- the last window's as the solve left them (how drivers written before `eval_solution` read the
+  whole field: `OCFE_Burger_fixed`, `OCFE_DAE5`), or the stored window's that holds the point -- and is **refused**
+  otherwise, by name: other arrays hold no value there. Every read of a march's own result is unchanged, to the bit.
+  An input with its own partition is located in it.
+* **`eval_solution` after `solve_fsens` / `solve_asens` on a marching solver** threw "No stored solution": the
+  sensitivities' march kept no window, and dropped the ones a `solve` had kept. It keeps its own
+  (`march_trajectory()` is then that march's).
+* The entry below says the horizon map "reads the operands, not the stored trajectory of the last marching solve that
+  `eval_colloc` otherwise reads": it no longer needs to (its three switches are gone).
+* **Gate:** `OCFE_marching`, "reads after a march" (13 checks; 8 fail before).
+
 ### FFOCFERES on a marching solver: the map of the whole horizon; a second setup with a transition
 
 * **`FFOCFERES` on a solver that marches** (`SOLVE.MARCHING`, the default) was the map of ONE window: the template the

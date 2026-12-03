@@ -1064,8 +1064,8 @@ protected:
 
   //! @brief OCFEBASE::_init_input_nodes_marching: the twin of the above for the input's OWN node cache.  By this
   //! point _collapse_evolution_for_marching() has collapsed the STATE evolution domain in _mDom to a single window,
-  //! but a distributed input must KEEP its full per-window partition (see _interp: a per-window solve leaves
-  //! _lastSolveMarched==false, so _point_in_domain selects the element containing the window coordinate; window k
+  //! but a distributed input must KEEP its full per-window partition (see _interp: _point_in_domain selects the
+  //! element containing the window coordinate; window k
   //! reads the input's element k directly, no per-window value injection).  The partition is validated against the
   //! RECORDED march grid, kept, and only this input's node cache is (re)built.  Provably inert off the marching path.
   int _init_input_nodes_marching( FFVar const& dvar, FFDom& idom ) override
@@ -2311,6 +2311,12 @@ public:
     }
 
   //! @brief Evaluate a collocated state/input variable at a physical point. The point map is keyed by physical domain variables.  For distributed variables, the method locates the finite-element block containing pt and evaluates the tensor-product Lagrange interpolant from the flat state/input coefficient arrays.  Lumped variables are returned directly.
+  //! The arrays are read as given.  A MARCHING solver holds its evolution direction as ONE window -- after a march, the
+  //! last -- and the arrays of a state are that window's: a point of the window is read from them.  A point in another
+  //! window of the last march is read from that march's stored windows (OUTPUT.MARCH_STORE) when the arrays given are
+  //! the march's own -- the last window's, as the solve left them, or the stored window's that holds the point -- and
+  //! is refused otherwise (Exceptions::INDEX): arrays that are not the march's hold no value there.  eval_solution()
+  //! is the read of the stored result that needs no arrays.
   template <typename U>
   U eval_colloc
     ( FFVar const& Var, t_Coord const& pt,
@@ -2344,6 +2350,39 @@ public:
       U const* val_state, U const* val_input=nullptr, U const* val_cst=nullptr,
       t_Side const* side=nullptr )
     const;
+
+  //! @brief eval_colloc()'s read of the arrays given, and nothing else: what the solver's own steps call.  @p win, a
+  //! stored window of the last march whose arrays are the ones given, places the evolution element of a variable held
+  //! in the window's layout at that window's [t0, t1]; nullptr: where the solver's window is.
+  template <typename U>
+  U _eval_colloc
+    ( FFVar const& Var, t_Coord const& pt, U const* val_state, U const* val_input, U const* val_cst,
+      t_Side const* side, MarchBlock const* win )
+    const;
+
+  //! @brief eval_colloc_deriv()'s read of the arrays given (see _eval_colloc())
+  template <typename U>
+  U _eval_colloc_deriv
+    ( FFVar const& Var, t_Coord const& pt, FFVar const& wrt, int ORD, U const* val_state, U const* val_input,
+      U const* val_cst, t_Side const* side, MarchBlock const* win )
+    const;
+
+  //! @brief The stored window of the last march that holds @p t: at a seam the window ending there, the one starting
+  //! there for FFDom::PLUS; nullptr outside the horizon, or with nothing stored
+  MarchBlock const* _march_block_at
+    ( double t, int side ) const;
+
+  //! @brief For eval_colloc() / eval_colloc_deriv() (@p who) after a march, of a variable held in the window's layout
+  //! along the evolution direction: the stored window to read at pt, when the arrays given are the march's own (that
+  //! window's, or the last window's as the solve left them); nullptr when the arrays are to be read where the solver's
+  //! window is.  Refuses (Exceptions::INDEX) a point outside that window that the arrays cannot give.
+  MarchBlock const* _march_window_of
+    ( char const* who, FFVar const& Var, t_Coord const& pt, t_Side const* side,
+      double const* val_state, double const* val_input ) const;
+
+  //! @brief Keep a window of the march under way (OUTPUT.MARCH_STORE), for eval_solution() and march_trajectory()
+  void _march_keep
+    ( double t0, double t1, double const* var, double const* inp );
 
   //! @brief Select the equation-row node donated to a strong exact-interface
   //! continuity row on a one-dimensional normal collocation stencil.
@@ -2698,7 +2737,7 @@ protected:
   //! @brief Reentrancy guard: true while _solve_marching() drives per-element solve()s.
   bool                                      _inMarch = false;
   size_t                                    _marchWindow = 0;      //!< resident window index during a marching solve; a distributed input matched to the evolution direction remaps its evolution element to this window (see the INPUT cases in the assembly)
-  bool                                      _lastSolveMarched = false; //!< last solve() marched with a stored trajectory -> route eval_colloc reads through it
+  bool                                      _lastSolveMarched = false; //!< the result held is a march's: its stored windows (_marchTrajectory), read by eval_solution() -- and by eval_colloc() given the march's own arrays
 
   //! @brief SOLVE.MARCHING setup hook: record the evolution grid and collapse the
   //! evolution domain in _mDom to a single element (decoupled marching template).  A
@@ -6970,6 +7009,21 @@ OCFESLV::eval_colloc
   U const* val_state, U const* val_input, U const* val_cst, t_Side const* side )
 const
 {
+  if constexpr( std::is_same_v<U,double> ){
+    if( MarchBlock const* b = _march_window_of( "eval_colloc", Var, pt, side, val_state, val_input ) )
+      return _eval_colloc<double>( Var, pt, b->var.data(), b->inp.empty()? nullptr: b->inp.data(), val_cst, side, b );
+  }
+  else _march_window_of( "eval_colloc", Var, pt, side, nullptr, nullptr );   // no stored window in this arithmetic
+  return _eval_colloc<U>( Var, pt, val_state, val_input, val_cst, side, nullptr );
+}
+
+template <typename U>
+inline U
+OCFESLV::_eval_colloc
+( FFVar const& Var, t_Coord const& pt,
+  U const* val_state, U const* val_input, U const* val_cst, t_Side const* side, MarchBlock const* win )
+const
+{
   auto side_of = [&]( FFVar const& d ){ if( !side ) return -1; auto const i = side->find( d );   // -1: legacy
                                         return i == side->end()? -1: i->second; };
   if( !_issetup ) throw Exceptions( Exceptions::SETUP );
@@ -7023,48 +7077,6 @@ const
 
   std::map<FFVar,size_t,lt_FFVar> ndx_el;
 
-  // --- Marching read routing: after a SOLVE.MARCHING solve the resident evolution domain is one
-  //     sliding window and the passed buffer holds only the last window.  If this state/input
-  //     depends on the evolution direction, read from the trajectory block whose [t0,t1] contains
-  //     pt[evolution].  Side-effect-free: the block window only forms the reference coordinate; the
-  //     resident single-element layout matches every stored block, so pos_state()/pos_input() index
-  //     the block buffer directly.  (Trajectory values are double; a non-double U is value-only,
-  //     which the derivative paths do not use here.)
-  MarchBlock const* mblk = nullptr;
-  if( _lastSolveMarched && _evolution_dom_var.dag() ){
-    bool dep_on_evo = false;
-    for( auto const& d : dep )
-      if( d.id().second == _evolution_dom_var.id().second ){ dep_on_evo = true; break; }
-    if( dep_on_evo ){
-      double const tval = coord_value( _evolution_dom_var );
-      if( !_marchTrajectory.empty() ){
-        // Trajectory stored (default): route to the block whose window [t0,t1] contains tval.
-        double const tol = 64.*DBL_EPSILON*std::max( 1., std::fabs( tval ) );
-        for( auto const& b : _marchTrajectory )
-          if( tval >= b.t0 - tol && tval <= b.t1 + tol ){ mblk = &b; break; }
-        if( mblk && side_of( _evolution_dom_var ) == FFDom::PLUS && std::fabs( tval - mblk->t1 ) <= tol )
-          for( auto const& b : _marchTrajectory )           // tau^+ at a window seam: the window STARTING there
-            if( std::fabs( tval - b.t0 ) <= tol ){ mblk = &b; break; }
-        if( !mblk ) throw Exceptions( Exceptions::INDEX );   // evolution coordinate outside [0,T]
-      }
-      else{
-        // Marched with OUTPUT.MARCH_STORE disabled: only the last window is resident in the
-        // passed buffer.  An in-window read falls through and reads it; an out-of-window read cannot
-        // be served, so fail with an explicit diagnostic instead of a bare INDEX abort downstream.
-        FFDom const& edom = _mDom.at( _evolution_dom_var );
-        double const tol  = 64.*DBL_EPSILON*std::max( 1., std::max( std::fabs(edom.lo_dom), std::fabs(edom.up_dom) ) );
-        if( tval < edom.lo_dom - tol || tval > edom.up_dom + tol ){
-          _disp( 3 ) << "OCFESLV::eval_colloc: evolution coordinate " << tval << " lies outside the resident "
-                       "window [" << edom.lo_dom << "," << edom.up_dom << "] after a marching solve with "
-                       "OUTPUT.MARCH_STORE disabled -- only the last window is available.  Enable "
-                       "options.OUTPUT.MARCH_STORE (the default) to read the full marched field, or "
-                       "read during the march / use terminal_value()." << std::endl;
-          throw Exceptions( Exceptions::INDEX );   // opt-out: full-field marched read unavailable
-        }
-      }
-    }
-  }
-
   // Lumped state/input: one coefficient, no interpolation.
   if( dep.empty() ){
     size_t const inc = is_state ? pos_state( v, ndx_el )
@@ -7078,12 +7090,13 @@ const
   for( auto const& dvar : dep ){
     FFDom const& dom = is_state ? _mDom.at( dvar ) : _input_dom( v, dvar );
     size_t iel; double xi;
-    if( mblk && dvar.id().second == _evolution_dom_var.id().second ){
-      // Evolution dim: map onto this block's window [t0,t1] (single element -> iel=0); the
-      // reference nodes come from the resident template (window-position-independent in xi).
-      double const w = mblk->t1 - mblk->t0;
+    if( win && dvar.id().second == _evolution_dom_var.id().second && &dom == &_mDom.at( _evolution_dom_var ) ){
+      // The evolution direction of a variable held in the window's layout, the arrays a stored window's: its one
+      // element is that window's [t0,t1] (iel=0); the reference nodes are the template's.  (An input with its own
+      // partition along the evolution direction keeps the whole horizon, and is located in it below.)
+      double const w = win->t1 - win->t0;
       iel = 0;
-      xi  = ( w > 0. ? 2.*( coord_value( dvar ) - mblk->t0 )/w - 1. : 0. );
+      xi  = ( w > 0. ? 2.*( coord_value( dvar ) - win->t0 )/w - 1. : 0. );
     }
     else{
       auto const pr = _point_in_domain( dom, coord_value( dvar ), side_of( dvar ) );
@@ -7095,14 +7108,7 @@ const
 
   size_t const inc = is_state ? pos_state( v, ndx_el )
                               : pos_input( v, ndx_el );
-  std::vector<U> buf;
-  if( mblk ){
-    auto const& src = is_state ? mblk->var : mblk->inp;   // double block from the trajectory
-    if( inc + blk_size > src.size() ) throw Exceptions( Exceptions::INTERNAL );
-    buf.assign( src.begin() + inc, src.begin() + inc + blk_size );  // double -> U (value)
-  }
-  else
-    buf.assign( data + inc, data + inc + blk_size );
+  std::vector<U> buf( data + inc, data + inc + blk_size );
 
   // Collapse one tensor-product dimension at a time (OCFEBASE::_lagrange_collapse: the first direction fastest, the
   // order of dep, pos_state()/pos_input(), node_colloc() and the OCVar flattening).
@@ -7117,11 +7123,26 @@ OCFESLV::eval_colloc_deriv
   U const* val_state, U const* val_input, U const* val_cst, t_Side const* side )
 const
 {
+  if constexpr( std::is_same_v<U,double> ){
+    if( MarchBlock const* b = _march_window_of( "eval_colloc_deriv", Var, pt, side, val_state, val_input ) )
+      return _eval_colloc_deriv<double>( Var, pt, wrt, ORD, b->var.data(), b->inp.empty()? nullptr: b->inp.data(), val_cst, side, b );
+  }
+  else _march_window_of( "eval_colloc_deriv", Var, pt, side, nullptr, nullptr );   // no stored window in this arithmetic
+  return _eval_colloc_deriv<U>( Var, pt, wrt, ORD, val_state, val_input, val_cst, side, nullptr );
+}
+
+template <typename U>
+inline U
+OCFESLV::_eval_colloc_deriv
+( FFVar const& Var, t_Coord const& pt, FFVar const& wrt, int ORD,
+  U const* val_state, U const* val_input, U const* val_cst, t_Side const* side, MarchBlock const* win )
+const
+{
   auto side_of = [&]( FFVar const& d ){ if( !side ) return -1; auto const i = side->find( d );   // -1: legacy
                                         return i == side->end()? -1: i->second; };
   if( !_issetup ) throw Exceptions( Exceptions::SETUP );
   if( ORD <= 0 )
-    return eval_colloc<U>( Var, pt, val_state, val_input, val_cst, side );
+    return _eval_colloc<U>( Var, pt, val_state, val_input, val_cst, side, win );
 
   auto itdep = _mDep.find( Var.id().second );
   if( itdep == _mDep.end() ) throw Exceptions( Exceptions::INDEX );
@@ -7170,38 +7191,6 @@ const
     if( dvar.id().second == wrt.id().second ){ wrt_in_dep = true; break; }
   if( dep.empty() || !wrt_in_dep ) return U( 0. );
 
-  // Marching read routing (mirrors eval_colloc): read from the trajectory block containing
-  // pt[evolution].  The derivative rescale along the evolution direction must use the BLOCK's
-  // window width (t1-t0), not the resident window's -- carried in dim.w below.
-  MarchBlock const* mblk = nullptr;
-  if( _lastSolveMarched && _evolution_dom_var.dag() ){
-    bool dep_on_evo = false;
-    for( auto const& d : dep )
-      if( d.id().second == _evolution_dom_var.id().second ){ dep_on_evo = true; break; }
-    if( dep_on_evo ){
-      double const tval = coord_value( _evolution_dom_var );
-      if( !_marchTrajectory.empty() ){
-        double const tol = 64.*DBL_EPSILON*std::max( 1., std::fabs( tval ) );
-        for( auto const& b : _marchTrajectory )
-          if( tval >= b.t0 - tol && tval <= b.t1 + tol ){ mblk = &b; break; }
-        if( mblk && side_of( _evolution_dom_var ) == FFDom::PLUS && std::fabs( tval - mblk->t1 ) <= tol )
-          for( auto const& b : _marchTrajectory )           // tau^+ at a window seam: the window STARTING there
-            if( std::fabs( tval - b.t0 ) <= tol ){ mblk = &b; break; }
-        if( !mblk ) throw Exceptions( Exceptions::INDEX );   // evolution coordinate outside [0,T]
-      }
-      else{
-        FFDom const& edom = _mDom.at( _evolution_dom_var );
-        double const tol  = 64.*DBL_EPSILON*std::max( 1., std::max( std::fabs(edom.lo_dom), std::fabs(edom.up_dom) ) );
-        if( tval < edom.lo_dom - tol || tval > edom.up_dom + tol ){
-          _disp( 3 ) << "OCFESLV::eval_colloc_deriv: evolution coordinate " << tval << " lies outside the "
-                       "resident window after a marching solve with OUTPUT.MARCH_STORE disabled -- "
-                       "enable options.OUTPUT.MARCH_STORE (the default)." << std::endl;
-          throw Exceptions( Exceptions::INDEX );
-        }
-      }
-    }
-  }
-
   struct DimEval
   {
     FFVar const* pvar;
@@ -7219,10 +7208,10 @@ const
   for( auto const& dvar : dep ){
     FFDom const& dom = is_state ? _mDom.at( dvar ) : _input_dom( v, dvar );
     size_t iel; double xi, w;
-    if( mblk && dvar.id().second == _evolution_dom_var.id().second ){
-      double const wblk = mblk->t1 - mblk->t0;
+    if( win && dvar.id().second == _evolution_dom_var.id().second && &dom == &_mDom.at( _evolution_dom_var ) ){
+      double const wblk = win->t1 - win->t0;   // the stored window whose arrays are read (as _eval_colloc)
       iel = 0;
-      xi  = ( wblk > 0. ? 2.*( coord_value( dvar ) - mblk->t0 )/wblk - 1. : 0. );
+      xi  = ( wblk > 0. ? 2.*( coord_value( dvar ) - win->t0 )/wblk - 1. : 0. );
       w   = wblk;   // rescale along the evolution dim uses the block window width
     }
     else{
@@ -7236,14 +7225,7 @@ const
 
   size_t const inc = is_state ? pos_state( v, ndx_el )
                               : pos_input( v, ndx_el );
-  std::vector<U> buf;
-  if( mblk ){
-    auto const& src = is_state ? mblk->var : mblk->inp;
-    if( inc + blk_size > src.size() ) throw Exceptions( Exceptions::INTERNAL );
-    buf.assign( src.begin() + inc, src.begin() + inc + blk_size );
-  }
-  else
-    buf.assign( data + inc, data + inc + blk_size );
+  std::vector<U> buf( data + inc, data + inc + blk_size );
 
   // Collapse one tensor-product dimension at a time (same ordering as eval_colloc):
   // apply the order-ORD differential along wrt with the per-element physical rescale,
@@ -7526,12 +7508,12 @@ OCFESLV::_fill_captures( double const* var, double* inp, double const* cst,
               // that rounds a hair below lo into the PREVIOUS element: exact for continuous states only to round-off,
               // an O(1) error for a DISCONTINUOUS input (2026-09-28, INPUTS_gate: int x u)
               t_Side const sd{ { tvar, tn[j] < 0.5*( lo + hi )? (int)FFDom::PLUS: (int)FFDom::MINUS } };
-              win += jac * wref[j] * eval_colloc<double>( src, q, var, inp, cst, &sd );
+              win += jac * wref[j] * _eval_colloc<double>( src, q, var, inp, cst, &sd, nullptr );
             }
           }
           // k<0 (monolithic): single OVERWRITING full-horizon fill (prior=0).
           // k>=0 (marching):  read-modify-write ACCUMULATE of this window's sub-integral.
-          double const prior = ( k < 0 ) ? 0. : eval_colloc<double>( cap, pt, var, inp, cst );
+          double const prior = ( k < 0 ) ? 0. : _eval_colloc<double>( cap, pt, var, inp, cst, nullptr, nullptr );
           return prior + win;
         }, inp );
     }
@@ -7542,7 +7524,7 @@ OCFESLV::_fill_captures( double const* var, double* inp, double const* cst,
       double const tau  = C.tau;
       sample_input( cap,
         [&]( t_Coord const& pt ){ t_Coord q = pt; q[tvar] = tau;  t_Side const sd{ { tvar, C.side } };
-                                  return eval_colloc<double>( src, q, var, inp, cst, &sd ); },
+                                  return _eval_colloc<double>( src, q, var, inp, cst, &sd, nullptr ); },
         inp );
     }
   }
@@ -7579,10 +7561,10 @@ OCFESLV::_fill_capture_sens( double const* s_var, int k,
             for( size_t j = 0; j < nn && j < tn.size() && j < wref.size(); ++j ){
               t_Coord q = pt; q[tvar] = tn[j];
               t_Side const sd{ { tvar, tn[j] < 0.5*( lo + hi )? (int)FFDom::PLUS: (int)FFDom::MINUS } };   // this node's own element
-              win += jac * wref[j] * eval_colloc<double>( src, q, s_var, dcap, nullptr, &sd );   // d(src)/dp
+              win += jac * wref[j] * _eval_colloc<double>( src, q, s_var, dcap, nullptr, &sd, nullptr );   // d(src)/dp
             }
           }
-          double const prior = ( k < 0 ) ? 0. : eval_colloc<double>( cap, pt, s_var, dcap, nullptr );
+          double const prior = ( k < 0 ) ? 0. : _eval_colloc<double>( cap, pt, s_var, dcap, nullptr, nullptr, nullptr );
           return prior + win;
         }, dcap );
     }
@@ -7593,7 +7575,7 @@ OCFESLV::_fill_capture_sens( double const* s_var, int k,
       double const tau  = C.tau;
       sample_input( cap,
         [&]( t_Coord const& pt ){ t_Coord q = pt; q[tvar] = tau;  t_Side const sd{ { tvar, C.side } };
-                                  return eval_colloc<double>( src, q, s_var, dcap, nullptr, &sd ); },
+                                  return _eval_colloc<double>( src, q, s_var, dcap, nullptr, &sd, nullptr ); },
         dcap );
     }
   }
@@ -7776,8 +7758,8 @@ OCFESLV::_solve_marching( double* var, double const* inp, double const* cst )
     bool const ei = _fct_is_evolution_integral( f.var );
     for( size_t r = f.row0; r < f.row0 + f.nrow && r < nfct; ++r ) fctsum[r] = ei ? 1 : 0;
   }
+  _lastSolveMarched = false;   // the stored windows are being replaced: nothing reads them meanwhile
   if( options.OUTPUT.MARCH_STORE ) _marchTrajectory.clear();
-  size_t const nsta = n_colloc_sta();
   for( size_t k = 0; k < N; ++k ){
     double const t0 = _marchGrid[k], t1 = _marchGrid[k+1];
     _marchWindow = k;         // resident window: distributed-input evolution element remaps to k
@@ -7840,19 +7822,13 @@ OCFESLV::_solve_marching( double* var, double const* inp, double const* cst )
       }
     }
 
-    // Optionally capture this element's block solution for plotting/inspection.
-    if( options.OUTPUT.MARCH_STORE ){
-      MarchBlock blk;
-      blk.t0 = t0; blk.t1 = t1;
-      blk.var.assign( var, var + nsta );
-      if( pinp ) blk.inp.assign( pinp, pinp + ni );
-      _marchTrajectory.push_back( std::move( blk ) );
-    }
+    // Keep this element's block solution for eval_solution() and march_trajectory()
+    _march_keep( t0, t1, var, pinp );
   }
   _inMarch = false;
   _marchICActive = false;   // override is a marching-only, per-window state
   _valFct = std::move( fctacc );
-  _lastSolveMarched = true;   // last solve marched; eval_colloc routing gates additionally on a stored trajectory
+  _lastSolveMarched = true;   // the result held is the march's: its stored windows (eval_solution)
   // Approach A: cache the accumulated caps + last-window var so a direct eval() of a captured output can
   // serve them (valid only at this solved point; scope-keyed on var[] in eval()).
   _marchCapValid = ( all_conv && !_deferredValue.empty() && ni > 0 );
@@ -7955,21 +7931,105 @@ OCFESLV::_solve_marching( double* var, double const* inp, double const* cst )
   return rep;
 }
 
+inline OCFESLV::MarchBlock const*
+OCFESLV::_march_block_at
+( double const t, int const side )
+const
+{
+  double const tol = 64.*DBL_EPSILON*std::max( 1., std::fabs( t ) );
+  MarchBlock const* blk = nullptr;
+  for( auto const& b : _marchTrajectory )
+    if( t >= b.t0 - tol && t <= b.t1 + tol ){ blk = &b; break; }
+  if( blk && side == FFDom::PLUS && std::fabs( t - blk->t1 ) <= tol )
+    for( auto const& b : _marchTrajectory )           // tau^+ at a window seam: the window STARTING there
+      if( std::fabs( t - b.t0 ) <= tol ){ blk = &b; break; }
+  return blk;
+}
+
+inline OCFESLV::MarchBlock const*
+OCFESLV::_march_window_of
+( char const* who, FFVar const& Var, t_Coord const& pt, t_Side const* side,
+  double const* val_state, double const* val_input )
+const
+{
+  if( !_lastSolveMarched || !_evolution_dom_var.dag() ) return nullptr;   // no march's result held: the arrays, as given
+  auto itdep = _mDep.find( Var.id().second );
+  if( itdep == _mDep.end() || ( itdep->second.first != STATE && itdep->second.first != INPUT ) ) return nullptr;
+  bool const is_state = ( itdep->second.first == STATE );
+  FFVar const& v = is_state ? _vVar.at( itdep->second.second ) : _vInp.at( itdep->second.second );
+
+  // held in the window's layout along the evolution direction?  (not: a variable that does not depend on it, an input
+  // with its own partition of the whole horizon)
+  FFDom const& ed = _mDom.at( _evolution_dom_var );
+  bool held = false;  size_t cnt = 1;
+  for( auto const& d : ( is_state ? _mVar.at( v ) : _mInp.at( v ) ) ){
+    FFDom const& dom = is_state ? _mDom.at( d ) : _input_dom( v, d );
+    cnt *= dom.n_elem * dom.n_node;
+    if( d.id().second == _evolution_dom_var.id().second && &dom == &ed ) held = true;
+  }
+  if( !held ) return nullptr;
+  double t = 0.;  bool given = false;  int sd = -1;
+  for( auto const& [d, val] : pt ) if( d.id().second == _evolution_dom_var.id().second ){ t = val; given = true; break; }
+  if( !given ) return nullptr;   // the read refuses it
+  if( side ) for( auto const& [d, sv] : *side ) if( d.id().second == _evolution_dom_var.id().second ) sd = sv;
+
+  // the march's own arrays: its stored window at t is read
+  double const* data = is_state ? val_state : val_input;
+  if( MarchBlock const* b = data ? _march_block_at( t, sd ) : nullptr ){
+    size_t const off = std::get<0>( ( is_state ? _blkVar : _blkInp ).at( v ) );
+    auto same = [&]( MarchBlock const& w ){
+      std::vector<double> const& a = is_state ? w.var : w.inp;
+      return off + cnt <= a.size() && ( data == a.data() || std::equal( data + off, data + off + cnt, a.begin() + off ) ); };
+    if( same( *b ) || same( _marchTrajectory.back() ) ) return b;
+  }
+
+  // other arrays: read in the solver's window, where they hold the point
+  double const tol = 64.*DBL_EPSILON*std::max( 1., std::max( std::fabs( ed.lo_dom ), std::fabs( ed.up_dom ) ) );
+  if( t < ed.lo_dom - tol || t > ed.up_dom + tol ){
+    _disp( 3 ) << "OCFESLV::" << who << ": the evolution coordinate " << t << " lies outside the window ["
+               << ed.lo_dom << "," << ed.up_dom << "] that the arrays hold after a marching solve, and "
+               << ( _marchTrajectory.empty() ? "no window of the march is stored (OUTPUT.MARCH_STORE is off)"
+                                            : "the arrays are not the march's own (its last window's as the solve left them)" )
+               << " -- eval_solution() reads the stored windows of the last march." << std::endl;
+    throw Exceptions( Exceptions::INDEX );
+  }
+  return nullptr;
+}
+
+inline void
+OCFESLV::_march_keep
+( double const t0, double const t1, double const* var, double const* inp )
+{
+  if( !options.OUTPUT.MARCH_STORE ) return;
+  MarchBlock blk;
+  blk.t0 = t0;  blk.t1 = t1;
+  blk.var.assign( var, var + n_colloc_sta() );
+  if( inp ) blk.inp.assign( inp, inp + n_colloc_inp() );
+  _marchTrajectory.push_back( std::move( blk ) );
+}
+
 inline double
 OCFESLV::_eval_stored
 ( FFVar const& state, t_Coord const& pt, t_Side const* side ) const
 {
   if( !_issetup ) throw Exceptions( Exceptions::SETUP );
 
-  // Marching solve: read from the stored trajectory.  eval_colloc() routes an evolution-dependent
-  // state to the block whose window contains pt[evolution]; the passed buffer is a non-null
-  // fallback used only for a non-evolution state (which reads the last window).
+  // Marching solve: the stored window that holds pt[evolution], its arrays read in its own [t0,t1] (the last window for
+  // a point that gives no evolution coordinate: a state that does not depend on it)
   if( _lastSolveMarched ){
     if( _marchTrajectory.empty() )
       throw Exceptions( Exceptions::NOSTORE );   // marched with OUTPUT.MARCH_STORE disabled
-    auto const& b = _marchTrajectory.back();
-    return eval_colloc<double>( state, pt, b.var.data(),
-                                b.inp.empty() ? nullptr : b.inp.data(), nullptr, side );
+    MarchBlock const* b = &_marchTrajectory.back();
+    if( _evolution_dom_var.dag() )
+      for( auto const& [d, val] : pt ){
+        if( d.id().second != _evolution_dom_var.id().second ) continue;
+        int sd = -1;
+        if( side ) for( auto const& [ds, sv] : *side ) if( ds.id().second == d.id().second ) sd = sv;
+        b = _march_block_at( val, sd );
+        if( !b ) throw Exceptions( Exceptions::INDEX );   // evolution coordinate outside [0,T]
+        break;
+      }
+    return _eval_colloc<double>( state, pt, b->var.data(), b->inp.empty() ? nullptr : b->inp.data(), nullptr, side, b );
   }
 
   // Monolithic solve: read from the cached primal solution (SOLVE.REUSE).
@@ -8035,6 +8095,8 @@ OCFESLV::_march_fsens_setup
   // LATCH schedule (as in _solve_marching) so captures fill correctly during the setup march; without
   // this cap[] stays 0 and deriv() would compute df/dcap at cap=0 (wrong for a nonlinear f(cap)).
   std::vector<int> cap_window = _march_cap_windows();   // the LATCH schedule
+  _lastSolveMarched = false;   // this march's windows replace the stored ones (eval_solution after a sensitivity solve)
+  if( options.OUTPUT.MARCH_STORE ) _marchTrajectory.clear();
   _inMarch = true;
   bool all_conv = true;
   for( size_t k = 0; k < N; ++k ){
@@ -8052,6 +8114,7 @@ OCFESLV::_march_fsens_setup
     SolveReport const r = solve( var, pinp, cst );
     all_conv = all_conv && r.converged;
     if( !r.converged ){ _inMarch = false; _fsBlocks.clear(); return false; }
+    _march_keep( t0, t1, var, pinp );
 
     // Fill captured-reduction inputs from THIS window's solution (accumulate into cap[]), so the
     // stored block linearization below differentiates f(cap) at the correct cap value.
@@ -8097,6 +8160,7 @@ OCFESLV::_march_fsens_setup
   }
   _inMarch = false;
   _marchICActive = false;
+  _lastSolveMarched = true;   // the result held is this march's
   _sensFct = std::move( fctacc );
   return all_conv;
 }
@@ -8956,7 +9020,7 @@ OCFESLV::solve( double* var, double const* inp, double const* cst )
   // for each per-element block solve) run the monolithic solver below unchanged.
   if( options.SOLVE.MARCHING && !_marchGrid.empty() && !_inMarch )
     return _solve_marching( var, inp, cst );
-  _lastSolveMarched = false;   // reached only for a monolithic (or per-window) solve
+  if( !_inMarch ) _lastSolveMarched = false;   // a monolithic solve: the result held is its own (SOLVE.REUSE)
 
   // Captured reductions (and any other reduce_order-generated inputs) make n_colloc_inp()>0 without
   // the driver knowing.  A monolithic solve needs a non-null input array (deriv/eval require one);
@@ -10870,11 +10934,11 @@ OCFESLV::_check_input_continuity
           // face coordinate c.  This removes the O(eps) slope term, so a continuous but
           // sloped input is not mistaken for a jump.
           pt[pdir] = c - eps;
-          double const vL = eval_colloc<double>      ( pinp, pt, var, inp, cst );
-          double const dL = eval_colloc_deriv<double>( pinp, pt, pdir, 1, var, inp, cst );
+          double const vL = _eval_colloc<double>      ( pinp, pt, var, inp, cst, nullptr, nullptr );
+          double const dL = _eval_colloc_deriv<double>( pinp, pt, pdir, 1, var, inp, cst, nullptr, nullptr );
           pt[pdir] = c + eps;
-          double const vR = eval_colloc<double>      ( pinp, pt, var, inp, cst );
-          double const dR = eval_colloc_deriv<double>( pinp, pt, pdir, 1, var, inp, cst );
+          double const vR = _eval_colloc<double>      ( pinp, pt, var, inp, cst, nullptr, nullptr );
+          double const dR = _eval_colloc_deriv<double>( pinp, pt, pdir, 1, var, inp, cst, nullptr, nullptr );
 
           double const vLf = vL + eps*dL;   // left interpolant extrapolated to the face
           double const vRf = vR - eps*dR;   // right interpolant extrapolated to the face
@@ -11433,10 +11497,8 @@ OCFESLV::_horizon_build
   auto   const sTerm = _marchICTerminal;
   FFDom const& ed = _mDom.at( _evolution_dom_var );
   double const sLo = ed.lo_dom, sW = ed.up_dom - ed.lo_dom;
-  // the states read are the operands: not the stored trajectory of the last marching solve (eval_colloc's routing)
-  bool   const sRoute = _lastSolveMarched;  _lastSolveMarched = false;
   struct t_Restore { std::function<void()> f; ~t_Restore(){ f(); } } const restore{ [&](){
-    _inMarch = sIn;  _marchWindow = sWin;  _marchICActive = sAct;  _marchICTerminal = sTerm;  _lastSolveMarched = sRoute;
+    _inMarch = sIn;  _marchWindow = sWin;  _marchICActive = sAct;  _marchICTerminal = sTerm;
     reset_evolution_window( sLo, sW ); } };
 
   // the transitions' maps, the override rows (their provenance needs one evaluation)
@@ -11623,10 +11685,8 @@ OCFESLV::_horizon_sweep
   auto   const sTerm = _marchICTerminal;
   FFDom const& ed = _mDom.at( _evolution_dom_var );
   double const sLo = ed.lo_dom, sW = ed.up_dom - ed.lo_dom;
-  // the states read are the operands: not the stored trajectory of the last marching solve (eval_colloc's routing)
-  bool   const sRoute = _lastSolveMarched;  _lastSolveMarched = false;
   struct t_Restore { std::function<void()> f; ~t_Restore(){ f(); } } const restore{ [&](){
-    _inMarch = sIn;  _marchWindow = sWin;  _marchICActive = sAct;  _marchICTerminal = sTerm;  _lastSolveMarched = sRoute;
+    _inMarch = sIn;  _marchWindow = sWin;  _marchICActive = sAct;  _marchICTerminal = sTerm;
     reset_evolution_window( sLo, sW ); } };
 
   // the inputs as the march carries them, the deferred values written from the states (from zero)
@@ -11816,9 +11876,8 @@ OCFESLV::eval_horizon
   bool   const sIn = _inMarch;  size_t const sWin = _marchWindow;
   FFDom const& ed = _mDom.at( _evolution_dom_var );
   double const sLo = ed.lo_dom, sW = ed.up_dom - ed.lo_dom;
-  bool   const sRoute = _lastSolveMarched;  _lastSolveMarched = false;
   struct t_Restore { std::function<void()> f; ~t_Restore(){ f(); } } const restore{ [&](){
-    _inMarch = sIn;  _marchWindow = sWin;  _lastSolveMarched = sRoute;  reset_evolution_window( sLo, sW ); } };
+    _inMarch = sIn;  _marchWindow = sWin;  reset_evolution_window( sLo, sW ); } };
   auto jumping = [&]( size_t const k, FFVar const& st ){
     if( k ) for( auto const& M : _marchJumps )
       if( std::fabs( M.tau - _marchGrid[k] ) <= 64.*DBL_EPSILON*std::max( 1., std::fabs( _marchGrid[k] ) ) )
@@ -12423,7 +12482,7 @@ const
     if( it != _mDom.end() && !it->second.elem_bnd.empty() )
       spatial_pt[ _evolution_dom_var ] = it->second.elem_bnd.back();
   }
-  return eval_colloc<double>( state, spatial_pt, var, inp, cst );
+  return _eval_colloc<double>( state, spatial_pt, var, inp, cst, nullptr, nullptr );   // the arrays given
 }
 
 inline std::vector<std::vector<std::pair<size_t,double>>>

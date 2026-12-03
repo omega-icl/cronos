@@ -418,6 +418,83 @@ static bool run_solve_marching( Par const& p, OCFESLV::Options::SolveWarmstart w
   check_close( "solve()-march final terminal vs exact", emax, 0., 1e-3 );
   return g_fail == 0;
 }
+
+// Reads after a march.  A marching solver holds its evolution direction as ONE window, after a march the last one.
+// eval_colloc() reads the arrays it is given: in that window, whatever they hold; in an earlier window of the march only
+// when they are the march's own (then from its stored windows), and refuses otherwise.  An input with its own partition
+// of the horizon is read in it.  eval_solution() reads the stored windows of the last march, whether a solve or a
+// sensitivity solve marched.  (Until 3 Dec 2026, after a marching solve, eval_colloc() and terminal_value() read the
+// stored windows whatever arrays they were given, such an input was read in its first element at every time, and
+// eval_solution() refused after solve_fsens / solve_asens.)
+static void run_reads_after_march()
+{
+  std::cout << "\n------------------------------------------------------------\n"
+            << "  reads after a march: eval_colloc the arrays given, eval_solution the stored windows\n"
+            << "------------------------------------------------------------\n";
+  struct Model {
+    FFGraph G; OCFESLV S{ &G }; FFVar t, x, p, g;
+    std::vector<double> var, inp;
+    explicit Model( bool marching ){
+      FFPartial OpP;  FFEval OpE;
+      t = G.add_var( "t" ); x = G.add_var( "x" ); p = G.add_var( "p" ); g = G.add_var( "g" );
+      S.add_domain( t, FFDom( 0., 1., 4, FFDom::LGR, 3 ) ); S.set_evolution_domain( t );
+      S.add_state( x, { t } ); S.update_ref( x, 1. ); S.add_input( p, {} );
+      S.add_input( g, { t }, FFDom::LGL, 2 );                   // its own partition: 2 nodes on each of the 4 elements
+      S.add_equation( OpP( x, t ) + p*x - g, { t }, { FFDom::ALL - FFDom::LB }, OCFESLV::EqnOptions( OCFESLV::EqnRole::INTERIOR, 0 ) );
+      S.add_equation( x - 1., { t }, { FFDom::LB }, OCFESLV::EqnOptions( OCFESLV::EqnRole::INITIAL, 0 ) );
+      S.add_output( OpE( x, t, .3 ) );
+      S.options.DISPLAY_LEVEL = 0;  S.options.SOLVE.MARCHING = marching;  S.options.SOLVE.RES_TOL = 1e-13;
+      S.setup();  S.register_control( p );
+      S.init( var, inp );
+      std::vector<double> gv = S.get_input_values( g, inp.data() );
+      for( size_t i = 0; i < gv.size(); ++i ) gv[i] = 0.1*double( i );
+      S.set_input_values( g, gv, inp.data() );
+    }
+    void solve( double pv ){ S.set_input_values( p, { pv }, inp.data() ); S.solve( var.data(), inp.data(), nullptr ); }
+    OCFESLV::t_Coord pt( double tt ) const { OCFESLV::t_Coord c; c[t] = tt; return c; }
+    double at( double tt ) const { return S.eval_solution( x, pt( tt ) ); }
+  };
+  double const P = .7, P2 = 1.3;
+  Model M( true ), R( false );
+  M.solve( P );  R.solve( P );
+  check_true( "marching: 4 windows", M.S.is_marching() && M.S.n_march_steps() == 4 && M.S.march_trajectory().size() == 4 );
+  std::vector<double> v2( M.var );  for( auto& v : v2 ) v *= 2.;
+  double const x9 = M.S.eval_colloc<double>( M.x, M.pt( .9 ), M.var.data(), M.inp.data() );
+  check_close( "eval_colloc in the last window = the solution there", x9, M.at( .9 ), 1e-14 );
+  check_close( "eval_colloc reads the arrays given (twice the states)", M.S.eval_colloc<double>( M.x, M.pt( .9 ), v2.data(), M.inp.data() ), 2.*x9, 1e-14 );
+  check_close( "eval_colloc_deriv likewise",
+               M.S.eval_colloc_deriv<double>( M.x, M.pt( .9 ), M.t, 1, v2.data(), M.inp.data() ),
+               2.*M.S.eval_colloc_deriv<double>( M.x, M.pt( .9 ), M.t, 1, M.var.data(), M.inp.data() ), 1e-13 );
+  check_close( "terminal_value likewise", M.S.terminal_value( M.x, {}, v2.data(), M.inp.data(), nullptr ), 2.*M.at( 1. ), 1e-14 );
+  check_close( "the march's arrays, an earlier window: the stored one", M.S.eval_colloc<double>( M.x, M.pt( .1 ), M.var.data(), M.inp.data() ), M.at( .1 ), 0. );
+  { auto const& b0 = M.S.march_trajectory().front();
+    check_close( "a stored window's own arrays, in that window", M.S.eval_colloc<double>( M.x, M.pt( .1 ), b0.var.data(), b0.inp.data() ), M.at( .1 ), 0. ); }
+  bool refused = false;
+  try{ M.S.eval_colloc<double>( M.x, M.pt( .1 ), v2.data(), M.inp.data() ); } catch( std::exception const& ){ refused = true; }
+  check_true( "other arrays, outside the window they hold: refused", refused );
+  double eg = 0.;
+  for( double tt : { .1, .3, .6, .9 } )
+    eg = std::max( eg, std::abs( M.S.eval_colloc<double>( M.g, M.pt( tt ), M.var.data(), M.inp.data() )
+                               - R.S.eval_colloc<double>( R.g, R.pt( tt ), R.var.data(), R.inp.data() ) ) );
+  check_close( "an input on its own partition of t: read in its element", eg, 0., 1e-14 );
+  double e = 0.;
+  for( double tt : { .05, .3, .5, .51, .77, 1. } ) e = std::max( e, std::abs( M.at( tt ) - R.at( tt ) ) );
+  check_close( "eval_solution after the march = the monolithic solution", e, 0., 1e-10 );
+  std::vector<double> w( M.var );
+  bool const okf = M.S.solve_fsens( w.data(), M.inp.data(), nullptr );
+  double ef = 0.;  bool readf = true;
+  try{ for( double tt : { .1, .6, .9 } ) ef = std::max( ef, std::abs( M.at( tt ) - R.at( tt ) ) ); }
+  catch( std::exception const& ){ readf = false; }
+  check_true( "after solve_fsens: eval_solution reads", okf && readf );
+  check_close( "... the solution at the sensitivities' inputs", readf? ef: 1., 0., 1e-10 );
+  M.solve( P2 );  M.S.set_input_values( M.p, { P }, M.inp.data() );
+  std::vector<double> w2( M.var );
+  M.S.solve_asens( w2.data(), M.inp.data(), nullptr );
+  double ea = 1.;
+  try{ ea = std::abs( M.at( .1 ) - R.at( .1 ) ); } catch( std::exception const& ){}
+  check_close( "a solve at p2, solve_asens at p: eval_solution reads x( . ; p )", ea, 0., 1e-10 );
+}
+
 } // namespace
 
 int main()
@@ -451,6 +528,8 @@ int main()
 
   run_solve_marching( p, OCFESLV::Options::REUSE,        "REUSE"        );
   run_solve_marching( p, OCFESLV::Options::BROADCAST_IC, "BROADCAST_IC" );
+
+  run_reads_after_march();
 
   std::cout << "\n============================================================\n"
             << "  RESULT: " << g_pass << " passed, " << g_fail << " failed  -- "

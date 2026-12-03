@@ -1226,7 +1226,7 @@ public:
         INTERFACE.TRACE_PROJ_MAX = 6000;
         FATAL.REDUCED_DOF = true; //!< reject setup() on a structurally IC/BC-inconsistent reduced system
         FATAL.EVOLUTION_DOMAIN  = false; //!< warn-by-default (v1): true rejects setup() on an unsuitable evolution domain / inconsistent IC
-        OUTPUT.MARCH_STORE = true;   //!< default ON: keep each window block so eval_solution()/eval_colloc() can read the full marched field (Stage A of read consolidation)
+        OUTPUT.MARCH_STORE = true;   //!< default ON: keep each window block so eval_solution() (and eval_colloc() given the march's own arrays) can read the full marched field (Stage A of read consolidation)
         apply_environment_defaults();
       }
   };

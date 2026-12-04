@@ -12270,7 +12270,29 @@ const
       walk( fctvar, std::set<long>() );
     }
 
-    for( auto itop = sg.l_op.cbegin(); itop != sg.l_op.cend(); ++itop ){
+    // The directions consumed AFTER each operation, from one backward pass, as for an equation above.  (An output of a
+    // semi-discrete model reads its n states -- an integral over space is a sum over the nodes --, and the later
+    // operations were scanned again for each of them: 52 of the 71 s of a setup at 2240 unknowns, 4 Dec 2026.)
+    std::vector< std::set<FFVar,lt_FFVar> > consumed( 1 );
+    std::vector<size_t> after( sg.l_op.size(), 0 );
+    {
+      size_t k = sg.l_op.size();
+      for( auto rit = sg.l_op.crbegin(); rit != sg.l_op.crend(); ++rit ){
+        after[--k] = consumed.size() - 1;
+        if( (*rit)->sameid( typeid( FFIntegral ) ) ){
+          consumed.push_back( consumed.back() );
+          for( auto const& [v,e] : mc::type_cast<FFIntegral const>(*rit)->Indep().expr ){ (void)e; consumed.back().insert( v ); }
+        }
+        else if( (*rit)->sameid( typeid( FFEval ) ) ){
+          // OpEval consumes its direction at a fixed coordinate, like integration.
+          consumed.push_back( consumed.back() );
+          for( auto const& [dv,z0] : mc::type_cast<FFEval const>(*rit)->Coord() ){ (void)z0; consumed.back().insert( dv ); }
+        }
+      }
+    }
+
+    size_t pos = 0;
+    for( auto itop = sg.l_op.cbegin(); itop != sg.l_op.cend(); ++itop, ++pos ){
       auto const& op = *itop;
       if( op->type != FFOp::VAR || is_constant( *op->varout[0] ) )
         continue;
@@ -12309,22 +12331,7 @@ const
       FFVar const& var = *pvar;
 
       auto domfree = dom;
-      auto jtop = itop;
-      for( ++jtop; jtop != sg.l_op.cend(); ++jtop ){
-        if( (*jtop)->sameid( typeid( FFIntegral ) ) ){
-          for( auto const& [v,e] : mc::type_cast<FFIntegral const>(*jtop)->Indep().expr ){
-            (void)e;
-            domfree.erase( v );
-          }
-        }
-        else if( (*jtop)->sameid( typeid( FFEval ) ) ){
-          // OpEval consumes its direction at a fixed coordinate, like integration.
-          for( auto const& [dv,z0] : mc::type_cast<FFEval const>(*jtop)->Coord() ){
-            (void)z0;
-            domfree.erase( dv );
-          }
-        }
-      }
+      for( auto const& v : consumed[ after[pos] ] ) domfree.erase( v );
 
       if( !_subset( domfree, availabledom ) ){
         std::cerr << "  **ERROR: VARIABLE DOMAIN " << var

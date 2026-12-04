@@ -121,9 +121,12 @@ down give the cause. Work that used one of these should be run again.
   The one stall of the corpus (a moving mesh started off uniform) converges. `ic_decomposition()`;
   `CRONOS_IC_DECOMPOSITION` overrides the option.
 * **Scalar blocks without KINSOL:** a row affine in its unknown (`FFInv` at setup) by one exact step, any other by a
-  safeguarded Newton iteration within its bounds. **`FFModel::set_state_bounds` / `set_rate_bounds`** (C++ and
-  Python): an enclosure the model asserts, read by that iteration to select a root and by
-  **`INITIAL.CHECK_BOUNDS`** (default false), which fails a solution outside them, by name.
+  safeguarded Newton iteration within its bounds. The affine step is repeated where the rounding of the value the
+  unknown leaves can reach `FTOL` (the flux through a valve that shuts at a stage boundary, 3e6 to 4e3, left its row
+  at 1.2e-10 and the restart failed), and taken back where it does not reduce the residual.
+  **`FFModel::set_state_bounds` / `set_rate_bounds`** (C++ and Python): an enclosure the model asserts, read by that
+  iteration to select a root and by **`INITIAL.CHECK_BOUNDS`** (default false), which fails a solution outside them,
+  by name.
 * **The Newton solves:** a point within 10x of the round-off of its rows is a root (KINSOL reported -5 there); a
   stall far from a root is a failure, no longer a rank-deficient root the integration started from; a residual is
   evaluated once at a point (the initialisations 12 to 14% faster); the dense Jacobian's buffer is allocated for a
@@ -160,9 +163,9 @@ down give the cause. Work that used one of these should be run again.
   setup.
 * **`FFModel::set_model` copies every declaration** in one traversal (`_usr_remap`): transitions, fixed inputs,
   output sides, coordinate maps, moving meshes, the control registry; options of its own. Python: `FFModel.set_model`.
-* **The preflight of a model is linear in the operations of a row** (one backward pass, where a scan per variable
-  was cubic for a semi-discrete model): the method-of-lines drivers 1374 to 958 s together, DAESLV_molnatural 394 to
-  110 s.
+* **The preflight of a model is linear in the operations of a row or of an output** (one backward pass, where a
+  scan per variable was cubic for a semi-discrete model): the method-of-lines drivers 1374 to 958 s together,
+  DAESLV_molnatural 394 to 110 s; the setup of an adsorption cycle with 2240 unknowns 71 to 26 s.
 
 ### OCFESLV
 
@@ -201,10 +204,11 @@ down give the cause. Work that used one of these should be run again.
 * **CMake:** `CUSTOM_PYTHON_PATH` is a PATH, so a relative value keeps working after a regeneration.
 * **New gates:** DAESLV_icblocks, DAESLV_registry, DAESLV_setmodel, DAESLV_molmove, DAESLV_molburger,
   DAESLV_molburger_move, DAESLV_molburger_elem, DAESLV_molmass, DAESLV_molnatural, test/BLOCK; DAESLV_molburger_mesh
-  (the tutorial's model); new sections of DAESLV_inputs, DAESLV_moltime, DAESLV_molsetup, DAESLV_molsens, DAESLV_molpde,
-  DAESLV_record, DAESLV_trans, ODESLV_record, ODESLV_icsens, ODESLV_test10, OCFE_inpcolloc,
-  OCFE_marching, OCFE_capture_nested, OCFE_causal, OCFE_ffocfe, OCFE_parallel, OCFE_symdiff1, OCFE_autoelim; the
-  Python checks.
+  (the tutorial's model); DAESLV_molcycle (a pressure-vacuum swing adsorption cycle, by four solves and as one model
+  across its stage boundaries; writes its profiles for gnuplot); new sections of DAESLV_inputs, DAESLV_moltime,
+  DAESLV_molsetup, DAESLV_molsens, DAESLV_molpde, DAESLV_record, DAESLV_trans, ODESLV_record, ODESLV_icsens,
+  ODESLV_test10, OCFE_inpcolloc, OCFE_marching, OCFE_capture_nested, OCFE_causal, OCFE_ffocfe, OCFE_parallel,
+  OCFE_symdiff1, OCFE_autoelim; the Python checks.
 
 ### Known gaps
 
@@ -212,14 +216,16 @@ down give the cause. Work that used one of these should be run again.
   (declare the rate as an input, or use OCFESLV); under the method of lines a row that reads nothing over a space
   direction (`u_t = p`) is refused by the model's check.
 * **Outputs:** a derivative in space of an expression of a value reduced along t (`OpP( sqr( OpI( u, t ) ), z )`) is
-  refused; `eval()`'s output rows on a marching solver are zero away from the solved point.
+  refused; `eval()`'s output rows on a marching solver are zero away from the solved point; under the method of lines
+  an integral over t of an expression at one point of space adds its integrand at every node to the unknowns.
 * **Galerkin closure:** Gauss elements together with a second direction without a node at each end are refused;
   essential conditions at a face without a node are not in the consistent form; the method of lines takes no Gauss
   or Radau space elements with a second-order operator; a transition whose data jump across element boundaries is
   not conservative; an operator of order three is refused. `ROW_WEIGHT_EQUAL` stays the default.
 * **Moving meshes:** one moving direction; an evaluation at a point the mesh moves across is not built (pin the
-  boundary); sensitivities through the boundaries and robust `TAU` / `SIGMA` are not measured; OCFESLV takes about a
-  minute per 10 elements in t on a moving mesh.
+  boundary); under the Galerkin closure a second field with a second-order operator is refused (structural index);
+  sensitivities through the boundaries and robust `TAU` / `SIGMA` are not measured; OCFESLV takes about a minute per
+  10 elements in t on a moving mesh.
 * **`SAT_ENERGY` on convective models**, no `FFModel::bdiff`, fixed transition times, explicit maps only in ODESLV,
   a fixed time-varying input refused under the method of lines, KINSOL an opt-in in OCFESLV: as in 5.2.0. The gaps
   listed under 5.1.0 stand.

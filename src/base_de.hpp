@@ -2634,7 +2634,7 @@ BASE_DE::_ic_scalars
   }
   eval( y, f, J );
   // 0: done; 1: iterating
-  std::vector<char> act( m, 0 );  size_t nact = 0;  bool moved = false, slow = false;
+  std::vector<char> act( m, 0 ), aff( m, 0 );  size_t nact = 0;  bool moved = false, slow = false, anyaff = false;
   // A scalar AT ITS ROOT where its row's derivative vanishes is not determined by its row there -- a multiple root, or
   // a coefficient that is zero: the Jacobian of the whole system is rank-deficient at this point.  The whole-system
   // iteration says so when it factorises on the way; a block at its root is never factorised, so it is said here,
@@ -2647,10 +2647,31 @@ BASE_DE::_ic_scalars
     moved = true;
     if( L.saff[i] ){                                               // affine in its unknown: one step, exact
       if( J[i] == 0. || !std::isfinite( J[i] ) ){ fail( i, "its row is affine in it with a zero coefficient here: singular" );  break; }
+      // (whether the rounding of this residual can leave the row above FTOL: see below)
+      if( std::numeric_limits<double>::epsilon()*( std::fabs( f[i] ) + std::fabs( J[i]*y[i] ) ) > 0.1*k.FTOL ){ aff[i] = 1;  anyaff = true; }
       y[i] -= f[i]/J[i];  f[i] = 0.;
       continue;
     }
     act[i] = 1;  ++nact;
+  }
+  // The step of an affine row is its solution in exact arithmetic.  In floating point the residual it was computed
+  // from carries the rounding of its terms, eps ( |f| + |J y| ) at least, and that is what the row is off by after
+  // the step: an unknown that falls by orders of magnitude -- the flux through a valve that shuts at a stage boundary,
+  // 3e6 to 4e3 (DAESLV_molcycle, 4 Dec 2026) -- is left above FTOL (1.2e-10 there), for the whole system's iteration
+  // to remove, which under its line search cannot when other rows sit at a round-off far above it.  So where that
+  // rounding can reach FTOL the row is evaluated again, and the step repeated from where it landed, where the residual
+  // is the rounding of the value it has.  A repeated step that does not reduce the residual -- a row at its own
+  // round-off -- is taken back.
+  std::vector<double> ya( anyaff? m: 0 ), fa( anyaff? m: 0 );
+  for( int pass = 0; anyaff && pass < 3 && R.status != BASE_KINSOL::FAILED; ++pass ){
+    std::vector<double> ft( m ), Jt( m );
+    eval( y, ft, Jt );
+    anyaff = false;
+    for( size_t i = 0; i < m; ++i ){
+      if( !aff[i] ) continue;
+      if( pass && !( std::fabs( ft[i] ) < std::fabs( fa[i] ) ) ){ y[i] = ya[i];  aff[i] = 0;  continue; }
+      if( pass == 2 || !( std::fabs( ft[i] ) > k.FTOL ) || Jt[i] == 0. || !std::isfinite( Jt[i] ) ){ aff[i] = 0;  continue; }
+      ya[i] = y[i];  fa[i] = ft[i];  y[i] -= ft[i]/Jt[i];  J[i] = Jt[i];  anyaff = true; }
   }
   long sweeps = 0;
   if( nact && R.status != BASE_KINSOL::FAILED ){

@@ -8675,12 +8675,23 @@ const
     // Prefer the defining auxiliary expression over the copied LINK residual:
     // the latter may have been simplified/substituted during RED_FULL, while
     // _auxDef records the primitive derivative that the LINK represents.
+    // ... of the auxiliary THIS row defines: the row reads it.  (Every auxiliary of the block was taken, so that in a
+    // block of two fields -- u and w with their second derivatives, coupled by a moving mesh, whose rows have no
+    // classified symbol -- the definition of Dx_w received the continuity of u and the reverse: the definition rows
+    // then carried the other field's balance, and the method of lines found Dx_u without an algebraic row, 4 Dec 2026.)
+    auto row_reads = [&]( FFVar const& v ){
+      FFVar const& row = _mEqn[ndx].var;
+      if( !_dag || !row.dag() ) return false;
+      FFSubgraph sgr = _dag->subgraph( 1, &row );
+      for( auto const& op : sgr.l_op ) for( auto const* vout : op->varout ) if( vout && vout->id() == v.id() ) return true;
+      return false; };
     for( auto const& aux : _auxDef ){
       if( aux.block_id != _mEqn[ndx].opt->block_id ) continue;
       bool normal = false;
       for( auto const& d : aux.diff_dom )
         if( d.id() == dom.id() ){ normal = true; break; }
       if( !normal ) continue;
+      if( !row_reads( aux.aux ) ) continue;
       if( pstate_sat && aux.expr.id() == pstate_sat->id() ) return 1.0;
       if( _dag && aux.expr.dag() ){
         FFSubgraph sg_aux = _dag->subgraph( 1, &aux.expr );

@@ -22,6 +22,8 @@
 //       4.1e-6 on 20, 40, 80 elements in t; 4.1e-9 on 40 at TAU = 20).  TAU = 2 from the mesh at rest at the start
 //       (MovingMesh::INITIAL = EQUIDISTRIBUTED): the relaxation was the start-up one -- 10 / 20 / 40 elements in t give
 //       3.7e-4 / 2.9e-4 / 6.3e-5 from the declared mesh, 2.7e-6 / 4.8e-6 / 5.9e-7 from the mesh at rest.
+//   (G) TWO FIELDS on a moving mesh (4 Dec 2026): Burgers' u and an uncoupled diffusion w, under both closures -- the
+//       Galerkin closure refused the pair (the definition row of one field's derivative received the other's continuity)
 //   (F) the solution READ AT A POINT (30 Nov 2026): DAESLV::eval_solution( state, { t, x } ), the call OCFESLV has --
 //       a field interpolated on its element at a time the solve kept (a stage time: val_time(); a record) -- and, on
 //       both solvers, the coordinate along a direction with a map the PHYSICAL one: the map is inverted (it was read
@@ -274,6 +276,46 @@ static double gdiff( ReadRes const& a, ReadRes const& b ){ if( !a.ok || !b.ok ||
 static std::string line1( std::string const& m ){ size_t const p = m.find( "**" );  std::string r = p == std::string::npos? m: m.substr( p + 3 );
   while( !r.empty() && ( r.back() == '\n' || r.back() == ' ' ) ) r.pop_back();  return r.substr( 0, 190 ); }
 
+// (G) TWO FIELDS on a moving mesh: Burgers' u, which the mesh follows, and w with w_t = D w_xx, w = 0 at both ends,
+// w( 0, x ) = sin( pi x ) -- not coupled to u, in its block only through the mesh.  w = exp( -D pi^2 t ) sin( pi x ).
+struct TwoRes { bool ok = false;  std::string why;  size_t n = 0;  double erru = 9., errw = 9.; };
+static TwoRes two_fields( bool const gal, bool const moving )
+{
+  TwoRes R;  std::ostringstream os;  auto* old = std::cerr.rdbuf( os.rdbuf() );  auto* oldo = std::cout.rdbuf( os.rdbuf() );
+  double const D = 0.02;
+  try{
+    FFGraph G;  DAESLV_IDAS S( &G );  FFPartial OpP;
+    FFVar t = G.add_var( "t" ), x = G.add_var( "x" ), u = G.add_var( "u" ), w = G.add_var( "w" );
+    S.add_domain( t, FFDom( 0., TF, 5, FFDom::LGR, 2 ) );  S.add_domain( x, FFDom( 0., 1., 10, FFDom::LGL, 8 ) );  S.set_evolution_domain( t );
+    int const ALL = FFDom::ALL, LB = FFDom::LB, UB = FFDom::UB;
+    for( FFVar const& f : { u, w } ){ S.add_state( f, { t, x } );  S.update_ref( f, 0.5 );
+      S.add_equation( f, { t, x }, { ALL-LB, LB }, FFModel::EqnRole::BOUNDARY );  S.add_equation( f, { t, x }, { ALL-LB, UB }, FFModel::EqnRole::BOUNDARY ); }
+    S.add_equation( OpP( u, t ) + u*OpP( u, x ) - EPS*OpP( u, { { x, 2 } } ), { t, x }, { ALL-LB, ALL-LB-UB }, FFModel::EqnRole::INTERIOR );
+    S.add_equation( OpP( w, t ) - D*OpP( w, { { x, 2 } } ), { t, x }, { ALL-LB, ALL-LB-UB }, FFModel::EqnRole::INTERIOR );
+    S.add_equation( u - ( sin( 2.*kPI*x ) + 0.5*sin( kPI*x ) ), { t, x }, { LB, ALL }, FFModel::EqnRole::INITIAL );
+    S.add_equation( w - sin( kPI*x ), { t, x }, { LB, ALL }, FFModel::EqnRole::INITIAL );
+    if( moving ){ FFModel::MovingMesh mm;  mm.TAU = 2.;  mm.SIGMA = 1.;  mm.STATES = { u };  S.set_moving_mesh( x, mm ); }
+    S.options.INTERFACE.IMPOSITION = OCFEMOL::Options::IC_STRONG;  if( gal ) S.options.INTERFACE.CLOSURE = OCFEMOL::Options::CLOSURE_GALERKIN;
+    S.options.DISPLAY_LEVEL = 0;  S.options.SOLVE.VERBOSE = 0;  S.options.SOLVE.RTOL = S.options.SOLVE.ATOL = 1e-10;  S.options.SOLVE.NMAX = 20000;
+    if( !S.setup() ) R.why = refusal( os.str(), "setup failed" );
+    else if( S.solve( std::vector<FFModel::InputVal>{} ) != DAESLV_IDAS::NORMAL ) R.why = "solve failed";
+    else{ auto const& X = S.val_state().back();  auto const* M = S.semidiscrete_model();  R.n = S.nx();
+      std::vector<double> b;                                           // the element boundaries at TF
+      if( moving ) for( FFVar const& sk : S.moving_mesh( x ) ) b.push_back( sk.cst()? sk.num().val(): X[ M->field_columns( sk ).at( 0 ) ] );
+      else for( size_t j = 0; j <= 10; ++j ) b.push_back( j/10. );
+      R.erru = R.errw = 0.;
+      for( int f = 0; f < 2 && b.size() == 11; ++f ){ auto const& cols = M->field_columns( f? w: u );  auto const& nod = M->field_nodes( f? w: u );
+        for( size_t k = 0; k < cols.size(); ++k ){ double z = 0.;  for( auto const& [dv, zz] : nod[k] ) if( dv.id() == x.id() ) z = zz;
+          size_t const e = std::min<size_t>( 9, (size_t)std::max( 0., std::floor( 10*z - 1e-9 ) ) );  double const xp = b[e] + ( b[e+1] - b[e] )*( 10*z - e );
+          if( f ) R.errw = std::max( R.errw, std::fabs( X[cols[k]] - std::exp( -D*kPI*kPI*TF )*std::sin( kPI*xp ) ) );
+          else    R.erru = std::max( R.erru, std::fabs( X[cols[k]] - exact( EPS, TF, xp ) ) ); } }
+      R.ok = b.size() == 11; }
+  }
+  catch( std::exception const& e ){ R.why = std::string( "threw: " ) + e.what(); }
+  catch( ... ){ R.why = "threw"; }
+  std::cerr.rdbuf( old );  std::cout.rdbuf( oldo );  return R;
+}
+
 int main()
 {
   std::printf( "(A) the method of lines, 10 x 8, eps = 5e-2, x = xi + 0.5 t xi (1 - xi), CLOSURE_GALERKIN; max |u - exact| at the nodes, t = 0.5\n" );
@@ -358,6 +400,17 @@ int main()
     check( M.ok && O.ok && M.r_out.find( "outside the image" ) != std::string::npos && O.r_out.find( "outside the image" ) != std::string::npos && F.r_out.find( "outside the direction" ) != std::string::npos,
            "refused by name: a point outside the direction, or outside its image by the map (both solvers)" );
     check( M.ok && M.r_var.find( "is not a state of the model" ) != std::string::npos, "refused by name: a variable that is not a state (the evolution variable is read: its time)" ); }
+
+  std::printf( "\n(G) two fields on a moving mesh: Burgers' u and an uncoupled diffusion w, 10 x 8 (4 Dec 2026)\n" );
+  { TwoRes const GM = two_fields( true, true ), CM = two_fields( false, true ), GF = two_fields( true, false );
+    auto line = []( char const* what, TwoRes const& R ){
+      if( R.ok ) std::printf( "    %-34s %zu unknowns;  max |u - exact| %.2e, max |w - exact| %.2e\n", what, R.n, R.erru, R.errw );
+      else       std::printf( "    %-34s failed -- %.160s\n", what, R.why.c_str() ); };
+    line( "Galerkin closure, moving mesh:", GM );  line( "collocated closure, moving mesh:", CM );  line( "Galerkin closure, fixed mesh:", GF );
+    check( GM.ok, "the Galerkin closure sets up and solves with two fields on a moving mesh (refused until 4 Dec 2026: structural index)" );
+    check( GM.ok && GM.errw < 1e-7 && GM.erru < 1e-5, "the diffusion field to 1e-7 of its closed form, Burgers' to 1e-5 of Cole-Hopf", GM.ok? std::max( GM.errw, GM.erru ): -1. );
+    check( CM.ok && CM.errw < 1e-6 && CM.erru < 1e-4, "the collocated closure: the same model to 1e-6 and 1e-4", CM.ok? std::max( CM.errw, CM.erru ): -1. );
+  }
 
   std::printf( "\n  DAESLV_molmove: %d passed, %d failed -- %s\n", npass, nfail, nfail? "FAILURES": "ALL PASS" );
   return nfail? 1: 0;

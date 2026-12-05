@@ -966,14 +966,18 @@ public:
     //! @brief Where the moving boundaries start
     enum Initial {
       DECLARED = 0,     //!< at the declared boundaries: the mesh then relaxes, at a rate of about N^2 W / TAU
-      EQUIDISTRIBUTED   //!< where the mesh is at rest for the initial state: the start of each moving boundary is
+      EQUIDISTRIBUTED,  //!< where the mesh is at rest for the initial state: the start of each moving boundary is
                         //!< its mesh equation with the rate zero, solved with the initial conditions of the model (the
                         //!< consistent initialisation of the method of lines; OCFESLV's system at the start).  No
                         //!< start-up transient: measured, OCFESLV's error 100x lower on as many elements in t at TAU 2.
                         //!< The mesh of the INITIAL state, not of the solution to come: a slow mesh (large TAU) keeps
                         //!< its nodes where the initial state is steep (measured: Burgers at TAU 20, 2.5x worse)
+      GIVEN             //!< at the values of START: the mesh a solve before ended on, handed over with the states at
+                        //!< its nodes (a cycle solved step by step: the nodes stay where the fronts are)
     };
     Initial             INITIAL;            //!< where the moving boundaries start (DECLARED)
+    std::vector<FFVar>  START;              //!< INITIAL = GIVEN: the start of each interior element boundary, 1 .. (number of
+                                            //!< elements - 1) in order -- inputs of the model, or numbers; a pinned boundary's is not read
     MovingMesh() : EQUATION( MMPDE5 ), TAU( 1. ), SIGMA( 1. ), INITIAL( DECLARED ) {}   // (a constructor, not initialisers: it is a default argument inside FFModel)
   };
   //! @brief A moving mesh as declared (set_moving_mesh()), and what the last setup() wrote for it
@@ -2416,12 +2420,17 @@ public:
           FFVar const chi = OpP( max( 0., x - S[k] ) - max( 0., x - S[k+1] ), x );
           row( ( M.W[k] - sig2*( up - 2.*M.W[k] + lo ) )*( S[k+1] - S[k] ) - OpI( chi*mon, x ), ALL, io );
         }
-        // the mesh equation at each moving boundary, and its start: at the declared boundary, or the same equation at rest
+        // the mesh equation at each moving boundary, and its start: at the declared boundary, the same equation at rest,
+        // or a value given
+        if( M.opt.INITIAL == MovingMesh::GIVEN && M.opt.START.size() != N - 1 )
+          return fail( "MovingMesh::INITIAL = GIVEN along " + x.name() + ": START holds " + std::to_string( M.opt.START.size() ) + " value(s) for "
+                       + std::to_string( N - 1 ) + " interior element boundaries" );
         for( size_t k = 1; k < N; ++k ){
           if( !moves[k] ) continue;
           double const dm = d[k-1]/len, dp = d[k]/len;
           row( M.opt.TAU*( 0.5*( dm + dp ) )*OpP( S[k], t ) - ( M.W[k]*( S[k+1] - S[k] )/dp - M.W[k-1]*( S[k] - S[k-1] )/dm ), ALL - LB, io );
           if( M.opt.INITIAL == MovingMesh::EQUIDISTRIBUTED ) row( M.W[k]*( S[k+1] - S[k] )/dp - M.W[k-1]*( S[k] - S[k-1] )/dm, LB, ii );
+          else if( M.opt.INITIAL == MovingMesh::GIVEN )      row( S[k] - M.opt.START[k-1], LB, ii );
           else                                               row( S[k] - b[k], LB, ii );
         }
       }
@@ -5910,6 +5919,43 @@ const
   // 5. Substitute derivative AUX nodes -> proxy VARs in interior equations.
   auto sub_eqns = _dag->substitute( vEqnSym, sub_targ, sub_repl );   // rev283
 
+  // 5b. (4 Dec 2026) A derivative of an EXPLICIT function of its direction -- an expression of the domain variable and
+  // of what does not depend on it (lumped states, inputs, parameters): the Jacobian dX/dxi of a coordinate map whose
+  // unknowns are the element boundaries (set_moving_mesh) -- is no state's derivative, so it has no proxy, and FFPartial
+  // has no numeric evaluation: every principal coefficient of a model on a moving mesh carries 1/J, _eval_symbol found
+  // them "not evaluable at the reference point" and the block was left unclassified.  The couplings of the interface
+  // plan were then the structural ones (1 wherever a row differentiates the state), and two claims with the same two
+  // receivers (a field and its flux, in the balance and in the flux's definition) made one multiplier column
+  // dependent: structural index 2 on the PSA step models.  Such a derivative is taken symbolically here.
+  {
+    std::vector<FFVar> ex_targ, ex_repl;
+    auto sg = _dag->subgraph( sub_eqns );
+    for( auto const& op : sg.l_op ){
+      if( !op->sameid( typeid(FFPartial) ) || op->varin.size() != 1 || op->varout.size() != 1 || !op->varin[0] || !op->varout[0] ) continue;
+      auto const* pop = mc::type_cast<FFPartial const>( op );
+      if( !pop || pop->Indep().expr.size() != 1 || pop->Indep().expr.begin()->second != 1 ) continue;
+      FFVar const dv = pop->Indep().expr.begin()->first, f = *op->varin[0];
+      bool is_explicit = f.dag() != nullptr;
+      if( is_explicit ){
+        FFSubgraph sgo = _dag->subgraph( 1, &f );
+        for( auto const* o : sgo.l_op ){
+          if( !o ){ is_explicit = false; break; }
+          if( o->type >= FFOp::EXTERN ){ is_explicit = false; break; }                     // a derivative, an integral, an evaluation
+          if( o->type != FFOp::VAR || o->varout.empty() || !o->varout[0] ) continue;
+          FFVar const& w = *o->varout[0];
+          if( w.id() == dv.id() ) continue;
+          auto itv = _mVar.find( w );  if( itv != _mVar.end() && itv->second.count( dv ) ){ is_explicit = false; break; }
+          auto iti = _mInp.find( w );  if( iti != _mInp.end() && iti->second.count( dv ) ){ is_explicit = false; break; }
+        }
+      }
+      if( !is_explicit ) continue;
+      try{ auto d = _sparse_jacobian_dense_layout( std::vector<FFVar>{ f }, std::vector<FFVar>{ dv } );
+           if( d.size() == 1 ){ ex_targ.push_back( *op->varout[0] );  ex_repl.push_back( d[0] ); } }
+      catch( ... ){}
+    }
+    if( !ex_targ.empty() ) sub_eqns = _dag->substitute( sub_eqns, ex_targ, ex_repl );
+  }
+
   // Flat proxy order: proxy[0][0], proxy[0][1], ..., proxy[1][0], ...
   // J[ k*(nDom*nState) + i*nState + j ] = dF_k/d(du_j/dx_i)
   std::vector<FFVar> all_proxies;
@@ -6980,6 +7026,7 @@ const
             }
           }
         }
+        if( options.DISPLAY_LEVEL >= 1 )      // as _eval_symbol's own report: a setup asked to be silent is (a block on a moving mesh now gets here)
         std::cerr << "OCFESLV::classify ** RECT(A): core " << nRows << "x" << nCols
                   << " time_dom=" << ( time_dom ? "y" : "n" )
                   << " evol_dom_idx=" << ( i_time_r < nDom ? std::to_string( i_time_r )
@@ -7019,6 +7066,7 @@ const
       if( res.evolution_dom_idx != std::numeric_limits<size_t>::max() ) at_sing_c = res.At_singular;
       res.type       = at_sing_c ? DESCRIPTOR : UNDETERMINED;
       res.descriptor = at_sing_c;              // mirrors the square DESCRIPTOR branch below
+      if( options.DISPLAY_LEVEL >= 1 )
       std::cerr << "OCFESLV::classify ** RECT(C): type set from structure -> "
                 << pde_type_name( res.type )
                 << " (symbol_rectangular=1, At_singular=" << ( at_sing_c ? "y" : "n" ) << ")"
@@ -11874,7 +11922,7 @@ FFModel::_usr_remap
   for( auto const& [x, M] : in._mMeshUsr ){
     t_Mesh o = M;
     o.monitor = f( M.monitor );
-    o.opt.TAU = f( M.opt.TAU );   o.opt.SIGMA = f( M.opt.SIGMA );   o.opt.STATES = vec( M.opt.STATES );
+    o.opt.TAU = f( M.opt.TAU );   o.opt.SIGMA = f( M.opt.SIGMA );   o.opt.STATES = vec( M.opt.STATES );   o.opt.START = vec( M.opt.START );
     o.s = vec( M.s );   o.sv = vec( M.sv );   o.W = vec( M.W );   o.states = vec( M.states );   o.rows = vec( M.rows );
     out._mMeshUsr.emplace( f( x ), std::move( o ) );
   }

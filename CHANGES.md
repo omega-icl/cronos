@@ -82,6 +82,21 @@ down give the cause. Work that used one of these should be run again.
   under an integral in a lumped row; the derivative of a piecewise function of the coordinate left to the
   collocation, element by element; a derivative that a row already names (`q - d/dx u = 0`) not named again inside
   an operand (it made the declared `q` an algebraic copy: refused, or errors of 1e-2 silently).
+* **Several fields on a moving mesh:** a definition row takes the continuity of the field its own auxiliary is the
+  derivative of, not of every field of its block (`OCFEBASE::_sat_coupling`). Two fields with second-order operators
+  on one moving mesh were refused under the Galerkin closure (structural index) and coupled through spurious
+  multipliers under the collocated one: an uncoupled diffusion field beside Burgers' was off by 4e-5, now 2e-10.
+* **A block on a moving mesh has its principal coefficients evaluated:** the Jacobian of the map, the derivative of
+  an explicit function of the coordinate and of the element boundaries, is in every one of them and had no value at
+  the reference point, so the block's couplings were the structural ones (1 wherever a row differentiates a state).
+  A field and its flux that share their two receiving rows then had dependent multipliers: the adsorption and the
+  pressurisation of a PSA column (a Darcy velocity as a state, a dispersive flux `P/T dy/dz`) did not set up on a
+  moving mesh (structural index). Such a derivative is now taken symbolically (`FFModel::_principal_symbol`). The
+  two lines the classification writes for a rectangular symbol (`OCFESLV::classify ** RECT(A)`, `RECT(C)`) follow
+  `DISPLAY_LEVEL` (1 and above), as the other reports of the classification do: a silent setup stays silent.
+* **`MovingMesh::INITIAL = GIVEN`, `MovingMesh::START`:** the mesh starts at given element boundaries, numbers or
+  inputs -- a solve that continues the one before starts on the mesh that one ended on (`moving_mesh()` gives the
+  boundaries, `eval_solution( .., reference_frame )` the fields at the nodes). Python: `MovingMesh.GIVEN`, `START`.
 * **`eval_solution` on DAESLV** (`DAESLV_IDAS::eval_solution( state, pt [, side, reference_frame] )`), as OCFESLV
   has it: at a stage time or a record, a field interpolated on its element under the method of lines. **Along a
   mapped direction the coordinate is the physical one**, on both solvers (OCFESLV read it as the reference one).
@@ -205,7 +220,7 @@ down give the cause. Work that used one of these should be run again.
 * **New gates:** DAESLV_icblocks, DAESLV_registry, DAESLV_setmodel, DAESLV_molmove, DAESLV_molburger,
   DAESLV_molburger_move, DAESLV_molburger_elem, DAESLV_molmass, DAESLV_molnatural, test/BLOCK; DAESLV_molburger_mesh
   (the tutorial's model); DAESLV_molcycle (a pressure-vacuum swing adsorption cycle, by four solves and as one model
-  across its stage boundaries; writes its profiles for gnuplot); new sections of DAESLV_inputs, DAESLV_moltime,
+  across its stage boundaries; the four step models on a moving mesh; writes its profiles for gnuplot); new sections of DAESLV_inputs, DAESLV_moltime,
   DAESLV_molsetup, DAESLV_molsens, DAESLV_molpde, DAESLV_record, DAESLV_trans, ODESLV_record, ODESLV_icsens,
   ODESLV_test10, OCFE_inpcolloc, OCFE_marching, OCFE_capture_nested, OCFE_causal, OCFE_ffocfe, OCFE_parallel,
   OCFE_symdiff1, OCFE_autoelim; the Python checks.
@@ -223,9 +238,15 @@ down give the cause. Work that used one of these should be run again.
   or Radau space elements with a second-order operator; a transition whose data jump across element boundaries is
   not conservative; an operator of order three is refused. `ROW_WEIGHT_EQUAL` stays the default.
 * **Moving meshes:** one moving direction; an evaluation at a point the mesh moves across is not built (pin the
-  boundary); under the Galerkin closure a second field with a second-order operator is refused (structural index);
-  sensitivities through the boundaries and robust `TAU` / `SIGMA` are not measured; OCFESLV takes about a minute per
-  10 elements in t on a moving mesh.
+  boundary); sensitivities through the boundaries and robust `TAU` / `SIGMA` are not measured; OCFESLV takes about a
+  minute per 10 elements in t on a moving mesh. A monitor on a state the model does not otherwise differentiate (a
+  loading) keeps multipliers explicit under the collocated closure and does not set up under the Galerkin one. A PSA
+  cycle on a moving mesh runs its first cycle step by step and stalls in the adsorption that follows (DAESLV_molcycle
+  `moving`): a monitor on the mole fraction reads the boundary layer of the feed's inlet condition.
+* **Sharp fronts:** no upwinding where a convective coefficient is not a constant (`IC_WEAK` refuses it), so a front
+  narrower than the mesh leaves oscillations behind it under `IC_STRONG` -- they fade behind an isothermal adsorption
+  front and go with refinement; with an energy balance and almost no axial conduction they stay, node to node, in the
+  temperature and the loadings (DAESLV_molcycle).
 * **`SAT_ENERGY` on convective models**, no `FFModel::bdiff`, fixed transition times, explicit maps only in ODESLV,
   a fixed time-varying input refused under the method of lines, KINSOL an opt-in in OCFESLV: as in 5.2.0. The gaps
   listed under 5.1.0 stand.

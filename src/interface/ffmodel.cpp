@@ -385,7 +385,11 @@ INITIAL : FFModel.MovingMesh.Initial
     the mesh then relaxes, at a rate of about N^2 W / TAU) or
     ``EQUIDISTRIBUTED`` (where the mesh is at rest for the initial state: no
     start-up transient; the mesh of the initial state, not of the solution to
-    come).
+    come), or ``GIVEN`` (the values of ``START``).
+START : list of FFVar
+    With ``INITIAL = GIVEN``: the start of each interior element boundary, in
+    order -- inputs of the model, or numbers. The mesh a solve before ended on,
+    handed over with the states at its nodes.
 )doc" );
   py::enum_<MM::Equation>( pyMM, "Equation", "The mesh equation." )
       .value( "MMPDE5", MM::MMPDE5, "tau X_t = ( W X_xi )_xi: relaxation, over the time TAU, to the mesh that "
@@ -395,6 +399,7 @@ INITIAL : FFModel.MovingMesh.Initial
       .value( "DECLARED", MM::DECLARED, "at the declared boundaries" )
       .value( "EQUIDISTRIBUTED", MM::EQUIDISTRIBUTED, "where the mesh is at rest for the initial state: each boundary's "
                                                       "mesh equation with the rate zero, solved with the initial conditions" )
+      .value( "GIVEN", MM::GIVEN, "at the values of START: the mesh a solve before ended on" )
       .export_values();
   pyMM.def( py::init<>(), "The defaults: MMPDE5, TAU = 1, SIGMA = 1, no states, nothing pinned, the declared start." )
       .def_readwrite( "EQUATION", &MM::EQUATION, "the mesh equation (MMPDE5)" )
@@ -404,7 +409,8 @@ INITIAL : FFModel.MovingMesh.Initial
                      "the smoothing of the monitor over neighbouring elements, in elements (1; 0: none)" )
       .def_readwrite( "STATES", &MM::STATES, "the states the built-in arc-length monitor reads" )
       .def_readwrite( "PINNED", &MM::PINNED, "interior element boundaries that do not move: 1 .. (elements - 1)" )
-      .def_readwrite( "INITIAL", &MM::INITIAL, "where the moving boundaries start (DECLARED)" );
+      .def_readwrite( "INITIAL", &MM::INITIAL, "where the moving boundaries start (DECLARED)" )
+      .def_readwrite( "START", &MM::START, "INITIAL = GIVEN: the start of each interior element boundary, in order (inputs of the model, or numbers)" );
 
   py::class_<M::Options> pyOpt(
       pyM, "Options",

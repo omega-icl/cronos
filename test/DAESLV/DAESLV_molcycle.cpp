@@ -33,6 +33,7 @@
 //   inflow    (D) the width of the positive part of the velocity at z = 0, the velocity a state or written in the rows
 //   mesh      (E) the four step models on a moving mesh set up (gated)
 //   moving    (I) one cycle on a moving mesh, the state and the element boundaries handed from step to step
+//   diffusion (J) a consistent artificial diffusion c |v| h on the gas and energy balances: the oscillations, the indicators
 //   setup     (F) the time of setup() against the mesh
 //   growth    (G) the growth rates of the semi-discrete system about a state of steady flow
 //   balance   (H) the mole balances of each step: what the column holds against what crossed its ends
@@ -126,6 +127,9 @@ struct Opt {
   bool   balance  = false;     // STEP: four more outputs, the moles (all, CO2) through z = 0 and through z = L, along +z
   bool   isothermal = false;   // (dissection) no energy balance: T and Tw stay where they start
   double KZx      = 1.;        // (diagnostic) the axial thermal conductivity multiplied
+  double artT     = 0.;        // (diagnostic) artificial conduction c eps Cp_g C |v| h added to K_z, h the mean node spacing: the
+                               // thermal cell Peclet number is then at most 1 / c (1/2: what first-order upwinding adds)
+  double artY     = 0.;        // (diagnostic) the same for the gas: c |v| h added to the axial dispersion
   bool   works    = true;      // (diagnostic) false: the outputs that read the velocity are zero
 };
 
@@ -259,13 +263,20 @@ struct Column {
     eq( OpP( P, s ) - ( o.isothermal? FFVar( 0. ): P/T*OpP( T, s ) ) + dur*( T*OpP( P*v/T, z ) + R*T*rho_b/( eps*1e5 )*( r1 + r2 ) ), ZI );
     // the dispersive flux of y, P/T dy/dz: on a moving mesh the conditions at the ends are written on it (the Galerkin
     // closure asks for the condition on the flux the balance differentiates; D_L T/P times it is D_L dy/dz)
-    FFVar const Fy = P/T*OpP( y, z ), dydz = o.moving? T/P*Fy: OpP( y, z );
-    eq( OpP( y, s ) - dur*( D_L*T/P*OpP( Fy, z ) - v*OpP( y, z ) + R*T*rho_b/( eps*P*1e5 )*( y*( r1 + r2 ) - r1 ) ), ZI );
+    double const hn = L/( o.NE*( o.NN - 1. ) );                       // the mean node spacing
+    FFVar const absv = sqrt( sqr( v ) + sqr( o.wv ) );
+    FFVar const DY = o.artY > 0.? D_L + o.artY*absv*hn: D_L;         // the dispersion, with the artificial part
+    FFVar const Fy = o.artY > 0.? DY*P/T*OpP( y, z ): P/T*OpP( y, z );
+    FFVar const dydz  = o.artY > 0.? T/P*Fy: o.moving? T/P*Fy: OpP( y, z );             // for a closed end: no dispersive flux
+    FFVar const Ddydz = o.artY > 0.? T/P*Fy: D_L*dydz;                                    // D dy/dz, for the Danckwerts condition
+    eq( OpP( y, s ) - dur*( ( o.artY > 0.? T/P*OpP( Fy, z ): D_L*T/P*OpP( Fy, z ) ) - v*OpP( y, z ) + R*T*rho_b/( eps*P*1e5 )*( y*( r1 + r2 ) - r1 ) ), ZI );
+    // the conduction: K_z, or with the artificial part the flux K dT/dz in conservative form (the conditions on that flux)
+    FFVar const FT = o.artT > 0.? ( o.KZx*K_z + o.artT*eps*Cp_g*C*absv*hn )*OpP( T, z ): o.KZx*K_z*OpP( T, z );
     eq( OpP( q1, s ) - dur*r1, ALL );
     eq( OpP( q2, s ) - dur*r2, ALL );
     if( o.isothermal ){ eq( T - X0[2], ALL );  eq( Tw - X0[3], ALL ); }      // held at their initial profiles
     else{
-    eq( C_eff*OpP( T, s ) - dur*( o.KZx*K_z*OpP( T, { { z, 2 } } ) - eps*Cp_g*C*v*OpP( T, z ) + rho_b*( dH[0]*r1 + dH[1]*r2 ) - 2.*h_in/r_in*( T - Tw ) ), ZI );
+    eq( C_eff*OpP( T, s ) - dur*( ( o.artT > 0.? OpP( FT, z ): o.KZx*K_z*OpP( T, { { z, 2 } } ) ) - eps*Cp_g*C*v*OpP( T, z ) + rho_b*( dH[0]*r1 + dH[1]*r2 ) - 2.*h_in/r_in*( T - Tw ) ), ZI );
     eq( rho_w*Cp_w*OpP( Tw, s ) - dur*( K_w*OpP( Tw, { { z, 2 } } ) + 2.*r_in*h_in/A_w*( T - Tw ) - 2.*r_out*h_out/A_w*( Tw - T_a ) ), ZI ); }
     for( size_t k = 0; k < 6; ++k ) S.add_equation( X[k] - X0[k], { s, z }, { LB, ALL }, FFModel::EqnRole::INITIAL );
     // the two valves; Danckwerts conditions for what enters at z = 0
@@ -274,18 +285,18 @@ struct Column {
       if( o.own == 0 ){      eq( v - v_feed, LB, BC );    eq( P - P_set, UB, BC ); }
       else if( o.own == 1 ){ eq( v, LB, BC );             eq( P - P_set, UB, BC ); }
       else{                  eq( P - P_set, LB, BC );     eq( v, UB, BC ); }
-      if( feeds ){ eq( D_L*dydz - v_in*( y - y_feed ), LB, BC );
-                   if( !o.isothermal ) eq( o.KZx*K_z*OpP( T, z ) - eps*Cp_g*C_feed*v_in*( T - T_feed ), LB, BC ); }
+      if( feeds ){ eq( Ddydz - v_in*( y - y_feed ), LB, BC );
+                   if( !o.isothermal ) eq( FT - eps*Cp_g*C_feed*v_in*( T - T_feed ), LB, BC ); }
       else{        eq( dydz, LB, BC );
-                   if( !o.isothermal ) eq( OpP( T, z ), LB, BC ); } }
+                   if( !o.isothermal ) eq( o.artT > 0.? FT: OpP( T, z ), LB, BC ); } }
     else{
     eq( at_0*( P - P_set ) + ( 1. - at_0 )*( v - feed*v_feed ), LB, BC );
     eq( ( 1. - at_0 )*( P - P_set ) - at_0*v,                   UB, BC );
-    eq( D_L*dydz - v_in*( y - y_feed ),                          LB, BC );
+    eq( Ddydz - v_in*( y - y_feed ),                             LB, BC );
     if( !o.isothermal )
-    eq( o.KZx*K_z*OpP( T, z ) - eps*Cp_g*C_feed*v_in*( T - T_feed ),   LB, BC ); }
+    eq( FT - eps*Cp_g*C_feed*v_in*( T - T_feed ),   LB, BC ); }
     eq( dydz, UB, BC );
-    if( !o.isothermal ){ eq( OpP( T, z ), UB, BC );  eq( Tw - T_a, LB, BC );  eq( Tw - T_a, UB, BC ); }
+    if( !o.isothermal ){ eq( o.artT > 0.? FT: OpP( T, z ), UB, BC );  eq( Tw - T_a, LB, BC );  eq( Tw - T_a, UB, BC ); }
 
     // Outputs: CO2 and N2 in the column [mol] at the end (CYCLE: of the blowdown, then of the evacuation); the gas fed
     // [mol]; the isentropic work [J] of the feed compressor, and of the vacuum pump on what leaves at z = L in the
@@ -427,7 +438,7 @@ static void write_step( Column const& C, std::string const& name, double const t
 
 // n cycles from a bed saturated with the feed; returns the cycles completed.  out: the last cycle is written (STEP)
 typedef std::vector<std::unique_ptr<Column>> Four;                // the models of the four steps, in order
-static size_t cycles( Column& C, Design const& d, size_t n, KPI& k, double& change, bool verbose = true, Plot* out = nullptr, Four* four = nullptr )
+static size_t cycles( Column& C, Design const& d, size_t n, KPI& k, double& change, bool verbose = true, Plot* out = nullptr, Four* four = nullptr, State* after_ads = nullptr )
 {
   auto x = C.saturated( d );
   for( size_t c = 0; c < n; ++c ){
@@ -452,7 +463,8 @@ static size_t cycles( Column& C, Design const& d, size_t n, KPI& k, double& chan
         if( stat != DAESLV_IDAS::NORMAL ){
           if( verbose ) std::printf( "    cycle %zu: the %s step failed -- %s\n", c + 1, name.c_str(), Cs.S.extract_error().c_str() );
           return c; }
-        if( write ) write_step( Cs, name, st.t_step, x, *out ); }
+        if( write ) write_step( Cs, name, st.t_step, x, *out );
+        if( after_ads && name == "ads" ) *after_ads = x; }
       f = { g["bd"][0], g["bd"][1], g["evac"][0], g["evac"][1], g["ads"][2] + g["pres"][2], g["ads"][3] + g["pres"][3], g["bd"][4], g["evac"][5] }; }
     else if( C.cycle( d, x, f ) != DAESLV_IDAS::NORMAL ){
       if( verbose ) std::printf( "    cycle %zu failed -- %s\n", c + 1, C.S.extract_error().c_str() );
@@ -646,14 +658,39 @@ static void section_setup()
   for( size_t NE : { 10, 20, 40 } ){ Opt o;  o.NE = NE;  Column C( o );  char what[64];  std::snprintf( what, 64, "%zu elements of 4 nodes", NE );  built( C, what ); }
 }
 
+// (J) A consistent artificial diffusion against the oscillations behind the fronts (not gated): c |v| h added to the gas
+// dispersion and c eps Cp_g C |v| h to the bed's conduction, h the mean node spacing -- the diffusion first-order upwinding
+// carries is c = 1/2; it vanishes with the mesh.  The ripple: at the end of the adsorption of cycle 3, the largest distance of
+// T at a node from the line through its two neighbours, for z in [0.3, 0.95] (behind the front, where T is a plateau).
+static void section_diffusion()
+{
+  std::printf( "\n(J) artificial diffusion c |v| h on the gas and energy balances, four models, cycle 3 (not gated)\n" );
+  std::printf( "    %-8s %-6s %-10s %8s %9s %13s %8s %7s %12s\n", "mesh", "c", "on", "purity", "recovery", "productivity", "energy", "steps", "T ripple [K]" );
+  for( size_t NE : { 10, 20 } ) for( int what : { 0, 1, 2, 3 } ){
+    Opt o;  o.NE = NE;  double const c = what == 1? 0.25: what? 0.5: 0.;
+    o.artT = c;  o.artY = what == 3? 0.: c;
+    Four four = make_four( o, false );  if( four.empty() ) continue;
+    KPI k{};  double change = 0.;  State x;
+    if( cycles( *four[0], Design{}, 3, k, change, false, nullptr, &four, &x ) != 3 ){ std::printf( "    %zu x 4, c = %g: the cycles did not complete\n", NE, c );  continue; }
+    double ripple = 0.;  auto const& zn = four[0]->zn;  auto const& T = x[2];
+    for( size_t j = 1; j + 1 < zn.size(); ++j ){
+      size_t a = j - 1, b = j + 1;                      // the neighbours at other positions (a node two elements share is held twice)
+      while( a > 0 && zn[a] == zn[j] ) --a;
+      while( b + 1 < zn.size() && zn[b] == zn[j] ) ++b;
+      if( zn[j] < 0.3 || zn[j] > 0.95 || zn[a] == zn[j] || zn[b] == zn[j] ) continue;
+      ripple = std::max( ripple, std::fabs( T[j] - ( T[a] + ( T[b] - T[a] )*( zn[j] - zn[a] )/( zn[b] - zn[a] ) ) ) ); }
+    long steps = 0;  for( auto const& Cs : four ) steps += Cs->S.stats_solve.numSteps;
+    std::printf( "    %-8s %-6g %-10s %8.4f %9.4f %13.4f %8.1f %7ld %12.2f\n", NE == 10? "10 x 4": "20 x 4", c, what == 0? "-": what == 3? "T": "T and y", k.purity, k.recovery, k.productivity, k.energy, steps, ripple ); }
+}
+
 // a model by the environment: KIND (0 STEP, 1 CYCLE, 2 STAGES), W, WV, NE, NN, GAL, VSTATE, MOVING, VERBOSE, N (cycles), PLOT
 // (OWN: a model per step; on a moving mesh ALPHA, ALPHAT, MONQ (the monitor on q1), TAU, SIGMA; STEPLOG: a line per step
-// with the element boundaries; NMAX: the integrator's steps per solve)
+// with the element boundaries; NMAX: the integrator's steps per solve; ARTT, ARTY: the artificial diffusion's c on T and y)
 static void section_probe()
 {
   auto env = []( char const* n, double d ){ char const* e = std::getenv( n );  return e? std::atof( e ): d; };
   Opt o;  o.kind = (int)env( "KIND", 1 );  o.w = env( "W", o.w );  o.wv = env( "WV", o.wv );  o.NE = (size_t)env( "NE", 10 );  o.NN = (size_t)env( "NN", 4 );
-  o.galerkin = env( "GAL", 1 ) != 0.;  o.vstate = env( "VSTATE", 1 ) != 0.;  o.moving = env( "MOVING", 0 ) != 0.;  o.verbose = (int)env( "VERBOSE", 0 );  o.flag = env( "FLAG", 0 ) != 0.;  o.DLx = env( "DLX", 1. );  o.KZx = env( "KZX", 1. );  o.isothermal = env( "ISO", 0 ) != 0.;  o.own = (int)env( "OWNK", -1 );  o.works = o.works && env( "NOOUT", 0 ) == 0.;  o.works = env( "WORKS", 1 ) != 0.;  o.TAU = env( "TAU", o.TAU );  o.alpha = env( "ALPHA", o.alpha );  o.alphaT = env( "ALPHAT", o.alphaT );  o.sigma = env( "SIGMA", o.sigma );  o.monq = env( "MONQ", 0 ) != 0.;
+  o.galerkin = env( "GAL", 1 ) != 0.;  o.vstate = env( "VSTATE", 1 ) != 0.;  o.moving = env( "MOVING", 0 ) != 0.;  o.verbose = (int)env( "VERBOSE", 0 );  o.flag = env( "FLAG", 0 ) != 0.;  o.DLx = env( "DLX", 1. );  o.KZx = env( "KZX", 1. );  o.isothermal = env( "ISO", 0 ) != 0.;  o.own = (int)env( "OWNK", -1 );  o.works = o.works && env( "NOOUT", 0 ) == 0.;  o.works = env( "WORKS", 1 ) != 0.;  o.TAU = env( "TAU", o.TAU );  o.alpha = env( "ALPHA", o.alpha );  o.alphaT = env( "ALPHAT", o.alphaT );  o.sigma = env( "SIGMA", o.sigma );  o.artT = env( "ARTT", 0. );  o.artY = env( "ARTY", 0. );  o.monq = env( "MONQ", 0 ) != 0.;
   std::printf( "\n(probe) kind %d, w %g, wv %g, %zu x %zu, %s, velocity %s%s\n", o.kind, o.w, o.wv, o.NE, o.NN, o.galerkin? "Galerkin": "collocated",
                o.vstate? "a state": "inline", o.moving? ", moving mesh": "" );
   if( env( "OWN", 0 ) != 0. ){                                   // OWN: a model for each step
@@ -699,6 +736,7 @@ int main( int argc, char** argv )
   if( has( "inflow", false ) )  section_inflow();
   if( has( "mesh" ) )           section_mesh();
   if( has( "moving", false ) )  section_moving();
+  if( has( "diffusion", false ) ) section_diffusion();
   if( has( "setup", false ) )   section_setup();
   if( has( "growth", false ) )  section_growth();
   if( has( "balance", false ) ) section_balance();

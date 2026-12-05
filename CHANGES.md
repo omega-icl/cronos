@@ -246,7 +246,12 @@ down give the cause. Work that used one of these should be run again.
 * **Sharp fronts:** no upwinding where a convective coefficient is not a constant (`IC_WEAK` refuses it), so a front
   narrower than the mesh leaves oscillations behind it under `IC_STRONG` -- they fade behind an isothermal adsorption
   front and go with refinement; with an energy balance and almost no axial conduction they stay, node to node, in the
-  temperature and the loadings (DAESLV_molcycle).
+  temperature and the loadings (DAESLV_molcycle). A consistent artificial diffusion written in the model removes
+  them: `c |v| h` on the gas dispersion and `c eps Cp C |v| h` on the conduction, `h` the node spacing (DAESLV_molcycle
+  `diffusion`; `c = 1/2` is what first-order upwinding carries). On 10 x 4 and 20 x 4 elements with `c = 0.25 .. 0.5`:
+  the temperature's ripple behind the front 2.4 and 0.7 K -> below 0.1 K, the indicators within 5e-4 of each other,
+  30 to 50% fewer integration steps; the sharp features at the inlet are smeared (first order). On the temperature
+  alone it is not enough on 10 x 4. Not in the library: the model writes it.
 * **`SAT_ENERGY` on convective models**, no `FFModel::bdiff`, fixed transition times, explicit maps only in ODESLV,
   a fixed time-varying input refused under the method of lines, KINSOL an opt-in in OCFESLV: as in 5.2.0. The gaps
   listed under 5.1.0 stand.

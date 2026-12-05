@@ -82,10 +82,16 @@ down give the cause. Work that used one of these should be run again.
   under an integral in a lumped row; the derivative of a piecewise function of the coordinate left to the
   collocation, element by element; a derivative that a row already names (`q - d/dx u = 0`) not named again inside
   an operand (it made the declared `q` an algebraic copy: refused, or errors of 1e-2 silently).
-* **Several fields on a moving mesh:** a definition row takes the continuity of the field its own auxiliary is the
-  derivative of, not of every field of its block (`OCFEBASE::_sat_coupling`). Two fields with second-order operators
-  on one moving mesh were refused under the Galerkin closure (structural index) and coupled through spurious
-  multipliers under the collocated one: an uncoupled diffusion field beside Burgers' was off by 4e-5, now 2e-10.
+* **A definition row takes the continuity of its own field:** the row that defines an auxiliary receives the
+  continuity of the field that auxiliary is the derivative of, not of every field of its block
+  (`OCFEBASE::_sat_coupling`). Two fields with second-order operators on one moving mesh were refused under the
+  Galerkin closure (structural index) and coupled through spurious multipliers under the collocated one: an
+  uncoupled diffusion field beside Burgers' was off by 4e-5, now 2e-10. On a fixed mesh the rule acts where a block
+  has two auxiliaries differentiated along one direction: their continuities no longer share receiving rows, and a
+  multiplier block that was rank deficient for that reason alone is not. OCFE_scalar_nest: no multiplier kept
+  explicit and no trace projection, 82 unknowns for 84 under `IC_STRONG`, the two copies of a field at a shared node
+  equal to the last bit (2e-15 apart before). OCFE_scalar_nest3, OCFE_PDE26, OCFE_PDE33 and OCFE_PDE35 move at
+  round-off (2e-14); no other driver's output moves.
 * **A block on a moving mesh has its principal coefficients evaluated:** the Jacobian of the map, the derivative of
   an explicit function of the coordinate and of the element boundaries, is in every one of them and had no value at
   the reference point, so the block's couplings were the structural ones (1 wherever a row differentiates a state).
@@ -224,6 +230,13 @@ down give the cause. Work that used one of these should be run again.
   DAESLV_molsetup, DAESLV_molsens, DAESLV_molpde, DAESLV_record, DAESLV_trans, ODESLV_record, ODESLV_icsens,
   ODESLV_test10, OCFE_inpcolloc, OCFE_marching, OCFE_capture_nested, OCFE_causal, OCFE_ffocfe, OCFE_parallel,
   OCFE_symdiff1, OCFE_autoelim; the Python checks.
+* **OCFE_hybrid_adequacy on a model that has a dependent claim:** the fault it injects into the keep-explicit
+  selection (`CRONOS_FORCE_BAD_KEEP_EXPLICIT`) acts only where one interface claim depends on others. Its model, the
+  geometry of OCFE_scalar_nest, has none since the rule above, so it set up under the fault and the driver failed.
+  The fault now goes into a diffusion with an equation of state and a Darcy velocity (OCFE_strongcorner's), whose
+  setup fails at the pivot search of the `IC_STRONG` elimination; the driver reads the attribution of the stall
+  (written at `DISPLAY_LEVEL` 2; its level was 1, so those lines were never in its output) and checks the verdict
+  and the figures. The former model stays as the check that the fault is not felt where no claim depends on another.
 
 ### Known gaps
 

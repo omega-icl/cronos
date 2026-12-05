@@ -3367,8 +3367,9 @@ public:
   //! @brief Number of generated trace/tau unknowns appended after state coefficients.
   //!
   //! For IC_TRACE, this is the number of tau unknowns appended to var[].
-  //! For IC_STRONG, this returns 0 because tau variables are internal
-  //! Schur variables not exposed in var[] (set during commit).
+  //! For IC_STRONG, the multipliers the plan keeps EXPLICIT (dependent claims, and those the
+  //! trace projection promotes): 0 for most models.  The others are internal Schur variables,
+  //! not exposed in var[].
   size_t n_colloc_trace
     ()
     const

@@ -1,6 +1,6 @@
 # Changes
 
-## 5.3.0 (2026-12-03)
+## 5.3.0 (2026-12-06)
 
 ### Results that change from 5.2.0
 

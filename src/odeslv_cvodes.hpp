@@ -380,7 +380,8 @@ protected:
 
   //! @brief Function to calculate the ODEs RHS derivatives
   virtual int CVRHS__
-    ( sunrealtype t, N_Vector Nx, N_Vector Nxdot, void* user_data );
+    ( sunrealtype t, N_Vector Nx, N_Vector Nxdot, void* user_data )
+    override;
 
   //! @brief Static wrapper to function to calculate the quadrature RHS derivatives
   static int MC_CVQUAD__
@@ -388,7 +389,8 @@ protected:
 
   //! @brief Function to calculate the quadrature RHS derivatives
   virtual int CVQUAD__
-    ( sunrealtype t, N_Vector Nx, N_Vector Nqdot, void* user_data );
+    ( sunrealtype t, N_Vector Nx, N_Vector Nqdot, void* user_data )
+    override;
 
   //! @brief Static wrapper to function to calculate the ODEs RHS Jacobian
   static int MC_CVJAC__
@@ -398,7 +400,8 @@ protected:
   //! @brief Function to calculate the ODEs RHS Jacobian
   virtual int CVJAC__
     ( sunrealtype t, N_Vector y, N_Vector fy, SUNMatrix Jac, void *user_data,
-      N_Vector tmp1, N_Vector tmp2, N_Vector tmp3 );
+      N_Vector tmp1, N_Vector tmp2, N_Vector tmp3 )
+    override;
 
   //! @brief Solve parametric ODEs forward in time through every time stages
   STATUS _states
@@ -782,7 +785,8 @@ private:
 
   //! @brief Virtual function to calculate the adjoint ODEs RHS derivatives
   virtual int CVRHSB__
-    ( sunrealtype t, N_Vector x, N_Vector y, N_Vector ydot, void* user_data );
+    ( sunrealtype t, N_Vector x, N_Vector y, N_Vector ydot, void* user_data )
+    override;
 
   //! @brief Static wrapper to calculate the adjoint quadrature RHS derivatives
   static int MC_CVQUADB__
@@ -790,7 +794,8 @@ private:
 
   //! @brief Virtual function to calculate the adjoint quadrature RHS derivatives
   virtual int CVQUADB__
-    ( sunrealtype t, N_Vector x, N_Vector y, N_Vector qdot, void* user_data );
+    ( sunrealtype t, N_Vector x, N_Vector y, N_Vector qdot, void* user_data )
+    override;
 
   //! @brief Static wrapper to calculate the adjoint ODEs RHS Jacobian
   static int MC_CVJACB__
@@ -800,7 +805,8 @@ private:
   //! @brief Virtual function to calculate the adjoint ODEs RHS Jacobian
   virtual int CVJACB__
     ( sunrealtype t, N_Vector y, N_Vector yB, N_Vector fyB, SUNMatrix JacB,
-      void* user_dataB, N_Vector tmp1B, N_Vector tmp2B, N_Vector tmp3B );
+      void* user_dataB, N_Vector tmp1B, N_Vector tmp2B, N_Vector tmp3B )
+    override;
 
   //! @brief Function to initialize forward sensitivity analysis
   bool _INI_FSA
@@ -814,7 +820,8 @@ private:
   //! @brief Pure virtual function to calculate the sensitivity ODEs RHS derivatives
   virtual int CVRHSF__
     ( int Ns, sunrealtype t, N_Vector x, N_Vector xdot, int is, N_Vector y,
-      N_Vector ydot, void* user_data, N_Vector tmp1, N_Vector tmp2 );
+      N_Vector ydot, void* user_data, N_Vector tmp1, N_Vector tmp2 )
+    override;
 
   //! @brief Static wrapper to calculate the sensitivity quadrature RHS derivatives
   static int MC_CVQUADF__
@@ -824,7 +831,8 @@ private:
   //! @brief Pure virtual function to calculate the sensitivity quadrature RHS derivatives
   virtual int CVQUADF__
     ( int Ns, sunrealtype t, N_Vector x, N_Vector* y, N_Vector qdot, N_Vector* qSdot, 
-      void *user_data, N_Vector tmp1, N_Vector tmp2 );
+      void *user_data, N_Vector tmp1, N_Vector tmp2 )
+    override;
 
   //! @brief Private methods to block default compiler methods
 

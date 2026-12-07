@@ -4437,11 +4437,6 @@ public:
         auto const it = draft.tau_claims.find( blk.tau_key[j] );
         if( it != draft.tau_claims.end() && !it->second.empty() ) colof[j] = it->second.front();
       }
-      size_t n_unmapped = 0;
-      for( size_t j = 0; j < m; ++j )
-        if( rowof[j] == std::numeric_limits<size_t>::max()
-         || colof[j] == std::numeric_limits<size_t>::max() ) ++n_unmapped;
-
       // Only TAU-BACKED rows are projected.  Rows enforced by exact replacement are not in B,
       // carry no multiplier, and must be left alone.  Measured at production mesh: MBC5 has
       // n_trace_constraint=2430 against n_trace_var=2116, i.e. 314 such rows -- two orders
@@ -4890,7 +4885,7 @@ public:
         struct SatFate { size_t n=0, n_pivot=0, n_proj=0, n_plain=0;
                          double mx_pivot=0., mx_kept=0.; };
         std::map<size_t,SatFate> fate;
-        size_t tot_pivot = 0, tot_proj = 0, tot_plain = 0;
+        size_t tot_pivot = 0;
         for( auto const& term : _plan.weak_sat_terms() ){
           if( std::fabs( term.prefactor ) <= 64. * DBL_EPSILON ) continue;
           FrozenPhysicalResidualRowKey rk;
@@ -4904,10 +4899,10 @@ public:
             ++f.n_pivot; ++tot_pivot; f.mx_pivot = std::max( f.mx_pivot, a );
           }
           else if( sp.projection.find( rk ) != sp.projection.end() ){
-            ++f.n_proj; ++tot_proj;  f.mx_kept = std::max( f.mx_kept, a );
+            ++f.n_proj;  f.mx_kept = std::max( f.mx_kept, a );
           }
           else{
-            ++f.n_plain; ++tot_plain; f.mx_kept = std::max( f.mx_kept, a );
+            ++f.n_plain; f.mx_kept = std::max( f.mx_kept, a );
           }
         }
         *os << "  [sat-survival] IC_STRONG Schur pass: " << sp.pivot_rows.size()
@@ -10085,7 +10080,7 @@ OCFEBASE::_build_interface_plan_draft
               if( !op ) continue;
               if( op->sameid( typeid(FFPartial) ) ){
                 auto const* pop = mc::type_cast<FFPartial const>( op );
-                bool const is_self = [&]{ for( auto const* od : op->varin )
+                bool const is_self = [&, &sv = sv]{ for( auto const* od : op->varin )
                                             if( od && od->id() == sv.id() ) return true;
                                           return false; }();
                 if( pop )
@@ -10559,7 +10554,7 @@ OCFEBASE::_build_interface_plan_draft
           for( size_t c = 0; c < claims.size(); ++c ){
             if( claim_row[c] >= 0 ) continue;
             std::vector<char> seen( rows.size(), 0 );
-            std::function<bool(size_t)> aug = [&]( size_t cc ) -> bool {
+            std::function<bool(size_t)> aug = [&, &idx = idx]( size_t cc ) -> bool {
               for( size_t i : idx ){
                 if( cid[ _freeze_interface_claim_key( kept[i].claim_key ) ] != cc ) continue;
                 int const k = cls( i ); if( k < C ) continue;
@@ -13099,7 +13094,7 @@ OCFEBASE::_natural_flux_conditions
   bool any_flux = false;
   for( auto& [face, conds] : faces ){
     std::map<size_t,size_t> taken;                                  // balance row -> condition
-    std::function<bool(size_t,std::set<size_t>&)> place = [&]( size_t i, std::set<size_t>& seen ){
+    std::function<bool(size_t,std::set<size_t>&)> place = [&, &conds = conds]( size_t i, std::set<size_t>& seen ){
       for( size_t const k : conds[i].bal ){
         if( !seen.insert( k ).second ) continue;
         auto it = taken.find( k );
@@ -14685,11 +14680,12 @@ OCFEBASE::_prepare_interface_plan_tables
     // principal-symbol or auxiliary-algebraic receiver edge from any equation row.
     std::set<std::tuple<size_t,size_t,size_t>> covered_state_face;
 
-    size_t n_receiver_edges = 0;
-    size_t n_trace_edges_allowed = 0;
-    size_t n_weak_only_edges = 0;
-    size_t n_hard_row_edges = 0;
-    size_t n_hard_tangent_edges = 0;
+    // read by the report under MC__OCFESLV_INTERFACE_ASSIGN_DEBUG only
+    [[maybe_unused]] size_t n_receiver_edges = 0;
+    [[maybe_unused]] size_t n_trace_edges_allowed = 0;
+    [[maybe_unused]] size_t n_weak_only_edges = 0;
+    [[maybe_unused]] size_t n_hard_row_edges = 0;
+    [[maybe_unused]] size_t n_hard_tangent_edges = 0;
     size_t n_geometric_c0_edges = 0;
     size_t n_geometric_c0_discarded_covered = 0;
 
@@ -16152,7 +16148,7 @@ OCFEBASE::_prepare_interface_plan_tables
     // silently fall back to ordinary weak jump SAT.  In the projected TRACE
     // formulation, a receiver edge may carry a free multiplier if and only if
     // its exact continuity claim survived into the retained trace basis.
-    size_t n_trace_edges_retained = 0;
+    [[maybe_unused]] size_t n_trace_edges_retained = 0;   // read under MC__OCFESLV_INTERFACE_ASSIGN_DEBUG only
     for( auto& edge : draft.receiver_edges ){
       if( !edge.trace_tau_allowed ) continue;
       t_InterfaceClaimKey slot = edge.claim_key;

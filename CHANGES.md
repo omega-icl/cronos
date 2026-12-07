@@ -223,6 +223,12 @@ down give the cause. Work that used one of these should be run again.
 * **`ffblock.hpp`** (`mc::FFBLOCK`, formerly MC++'s `mchsl.hpp`): block-triangular forms on HSL under
   `CRONOS_WITH_HSL` (was `ENABLE_HSL`, still accepted), on SuiteSparse BTF otherwise, so the wheels have them.
 * **CMake:** `CUSTOM_PYTHON_PATH` is a PATH, so a relative value keeps working after a regeneration.
+* **Clang warnings** (the macOS and Windows wheel builds): a lambda names what it takes from a structured binding
+  (`[&, &M = M]`: C++17 has no capture of a binding, which GCC and recent Clang accept as an extension); `override` on
+  the members of `ODESLV_CVODES`, `FFOCFESLV` and `FFGradOCFESLV` that lacked it; counters that nothing read are
+  removed. CMake gives Armadillo the include directory of the SuperLU the module links (`ARMA_SUPERLU_INCLUDE_DIR`:
+  Armadillo's package otherwise looks where it was configured and, on Homebrew, falls back on built-in definitions),
+  and defines `_CRT_SECURE_NO_WARNINGS` on Windows.
 * **New gates:** DAESLV_icblocks, DAESLV_registry, DAESLV_setmodel, DAESLV_molmove, DAESLV_molburger,
   DAESLV_molburger_move, DAESLV_molburger_elem, DAESLV_molmass, DAESLV_molnatural, test/BLOCK; DAESLV_molburger_mesh
   (the tutorial's model); DAESLV_molcycle (a pressure-vacuum swing adsorption cycle, by four solves and as one model

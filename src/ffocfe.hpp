@@ -1546,6 +1546,7 @@ public:
     ( std::type_info const& idU, unsigned const nRes, void* vRes, unsigned const nVar,
       void const* vVar, unsigned const* mVar )
     const
+    override
     {
       if( mc::same_type( idU, typeid( FFVar ) ) )
         return eval( nRes, static_cast<FFVar*>(vRes), nVar, static_cast<FFVar const*>(vVar), mVar );
@@ -1605,17 +1606,20 @@ public:
   // Derivatives (symbolic): dense reduced Jacobian dF/dp via FFGradOCFESLV
   void deriv
     ( unsigned const nRes, FFVar const* vRes, unsigned const nVar, FFVar const* vVar, FFVar** vDer )
-    const;
+    const
+    override;
 
   void deriv
     ( unsigned const nRes, FFVar const* vRes, unsigned const nVar, FFVar const* vVar, FFVar** vDer,
       size_t* nnz, size_t** colnz )
-    const;
+    const
+    override;
 
   // Properties
   std::string name
     ()
     const
+    override
     { std::ostringstream oss;
       if( !_name.empty() )  oss << _name;
       else                  oss << _ptrObj;
@@ -1625,6 +1629,7 @@ public:
   bool commutative
     ()
     const
+    override
     { return false; }
 };
 
@@ -1711,6 +1716,7 @@ public:
     ( std::type_info const& idU, unsigned const nRes, void* vRes, unsigned const nVar,
       void const* vVar, unsigned const* mVar )
     const
+    override
     {
       if( mc::same_type( idU, typeid( FFVar ) ) )
         return eval( nRes, static_cast<FFVar*>(vRes), nVar, static_cast<FFVar const*>(vVar), mVar );
@@ -1750,6 +1756,7 @@ public:
   std::string name
     ()
     const
+    override
     { std::ostringstream oss;
       if( !_name.empty() )  oss << _name;
       else                  oss << _ptrObj;
@@ -1759,6 +1766,7 @@ public:
   bool commutative
     ()
     const
+    override
     { return false; }
 };
 

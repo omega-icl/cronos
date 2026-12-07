@@ -2039,7 +2039,7 @@ OCFEMOL::_build_input_layout
     auto const itb = _blkInp.find( w );
     if( itb == _blkInp.end() ) continue;
     t_InputLayout L;  L.input = w;  L.time_varying = _inpTimeVarying.count( w ) > 0;
-    auto keep = [&]( t_InputLayout&& l ){ if( deferred ) _defLayout[w] = std::move( l );  else _inpLayout.push_back( std::move( l ) ); };
+    auto keep = [&, &w = w]( t_InputLayout&& l ){ if( deferred ) _defLayout[w] = std::move( l );  else _inpLayout.push_back( std::move( l ) ); };
     std::vector<FFVar> const dirs( dom.begin(), dom.end() );
     if( dirs.empty() ){ L.cols.push_back( pos_input( w, {} ) );  L.nodes.emplace_back();  L.dof.emplace_back();  keep( std::move( L ) );  continue; }
     size_t const nd = dirs.size();

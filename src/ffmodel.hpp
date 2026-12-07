@@ -2179,30 +2179,27 @@ public:
         // A DECLARED state pins its component's match; the rest are matched structurally around it.
         std::vector<long> matchS( Splus.size(), -1 );
         std::vector<bool> pinned( Splus.size(), false ), done( adj.size(), false );
-        { size_t ci = 0;
-          for( size_t q = 0; q < order.size(); ++q ){ (void)q; }
-          for( size_t k = 0; k < J.comp.size(); ++k ){
-            size_t const it2 = J.comp[k] >> 16, ic2 = J.comp[k] & 0xffff;
-            auto const& trk = trn[it2];
-            if( trk.states.empty() || ic2 >= trk.states.size() ){ ++ci; continue; }
-            FFVar const& want = trk.states[ic2];
-            long sidx = -1;
-            for( size_t t2 = 0; t2 < Splus.size(); ++t2 ) if( Splus[t2].id() == want.id() ) sidx = (long)t2;
-            if( sidx < 0 ){
-              os << "component " << k << " names " << want.name() << " as its post-jump state, but the"
-                    " right-hand side does not depend on it at tau^+";
-              why = os.str();  return false;
-            }
-            if( std::find( adj[k].begin(), adj[k].end(), (size_t)sidx ) == adj[k].end() ){
-              os << "component " << k << " names " << want.name() << ", which it does not depend on";
-              why = os.str();  return false;
-            }
-            if( pinned[sidx] ){
-              os << "two components both name " << want.name() << " as their post-jump state";
-              why = os.str();  return false;
-            }
-            matchS[sidx] = (long)k;  pinned[sidx] = true;  done[k] = true;  ++ci;
+        for( size_t k = 0; k < J.comp.size(); ++k ){
+          size_t const it2 = J.comp[k] >> 16, ic2 = J.comp[k] & 0xffff;
+          auto const& trk = trn[it2];
+          if( trk.states.empty() || ic2 >= trk.states.size() ) continue;
+          FFVar const& want = trk.states[ic2];
+          long sidx = -1;
+          for( size_t t2 = 0; t2 < Splus.size(); ++t2 ) if( Splus[t2].id() == want.id() ) sidx = (long)t2;
+          if( sidx < 0 ){
+            os << "component " << k << " names " << want.name() << " as its post-jump state, but the"
+                  " right-hand side does not depend on it at tau^+";
+            why = os.str();  return false;
           }
+          if( std::find( adj[k].begin(), adj[k].end(), (size_t)sidx ) == adj[k].end() ){
+            os << "component " << k << " names " << want.name() << ", which it does not depend on";
+            why = os.str();  return false;
+          }
+          if( pinned[sidx] ){
+            os << "two components both name " << want.name() << " as their post-jump state";
+            why = os.str();  return false;
+          }
+          matchS[sidx] = (long)k;  pinned[sidx] = true;  done[k] = true;
         }
         std::function<bool( size_t, std::vector<bool>& )> augment = [&]( size_t c, std::vector<bool>& vis ) -> bool {
           for( size_t s : adj[c] ){ if( vis[s] || pinned[s] ) continue; vis[s] = true;
@@ -2412,7 +2409,7 @@ public:
         // its mean over each element, smoothed over the neighbours; the indicator of [ s_k, s_k+1 ] is the derivative of a ramp
         EqnOptions const io( EqnRole::INTERIOR, 0 ), ii( EqnRole::INITIAL, 0 );
         int const ALL = FFDom::ALL, LB = FFDom::LB;
-        auto row = [&]( FFVar const& r, int const mask, EqnOptions const& o ){ add_equation( r, { t }, { mask }, o );  M.rows.push_back( r ); };
+        auto row = [&, &M = M]( FFVar const& r, int const mask, EqnOptions const& o ){ add_equation( r, { t }, { mask }, o );  M.rows.push_back( r ); };
         FFVar const sig2 = M.opt.SIGMA*M.opt.SIGMA;
         for( size_t k = 0; k < N; ++k ){
           add_state( M.W[k], { t } );  update_ref( M.W[k], 1. );  M.states.push_back( M.W[k] );
@@ -11940,7 +11937,7 @@ FFModel::_usr_remap
   auto funs = [&]( std::map<FFVar,t_Fun,lt_FFVar> const& m ){
     std::map<FFVar,t_Fun,lt_FFVar> o;
     for( auto const& [v, fun] : m )
-      o.emplace( f( v ), [fun, dom_in_out]( t_Coord const& c ) -> double {
+      o.emplace( f( v ), [fun = fun, dom_in_out]( t_Coord const& c ) -> double {
         t_Coord cin = c;
         for( auto const& [din, dout] : dom_in_out ){ auto it = c.find( dout );  if( it != c.end() ) cin[din] = it->second; }
         return fun( cin ); } );
@@ -13251,9 +13248,9 @@ FFModel::setup
   }
   if( options.AUTO.HYP_CLOSURE && _classified ){
     size_t const n_clo = _generate_hyperbolic_boundary_closure();
-  if( _hypClosureSkipped )
-    if( options.DISPLAY_LEVEL >= 2 ) std::cerr << "FFModel::setup ** auto_hyp_closure: " << _hypClosureSkipped << " outgoing-characteristic row(s) at "
-              << _hypClosureFaces << " face(s) already supplied by the model's own equations -- not duplicated (rev317)\n";
+    if( _hypClosureSkipped && options.DISPLAY_LEVEL >= 2 )
+      std::cerr << "FFModel::setup ** auto_hyp_closure: " << _hypClosureSkipped << " outgoing-characteristic row(s) at "
+                << _hypClosureFaces << " face(s) already supplied by the model's own equations -- not duplicated (rev317)\n";
     if( n_clo ){
       if( options.DISPLAY_LEVEL >= 1 )
         if( options.DISPLAY_LEVEL >= 2 ) std::cerr << "FFModel::setup ** auto_hyp_closure: appended " << n_clo
@@ -13765,7 +13762,7 @@ const
         // a reduction-minted auxiliary (recorded in _auxDef), or a USER-declared flux state defined by a row of
         // the form a - ds/dd (exactly one derivative, exactly one other state) -- the mixed-form heat equation
         // q = T_x is the plain case.
-        auto order_of = [&]( FFVar const& s ) -> int {
+        auto order_of = [&, &dvar = dvar]( FFVar const& s ) -> int {
           if( natural.find( s ) == natural.end() ) return -1;
           for( auto const& aux : _auxDef ){
             if( aux.parent.id() != s.id() || natural.find( aux.aux ) == natural.end() ) continue;
@@ -13793,7 +13790,7 @@ const
           return 0;
         };
         // ADMISSIBLE in d: every d-derivative is of a state continuous to that order
-        auto admissible = [&]( Row const& r ) -> bool {
+        auto admissible = [&, &dvar = dvar]( Row const& r ) -> bool {
           for( auto const& [s, dd, k] : r.derivs )
             if( dd.id() == dvar.id() && order_of( s ) < static_cast<int>( k ) ) return false;
           return true;

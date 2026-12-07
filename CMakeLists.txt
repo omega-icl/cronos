@@ -596,7 +596,15 @@ endif()
 if(CRONOS_WITH_SUPERLU)
   # ARMA_USE_SUPERLU: Armadillo's spsolve (OCFESLV's LM); CRONOS__WITH_SUPERLU: SuperLU as a SUNDIALS linear solver for
   # KINSOL (sunlinsol_cronos.hpp: BASE_KINSOL::Knobs::SPARSE_SOLVER)
-  target_compile_definitions(cronos_headers INTERFACE ARMA_USE_SUPERLU CRONOS__WITH_SUPERLU)
+  # ARMA_SUPERLU_INCLUDE_DIR: Armadillo reads the headers of the SuperLU linked here, not those of the SuperLU its own
+  # package was configured with -- a directory that may not exist on this machine (Homebrew's Armadillo: "SuperLU headers
+  # not found; using built-in definitions") or may hold another SuperLU.
+  target_compile_definitions(cronos_headers INTERFACE ARMA_USE_SUPERLU CRONOS__WITH_SUPERLU
+                                                      "ARMA_SUPERLU_INCLUDE_DIR=${SUPERLU_INCLUDE_DIR}/")
+endif()
+if(WIN32)
+  # the Microsoft C library marks getenv and the like deprecated in favour of its own _s variants
+  target_compile_definitions(cronos_headers INTERFACE _CRT_SECURE_NO_WARNINGS)
 endif()
 
 # Match the classical Make warning flags and add backend-specific compile options such as -frounding-math only

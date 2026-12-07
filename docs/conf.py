@@ -72,15 +72,53 @@ def _environments_unwrapped(app, doctree):
             node["nowrap"] = True
 
 
+# pybind11 documents a function with several signatures as "name(*args, **kwargs)", the line "Overloaded function.",
+# then a numbered list: "1. name(self: ..., x: ...) -> ...", its text, "2. name(...)", its text.  Left as it is, every
+# summary table says "name(*args, **kwargs)  Overloaded function." and the signatures are plain paragraphs.  Here the
+# docstring opens with the first paragraph of the first overload (the tables show its first sentence), and each
+# overload becomes an entry of its own, with its signature and its text.
+_OVERLOAD = re.compile(r"^\d+\. (\w+)\((?:self: [\w.]+(?:, )?)?(.*)\)(?: -> (.*))?$")
+
+
+def _overloads_signature(app, what, name, obj, options, signature, return_annotation):
+    if signature == "(*args, **kwargs)" and "\nOverloaded function.\n" in (getattr(obj, "__doc__", None) or ""):
+        return "(...)", None
+
+
+def _overloads_entries(app, what, name, obj, options, lines):
+    if not lines or lines[0].strip() != "Overloaded function.":
+        return
+    kind = "method" if what in ("method", "class") else "function"
+    entries = []
+    for line in lines[1:]:
+        m = _OVERLOAD.match(line)
+        if m:
+            ret = f" -> {m.group(3)}" if m.group(3) else ""
+            entries += ["", f".. py:{kind}:: {m.group(1)}({m.group(2)}){ret}", "   :no-index:", ""]
+        else:
+            entries.append(f"   {line}" if line.strip() else "")
+    lead = []  # the first paragraph of the first overload, which follows the four lines of its entry
+    for line in entries[4:]:
+        if line.startswith(".. py:") or (lead and not line.strip()):
+            break
+        if line.strip():
+            lead.append(line.strip())
+    lines[:] = lead + entries + [""]
+
+
 def setup(app):
     app.connect("doctree-read", _environments_unwrapped)
+    app.connect("autodoc-process-signature", _overloads_signature)
+    app.connect("autodoc-process-docstring", _overloads_entries)
 
 
 autosummary_generate = True
 
+# __call__: how an operation of a DAG (FFODESLV, FFDAESLV, FFOCFESLV, FFOCFERES) is inserted
 autodoc_default_options = {
     "members": True,
     "undoc-members": True,
+    "special-members": "__call__",
 }
 
 # An "Attributes" section of a class docstring becomes a list of fields, not attribute entries: autodoc documents the

@@ -19,6 +19,13 @@ build_*/
 # Generated documentation (cd doc && doxygen CANON.dox)
 doc/html/
 
+# Sphinx documentation (sphinx-build docs docs/_build): the output, the pages of the API reference, the copies of the
+# notebooks
+docs/_build/
+docs/generated/
+docs/jupyter_execute/
+docs/notebooks/
+
 # Make setup: objects, libraries, the executable, the links made by "make install",
 # and the GAMS API files that the makefiles copy from the GAMS installation (into src/: those of extern/gams-api are
 # part of the repository)

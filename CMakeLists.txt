@@ -898,14 +898,14 @@ endif()
 #
 # Direct CMake installs default to: ${CMAKE_INSTALL_PREFIX}/include for the CRONOS headers,
 # ${CMAKE_INSTALL_PREFIX}/lib for the compiled cronos extension module, ${CMAKE_INSTALL_PREFIX}/notebook for the
-# notebooks and Python scripts.  For wheel builds with scikit-build-core, override CRONOS_INSTALL_DIR with
-# -DCRONOS_INSTALL_DIR=. and select only the python_modules component.
+# notebooks.  For wheel builds with scikit-build-core, override CRONOS_INSTALL_DIR with -DCRONOS_INSTALL_DIR=. and
+# select only the python_modules component.
 set(CRONOS_INSTALL_DIR
     "lib"
     CACHE STRING "Installation directory for the cronos module")
 set(CRONOS_NOTEBOOK_INSTALL_DIR
     "notebook"
-    CACHE STRING "Installation directory for notebooks and Python scripts")
+    CACHE STRING "Installation directory for the notebooks")
 
 message(STATUS "--------------------------------------------------------")
 message(STATUS "Backends: KLU=${CRONOS_WITH_KLU} UMFPACK=${CRONOS_WITH_UMFPACK} SPQR=${CRONOS_WITH_SPQR} "
@@ -920,7 +920,7 @@ if(ENABLE_PYTHON)
 endif()
 message(
   STATUS
-    "Notebooks/scripts will be installed to: ${CMAKE_INSTALL_PREFIX}/${CRONOS_NOTEBOOK_INSTALL_DIR}"
+    "Notebooks will be installed to: ${CMAKE_INSTALL_PREFIX}/${CRONOS_NOTEBOOK_INSTALL_DIR}"
 )
 message(STATUS "--------------------------------------------------------")
 
@@ -970,14 +970,13 @@ if(ENABLE_PYTHON)
   endif()
 endif()
 
-# Install notebooks and Python scripts, if the notebook/ directory exists.
+# Install the notebooks, if the notebook/ directory exists.
 install(
   DIRECTORY notebook/
   DESTINATION ${CRONOS_NOTEBOOK_INSTALL_DIR}
   COMPONENT notebooks
   OPTIONAL FILES_MATCHING
   PATTERN "*.ipynb"
-  PATTERN "*.py"
   PATTERN "*.md")
 
 # Examples: the test drivers, one executable each (target X from X.cpp, as the Make setup), registered with CTest

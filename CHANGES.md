@@ -215,6 +215,8 @@ down give the cause. Work that used one of these should be run again.
   integrators, `set_state_bounds`, `ic_decomposition`, `FFModel.set_model`, `dag_options`, the horizon sizes.
 * **Notebook `MovingMesh_tutorial`:** Burgers' equation by the method of lines on a fixed and on a moving mesh,
   declared in Python, against the exact solution; the mesh started at rest; a front where the fixed mesh fails.
+* **The tutorials are notebooks only:** the Python script kept beside each notebook is removed
+  (`jupyter nbconvert --to script` writes one); the READMEs and the install rule follow.
 
 ### Build, tests and tools
 

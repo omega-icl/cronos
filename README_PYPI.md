@@ -91,7 +91,7 @@ print("J =", S.val_function()[0], "  dJ/dp =", S.val_function_gradient()[0][0])
 
 ## Tutorials
 
-Jupyter notebooks, each also a Python script, in the repository's
+Jupyter notebooks in the repository's
 [notebook](https://github.com/omega-icl/cronos/tree/5.x/notebook) folder:
 
 * [FFModel_tutorial](https://github.com/omega-icl/cronos/blob/5.x/notebook/FFModel_tutorial.ipynb) -- analysing a

@@ -1,14 +1,17 @@
-To run a Python script with uv:
-```bash
-uv run python ODESLV_tutorial.py
-```
-To launch Jupyter Lab:
+To launch Jupyter Lab with uv:
 ```bash
 uv run --with jupyter jupyter lab
 ```
+To run a notebook from the command line, its executed copy written beside it:
+```bash
+uv run --with jupyter jupyter nbconvert --to notebook --execute ODESLV_tutorial.ipynb --output ODESLV_tutorial_run.ipynb
+```
+To get a notebook as a Python script:
+```bash
+uv run --with jupyter jupyter nbconvert --to script ODESLV_tutorial.ipynb
+```
 
-The notebooks import `pymcpp` and `cronos`: the modules must be on the Python path, or linked in this folder. Each
-notebook has a Python script of the same name.
+The notebooks import `pymcpp` and `cronos`: the modules must be on the Python path, or linked in this folder.
 
 The tutorials introduce one class each:
 

@@ -55,7 +55,7 @@ for model development and analysis -- can compose, evaluate and differentiate.
 * **Python** (`cronos`): all of the above from Python, on top of PyMC++ (MC++'s Python library, module `pymcpp`),
   with NumPy arrays for results and a `.pyi` type stub for editors.
 
-The tutorials in `notebook/`, each a Jupyter notebook and a Python script:
+The tutorials in `notebook/`, Jupyter notebooks:
 
 * `FFModel_tutorial` -- analysing a model before solving it: classification of the equations, index and order
   reduction, initial data for high-index DAEs, and the model report;
@@ -114,7 +114,7 @@ src/interface/       the Python binders, the generated option headers, the check
 test/ODESLV/         ODESLV test drivers
 test/DAESLV/         DAESLV test drivers
 test/OCFESLV/        OCFESLV test drivers (the corpus the solver is validated against)
-notebook/            tutorials (Python scripts and Jupyter notebooks)
+notebook/            tutorials (Jupyter notebooks)
 doc/                 the Doxygen configuration (CRONOS.dox) and main page (CRONOS.txt); ENVIRONMENT.md
 ```
 

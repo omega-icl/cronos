@@ -177,14 +177,17 @@ public:
     std::vector< std::pair<FFVar,size_t> > cols;        //!< (field, column of its value at the node)
     std::vector< std::pair< FFVar, std::vector< std::pair<size_t,double> > > > icols;   //!< (input, its slots and weights)
     std::vector< std::pair<FFVar,double> > coord;       //!< (direction, coordinate of the node)
-    struct t_Deriv;
+    //! @brief A derivative @p coeff holds.  Defined HERE, inside the term: a member of a class that is itself a
+    //! member cannot be defined later in the enclosing class under a qualified name (GCC takes it, Clang does not --
+    //! the macOS and Windows wheels, 7 Dec 2026).  Its vector of terms is declared on the term while it is still
+    //! incomplete, which std::vector allows.
+    struct t_Deriv
+    {
+      FFVar var;                                        //!< stands for the derivative in the term's @p coeff
+      std::vector<double> w;                            //!< the weights of the operand's nodal values
+      std::vector<t_MassTerm> at;                       //!< the operand, bound at each node of the element (factor unused)
+    };
     std::vector<t_Deriv> deriv;                         //!< the derivatives @p coeff holds, each through its element's nodes
-  };
-  struct t_MassTerm::t_Deriv
-  {
-    FFVar var;                                          //!< stands for the derivative in the term's @p coeff
-    std::vector<double> w;                              //!< the weights of the operand's nodal values
-    std::vector<t_MassTerm> at;                         //!< the operand, bound at each node of the element (factor unused)
   };
   //! @brief One entry of Mc, the mass matrix of the semi-discrete DAE  Mc(xc) d_t xc = Rc(t, xc): row @p row of Rc
   //! carries the derivative of unknown @p col with the coefficient  @p coeff + sum of @p terms  -- @p coeff the

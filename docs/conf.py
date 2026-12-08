@@ -7,6 +7,7 @@
 # cronos module it finds on the Python path.
 
 import os
+import pydoc
 import re
 import shutil
 from pathlib import Path
@@ -106,10 +107,30 @@ def _overloads_entries(app, what, name, obj, options, lines):
     lines[:] = lead + entries + [""]
 
 
+def _inherited_member(app, env, node, contnode):
+    # A reference to a member that a class inherits resolves to the entry of the class that defines it.  The tables of
+    # a class list its inherited members too, under the class's own name (cronos.ODESLV.add_domain), while the entry
+    # is on the page of the base (cronos.FFModel.add_domain): without this the name in the table is not a link.
+    if node.get("refdomain") != "py":
+        return None
+    owner, _, member = node["reftarget"].rpartition(".")
+    cls = pydoc.locate(owner)
+    if not isinstance(cls, type):
+        return None
+    for base in cls.__mro__[1:]:
+        if member in vars(base):
+            target = f"{base.__module__}.{base.__qualname__}.{member}"
+            return env.get_domain("py").resolve_xref(
+                env, node["refdoc"], app.builder, node["reftype"], target, node, contnode
+            )
+    return None
+
+
 def setup(app):
     app.connect("doctree-read", _environments_unwrapped)
     app.connect("autodoc-process-signature", _overloads_signature)
     app.connect("autodoc-process-docstring", _overloads_entries)
+    app.connect("missing-reference", _inherited_member)
 
 
 autosummary_generate = True

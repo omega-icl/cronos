@@ -1,5 +1,14 @@
 # Changes
 
+## Unreleased
+
+### Build, tests and tools
+
+* **MC++ 5.2.1** (`MCPP_REF`, `pymcpp~=5.2.1`): a patch release, with the layout of the shared classes of 5.2.0. Its
+  changes are in arithmetics that CRONOS does not evaluate itself -- intervals refuse a range outside the domain of a
+  function, Chebyshev polynomials have their true range outside [-1,1], `PolImg` writes no cut with an infinite
+  slope -- so no result of CRONOS changes; a program that bounds its own expressions with `pymcpp` may see them.
+
 ## 5.3.0 (2026-12-07)
 
 ### Results that change from 5.2.0

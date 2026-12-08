@@ -2,8 +2,8 @@ API reference
 =============
 
 Generated from the docstrings of the compiled ``cronos`` module. The variables of a model and the operators along
-its domains -- ``FFGraph``, ``FFVar``, ``FFPartial``, ``FFIntegral``, ``FFEval`` -- are those of `pymcpp
-<https://pymcpp.readthedocs.io>`_.
+its domains -- :class:`~pymcpp.FFGraph`, :class:`~pymcpp.FFVar`, :class:`~pymcpp.FFPartial`,
+:class:`~pymcpp.FFIntegral`, :class:`~pymcpp.FFEval` -- are those of `pymcpp <https://pymcpp.readthedocs.io>`_.
 
 Models
 ------

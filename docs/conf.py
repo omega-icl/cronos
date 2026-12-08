@@ -13,6 +13,7 @@ import shutil
 from pathlib import Path
 
 from docutils import nodes
+from sphinx.ext import intersphinx
 
 # Make autodoc import the compiled cronos module (real docstrings) instead of executing the installed .pyi stub, which
 # is not runnable Python.
@@ -31,7 +32,12 @@ extensions = [
     "sphinx.ext.napoleon",
     "myst_nb",
     "sphinx_copybutton",
+    "sphinx.ext.intersphinx",
 ]
+
+# The classes of pymcpp (FFGraph, FFVar, the operators along the domains, FFOp that the DAG operations derive from) are
+# documented by PyMC++: a reference to one of them, or to one of their members, links to its entry there.
+intersphinx_mapping = {"pymcpp": ("https://pymcpp.readthedocs.io/en/latest/", None)}
 
 # The tutorial notebooks live in notebook/ at the repository root.  Sphinx requires all its sources under its root
 # directory, so those that tutorials.rst lists are copied to docs/notebooks before each build; that directory is not
@@ -110,7 +116,8 @@ def _overloads_entries(app, what, name, obj, options, lines):
 def _inherited_member(app, env, node, contnode):
     # A reference to a member that a class inherits resolves to the entry of the class that defines it.  The tables of
     # a class list its inherited members too, under the class's own name (cronos.ODESLV.add_domain), while the entry
-    # is on the page of the base (cronos.FFModel.add_domain): without this the name in the table is not a link.
+    # is on the page of the base (cronos.FFModel.add_domain): without this the name in the table is not a link.  A
+    # base of another project (pymcpp.FFOp, for the DAG operations) has its entry in that project's documentation.
     if node.get("refdomain") != "py":
         return None
     owner, _, member = node["reftarget"].rpartition(".")
@@ -120,9 +127,14 @@ def _inherited_member(app, env, node, contnode):
     for base in cls.__mro__[1:]:
         if member in vars(base):
             target = f"{base.__module__}.{base.__qualname__}.{member}"
-            return env.get_domain("py").resolve_xref(
+            found = env.get_domain("py").resolve_xref(
                 env, node["refdoc"], app.builder, node["reftype"], target, node, contnode
             )
+            if found is None:
+                external = node.deepcopy()
+                external["reftarget"] = target
+                found = intersphinx.missing_reference(app, env, external, contnode)
+            return found
     return None
 
 

@@ -109,6 +109,7 @@ Jupyter notebooks in the repository's
 
 ## Documentation and source
 
+The documentation of the Python module is at [cronos.readthedocs.io](https://cronos.readthedocs.io/en/latest/).
 CRONOS is also a header-only C++ library; the source, its documentation, the release notes
 ([CHANGES.md](https://github.com/omega-icl/cronos/blob/5.x/CHANGES.md)) and the issue tracker are on
 [GitHub](https://github.com/omega-icl/cronos).

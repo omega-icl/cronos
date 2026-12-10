@@ -4,6 +4,10 @@
 
 ### Build, tests and tools
 
+* **Documentation of the Python module on Read the Docs** (`docs/`, `.readthedocs.yaml`,
+  [cronos.readthedocs.io](https://cronos.readthedocs.io/en/latest/)): a quickstart, the tutorial notebooks with
+  their stored outputs, and the API reference generated from the docstrings of the released module, linked to that
+  of PyMC++. The PyPI page links it.
 * **MC++ 5.2.1** (`MCPP_REF`, `pymcpp~=5.2.1`): a patch release, with the layout of the shared classes of 5.2.0. Its
   changes are in arithmetics that CRONOS does not evaluate itself -- intervals refuse a range outside the domain of a
   function, Chebyshev polynomials have their true range outside [-1,1], `PolImg` writes no cut with an infinite

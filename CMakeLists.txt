@@ -805,6 +805,17 @@ if(ENABLE_PYTHON)
   if(_check_missing)
     message(WARNING "make check: not found in CRONOS_PYCHECK_DIR (${CRONOS_PYCHECK_DIR}): ${_check_missing}")
   endif()
+  # The type stub must be valid Python, or editors and type checkers reject it: pybind11-stubgen writes what the
+  # bindings declare, an argument without a default after arguments with one included, which Python refuses
+  # (FFModel.add_equation, 2026-12-10).  Parsed after the build wrote it, before the Python checks.
+  if(_cronos_stubs_ok)
+    set(_check_cmds
+        COMMAND ${CMAKE_COMMAND} -E echo "== cronos.pyi parses as Python"
+        COMMAND ${Python3_EXECUTABLE} -c
+                "import ast, sys$<SEMICOLON> ast.parse(open(sys.argv[1], encoding='utf-8').read(), sys.argv[1])"
+                "${CMAKE_CURRENT_BINARY_DIR}/stubs/cronos.pyi"
+        ${_check_cmds})
+  endif()
   # The generated option headers (src/interface/gen_*_options.hpp, the Python docstrings and defaults of the option
   # structs) are produced from the C++ headers by gen_options.py -- never edited.  `gen-options` regenerates them
   # (needs clang-format and MC++'s .clang-format, found through MCPP_ROOT); the first step of `make check` verifies

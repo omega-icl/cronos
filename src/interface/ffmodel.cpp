@@ -709,14 +709,16 @@ options : FFModel.EqnOptions, optional
           "Declare several equations on the same region.")
             // the ROLE given directly: add_equation(e, doms, masks, FFModel.EqnRole.INITIAL).  pybind tries
       // the overloads in order, so these sit AFTER the EqnOptions pair and catch the calls that pass
-      // a role where EqnOptions is expected -- which C++ accepts by conversion and Python does not.
+      // a role where EqnOptions is expected -- which C++ accepts by conversion and Python does not.  ``doms`` and
+      // ``masks`` have no default here: ``role``, which has none, follows them, and the signature that pybind11-stubgen
+      // writes for an argument without a default after arguments with one is not valid Python (cronos.pyi did not
+      // parse, 2026-12-10).  A role is passed after its domains and masks, as every call does.
       .def(
           "add_equation",
           [](M& self, mc::FFVar const& e, std::vector<mc::FFVar> const& d,
              std::vector<int> const& l, M::EqnRole r, int b)
           { self.add_equation(e, d, l, M::EqnOptions(r, b)); },
-          py::arg("eqn"), py::arg("doms") = std::vector<mc::FFVar>(),
-          py::arg("masks") = std::vector<int>(), py::arg("role"), py::arg("block") = 0,
+          py::arg("eqn"), py::arg("doms"), py::arg("masks"), py::arg("role"), py::arg("block") = 0,
           R"doc(
 Declare one equation with its ROLE, the common case.
 
@@ -728,8 +730,7 @@ defaults to 0 and the remaining options to what that role resolves.
           [](M& self, std::vector<mc::FFVar> const& e,
              std::vector<mc::FFVar> const& d, std::vector<int> const& l,
              M::EqnRole r, int b) { self.add_equation(e, d, l, M::EqnOptions(r, b)); },
-          py::arg("eqns"), py::arg("doms") = std::vector<mc::FFVar>(),
-          py::arg("masks") = std::vector<int>(), py::arg("role"), py::arg("block") = 0,
+          py::arg("eqns"), py::arg("doms"), py::arg("masks"), py::arg("role"), py::arg("block") = 0,
           R"doc(
 Declare several equations sharing one ROLE.
 )doc")

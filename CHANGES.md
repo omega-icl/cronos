@@ -2,7 +2,17 @@
 
 ## Unreleased
 
+### Python and notebooks
+
+* **The type stub `cronos.pyi` is valid Python:** the two overloads of `FFModel.add_equation` that take a `role` gave
+  `doms` and `masks` a default, and `role` none after them, which Python syntax does not allow; editors and type
+  checkers rejected the stub, in the 5.3.0 wheels too.  `doms` and `masks` have no default in those two overloads:
+  a call that passes the role by keyword must give them (`add_equation(eqn, [], [], role=...)`); a call that passes
+  it in place, after them, is unchanged.
+
 ### Build, tests and tools
+
+* **`make check` parses the type stub** after the build writes it, and fails on a syntax error.
 
 * **Documentation of the Python module on Read the Docs** (`docs/`, `.readthedocs.yaml`,
   [cronos.readthedocs.io](https://cronos.readthedocs.io/en/latest/)): a quickstart, the tutorial notebooks with

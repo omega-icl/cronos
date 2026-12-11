@@ -96,17 +96,11 @@ static void run( char const* label, bool implicit )
       // RTOLB/ATOLB are set: they are separate from RTOLS/ATOLS, and leaving them at their defaults
       // put the adjoint four orders looser than the forward pass and looked like a defect.
       //
-      // On the IMPLICIT path it is RECORDED, not gated: the adjoint initial condition still comes from
-      // the divided form -- the exact analogue of what _IC_SET_FSA did before ic_sens() -- so it
-      // returns zeros.  Phase 6.
-      double const dA0 = std::fabs( Ga[0].at(0)-Gf[0].at(0) ), dA1 = std::fabs( Ga[0].at(1)-Gf[0].at(1) );
-      if( !implicit ){
-        check( "  adjoint agrees with forward on d x0", Ga[0].at(0), Gf[0].at(0), 1e-9 );
-        check( "  adjoint agrees with forward on d x1", Ga[0].at(1), Gf[0].at(1), 1e-9 );
-      }
-      else
-        std::cout << "    [recorded] adjoint IC still divided: d x0 " << std::scientific
-                  << std::setprecision(2) << dA0 << "   d x1 " << dA1 << "\n";
+      // On the IMPLICIT path it was RECORDED, not gated, until 11 Dec 2026: the adjoint's initial chain came from
+      // the divided form -- the exact analogue of what _IC_SET_FSA did before ic_sens() -- and returned zeros.  It
+      // takes d x0/d p from ic_sens wherever the forward pass solved the start system, and both paths are gated.
+      check( "  adjoint agrees with forward on d x0", Ga[0].at(0), Gf[0].at(0), 1e-9 );
+      check( "  adjoint agrees with forward on d x1", Ga[0].at(1), Gf[0].at(1), 1e-9 );
     }
   }
 }

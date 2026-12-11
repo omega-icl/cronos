@@ -41,6 +41,18 @@ ODEs, and MC++ 5.2.1.
   the array held, zero on a first solve (`x(0) = a`, `y(0) = b`: the gradient of `( x y )( 0 )` was 0 for `b` and
   `a`). The adjoint gradient (`solve_asens`), DAESLV, and a term linear in the states were right. Found by
   `ODESLV_ASAkan`, which compares the two gradients.
+* **ODESLV, `solve_asens` with registered controls: a function at the final time that is explicit in a control** --
+  `OpE( b*b*x, t, tf )`, or an output lifted into a hidden state, `sqr( OpE( x, t, tk ) - b )` -- had that direct
+  derivative read at the positions of the first parameters, as many as there are directions: right with no control
+  registered, or with the controls the leading parameters; otherwise the term was missing, or another parameter's
+  (`b` the second of three parameters and the only control: 0 for 1.81). The forward gradient (`solve_fsens`) and
+  DAESLV were right. Found by `ODESLV_STAGEends`, which registers each parameter alone in turn.
+* **ODESLV, `solve_asens`: initial conditions that are solved** -- initial rows that couple the states,
+  `x0 + x1 = 3 p` with `x0 - x1 = p` -- had the chain through the initial state taken from the divided form of the
+  rows, which is not their solution there (it reads the states): the gradient was wrong, 0 for `2/e` in
+  `ODESLV_icsens`, which recorded the difference and now gates it. Wherever the forward pass solves the start system,
+  the adjoint takes `d x0/d p` from that system, as the forward sensitivities and DAESLV do -- and as it did already
+  where the system holds an input over t. Explicit initial conditions are unchanged.
 
 ### ODESLV and DAESLV: memory, adjoints
 
@@ -90,6 +102,30 @@ ODEs, and MC++ 5.2.1.
   its rows: both were built at every call of the integrand (`IDQUAD__`), a heap block per variable. A solve with two
   integral outputs and 200 parameters allocates 2 100 blocks for 31 800 (`DAESLV_quadeval`); with one integral output
   on a network of 450 parameters, it takes 0.017 s for 0.028 s.
+* **The ends of the stages are handled alike in ODESLV and DAESLV: Jacobians derived once, evaluated once per stage
+  end, contracted.** At a stage end a sensitivity solve reads the derivatives of the functions that sit there and,
+  where the states jump -- a transition, an output lifted into a hidden state -- of the map of the states, in the
+  states and in the selected parameters: `s(t+) = M_x s(t-) + M_p e_j` and `dF = F_x s + F_p e_j` forward,
+  `l(t-) = M_x^T l(t+) + F_x^T e_f` and `dG/dp += F_p^T e_f + M_p^T l(t+)` adjoint.
+  - ODESLV derived them at every stage end of every solve: a directional derivative per direction forward, a
+    gradient of `F_f + l.M` per function adjoint, each evaluated on its own by the plain `FFGraph::eval`. They are
+    now a set of Jacobian blocks per function set and per map, kept until the next setup like those of the stages
+    (per set of directions), evaluated once per stage end with its subgraph and the index of the variables kept. The
+    function values and the maps of a plain solve are evaluated likewise.
+  - DAESLV derived its own at setup, but evaluated the Jacobians of the function terms by the plain
+    `FFGraph::eval` -- in the adjoint once per output at the same point -- and so the systems of its stops
+    (`BASE_DE`: rows, Jacobian, derivatives in the parameters), a dozen evaluations a stop; and it built the
+    subgraphs of a stage's rows again at every stage where the rows change. The evaluations keep their subgraph
+    and index, the Jacobian of the terms of a stage time is evaluated once for every output, and the subgraphs of
+    each stage's rows are kept with its plan.
+
+  With 402 parameters and 60 stage times, heap blocks of a repeated solve -- ODESLV: plain 27 000 to 900, adjoint
+  197 000 to 3 200; through the transitions of lifted outputs, forward 32.3 M to 28 000 (and 4.7 s to 2.7 s), adjoint
+  698 000 to 4 000. DAESLV: plain 29 700 to 2 100, adjoint 152 000 to 14 000; through 60 stops, plain 396 000 to
+  11 000, adjoint 1.19 M to 35 000. The times otherwise move little: what is left is the integrator, restarted at
+  every stage. `ODESLV_STAGEends` runs both solvers on one model with a jump, a lifted output and 24 stage times:
+  values and gradients against closed forms, each parameter the control alone, the two solvers against each other,
+  and the blocks of a repeated solve.
 
 ## 5.3.0 (2026-12-07)
 

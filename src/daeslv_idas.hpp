@@ -645,6 +645,13 @@ protected:
   //! x and the DIFFERENTIAL dx/dt -- an algebraic state's derivative appears in no row.  Square when the
   //! INITIAL rows number the differential states, which is what initial_data() already audits.
   std::vector<StagePlan> _plan;              //!< one per stage (one entry when the rows do not change)
+  //! @brief The subgraphs of each stage's rows, kept with its plan: those of the stage in use are in _opRES, _opEVAL
+  //! and _opQUAD, the others parked here and swapped with them when their stage comes (_build_rows) -- as ODESLV
+  //! keeps the sets of its stages (ODESLV_BASE::t_StaPlan).  They were built again at every stage of every solve
+  //! where the rows change from stage to stage: transitions, outputs lifted into hidden states (11 Dec 2026).
+  struct StageOps { FFSubgraph res, eval, quad; };
+  std::vector<StageOps> _planOps;
+  size_t _rowsOf = (size_t)-1;               //!< the stage whose subgraphs are in use
   std::vector<FFVar> _vYP;                   //!< unused; kept so older call sites still compile
   size_t _nJy = 0, _nJyp = 0;                //!< entry counts of the two blocks, for the active stage
   std::vector<int> _ixJy, _ixJyp;            //!< where each block entry lands in the CSC value array
@@ -673,6 +680,15 @@ protected:
   //! k; an entry is empty where no output reads that side of that stage time.
   std::vector< std::vector<FFVar> > _vFCTp, _vFJacP;
   std::vector< std::vector<int> >   _rFJp, _cFJp;
+  //! @brief What evaluates the terms of one stage time on one side, kept: the subgraphs of the terms and of their
+  //! Jacobian, and the values of that Jacobian at the point it was asked at last (the whole of _dFVAR).  The Jacobians
+  //! are derived at setup; they were EVALUATED by the plain FFGraph::eval -- a subgraph and an index of every variable
+  //! at each call -- and, in the adjoint, once per backward problem at the same point: with 402 parameters and 60
+  //! stage times, 130 k heap blocks a solve (11 Dec 2026).  As ODESLV's stage ends (ODESLV_BASE::t_FctPlan).
+  struct t_FctEval { FFSubgraph opF, opJ;  std::vector<double> jac, at; };
+  std::vector<t_FctEval> _fctEv[2];          //!< [ side: tau^-, tau^+ ][ stage time ]
+  std::unordered_map<FFVar::pt_idVar, std::pair<size_t,size_t>, hash_FFVarId> _ndxFVAR;   //!< the index of _vFVAR
+  std::vector<double> _dWRKfct;
   std::vector<double> _dFGrad;               //!< the accumulated gradient, row-major: _nf x _nsen (the directions) after a forward sensitivity solve, _nf x _np after an adjoint one (internal)
   std::vector< std::vector<double> > _fp;    //!< the same as [ parameter ][ function ], the shape
                                              //!< ODESLV exposes and the FF operations index
@@ -1185,8 +1201,11 @@ protected:
       std::vector< std::vector<double> > const& sqfct = std::vector< std::vector<double> >(), bool const plus = false );
   //! @brief df/d(x,q,p) of the terms of stage time @p k on side @p plus, evaluated at the state @p y there: the entries
   //! of _vFJac[k] (_vFJacP[k]), in the order of its index pairs.
-  std::vector<double> _fct_jac
+  std::vector<double> const& _fct_jac
     ( size_t const k, bool const plus, double const* y );
+  //! @brief ... at the point loaded in _dFVAR: evaluated unless that is where they were evaluated last
+  std::vector<double> const& _fct_jac_vals
+    ( size_t const k, bool const plus );
 
   //! @brief Build the evaluation plan for stage @p s: the residual as ONE expression in (t, y, y', p), and
   //! its two sparse Jacobian blocks by SFAD, mirroring ODESLV_BASE's _pJAC = _dag->SFAD( nx, RHS, nx, X ).
@@ -1361,6 +1380,8 @@ DAESLV_IDAS::_build_plans
     jacobians( _vFCT,  _vFJac,  _rFJ,  _cFJ );
     jacobians( _vFCTp, _vFJacP, _rFJp, _cFJp );
   }
+  for( auto& E : _fctEv ) E.clear();
+  _fctEv[0].resize( _vFCT.size() );  _fctEv[1].resize( _vFCTp.size() );  _ndxFVAR.clear();
 
   _pYP.clear();
   for( size_t i = 0; i < _nx; ++i ) _pYP.push_back( _dag->add_var( "d" + _mX[i].name() + "/dt" ) );
@@ -1375,6 +1396,7 @@ DAESLV_IDAS::_build_plans
 _blap( "vars + outputs" );
 
   _plan.assign( _mMASS.size(), StagePlan() );
+  _planOps.clear();  _planOps.resize( _plan.size() );  _rowsOf = (size_t)-1;  _opRES.clear();
   _nnzjacmax = 0;
   for( size_t sg = 0; sg < _mMASS.size(); ++sg ){
     StagePlan& P = _plan[sg];
@@ -1526,9 +1548,13 @@ DAESLV_IDAS::_build_rows
   size_t const ss = ( s < _plan.size() )? s: _plan.size() - 1;
   StagePlan const& P = _plan[ss];
   _vEVAL = P.eval;
-  _opRES = _dag->subgraph( P.F.size(), _vEVAL.data() );   // residual rows only: P.F leads P.eval
-  _opEVAL.clear();                                          // the full rows, rebuilt lazily by the first _eval_rows of the stage
-  _vQUAD = P.Q;  _dQUAD.assign( _nq, 0. );  _opQUAD.clear();           // rebuilt by the first IDQUAD__ of the stage
+  // the subgraphs of the stage in use go back to their plan, and those of this stage come in its place
+  auto swap_ops = [&]( StageOps& O ){ std::swap( _opRES, O.res );  std::swap( _opEVAL, O.eval );  std::swap( _opQUAD, O.quad ); };
+  if( _rowsOf < _planOps.size() ) swap_ops( _planOps[_rowsOf] );
+  _rowsOf = ss;  swap_ops( _planOps[ss] );
+  if( _opRES.l_op.empty() ) _opRES = _dag->subgraph( P.F.size(), _vEVAL.data() );   // residual rows only: P.F leads P.eval
+  // (_opEVAL -- the full rows -- and _opQUAD: built by the first _eval_rows and IDQUAD__ of the stage, kept with it)
+  _vQUAD = P.Q;  _dQUAD.assign( _nq, 0. );
   _nFp = P.nFp;  _offFp = P.offFp;  _rFp = P.rFp;  _cFp = P.cFp;
   _rJy = P.rJy;  _cJy = P.cJy;  _rJyp = P.rJyp;  _cJyp = P.cJyp;
   _nQy = P.nQy; _offQy = P.offQy; _rQy = P.rQy; _cQy = P.cQy;
@@ -1814,13 +1840,12 @@ DAESLV_IDAS::_eval_fct
   for( size_t j = 0; j < _np; ++j ) _dFVAR[1+_nx+_nq+j] = _dVAR[ 1 + 2*_nx + j ];
   for( size_t j = 0; j < _nc; ++j ) _dFVAR[1+_nx+_nq+_np+j] = _dVAR[ 1 + 2*_nx + _np + j ];
   static double const one = 1.;
-  _dag->eval( _nf, F[k].data(), _dF.data(), _vFVAR.size(), _vFVAR.data(), _dFVAR.data(), &one );
+  { std::vector<size_t> const ln{ _vFVAR.size() };  std::vector<FFVar const*> const lp{ _vFVAR.data() };  std::vector<double const*> const lv{ _dFVAR.data() };
+    _dag->eval( _fctEv[plus][k].opF, _ndxFVAR, _dWRKfct, (unsigned)_nf, F[k].data(), _dF.data(), ln, lp, lv, &one ); }
 
   // ... and the GRADIENT, by the same accumulation: df/dp_j = df/dx . s_j + df/dq . sq_j + df/dp_j, over the directions
   if( _fsa && _nsen && k < Jv.size() && !Jv[k].empty() ){
-    std::vector<double> dj( Jv[k].size(), 0. );
-    _dag->eval( Jv[k].size(), Jv[k].data(), dj.data(),
-                _vFVAR.size(), _vFVAR.data(), _dFVAR.data() );
+    std::vector<double> const& dj = _fct_jac_vals( k, plus );
     for( size_t e = 0; e < dj.size(); ++e ){
       size_t const r = (size_t)rJ[k][e], c = (size_t)cJ[k][e];
       if( r >= _nf ) continue;
@@ -1838,20 +1863,33 @@ DAESLV_IDAS::_eval_fct
 //! df/d(x,q,p) of the terms of stage time @p k on side @p plus, at the state @p y: the quadratures as recorded there
 //! (_qk, continuous across a stop), the parameters and constants as in the solve.
 inline
-std::vector<double>
+std::vector<double> const&
 DAESLV_IDAS::_fct_jac
 ( size_t const k, bool const plus, double const* y )
 {
-  auto const& Jv = plus? _vFJacP: _vFJac;
-  if( k >= Jv.size() || Jv[k].empty() ) return std::vector<double>();
   _dFVAR[0] = k < _dT.size()? _dT[k]: _dT.back();
   for( size_t i = 0; i < _nx; ++i ) _dFVAR[1+i] = y[i];
   for( size_t m = 0; m < _nq; ++m ) _dFVAR[1+_nx+m] = k < _qk.size() && m < _qk[k].size()? _qk[k][m]: 0.;
   for( size_t j = 0; j < _np; ++j ) _dFVAR[1+_nx+_nq+j] = _dVAR[ 1 + 2*_nx + j ];
   for( size_t j = 0; j < _nc; ++j ) _dFVAR[1+_nx+_nq+_np+j] = _dVAR[ 1 + 2*_nx + _np + j ];
-  std::vector<double> dj( Jv[k].size(), 0. );
-  _dag->eval( Jv[k].size(), Jv[k].data(), dj.data(), _vFVAR.size(), _vFVAR.data(), _dFVAR.data() );
-  return dj;
+  return _fct_jac_vals( k, plus );
+}
+
+inline
+std::vector<double> const&
+DAESLV_IDAS::_fct_jac_vals
+( size_t const k, bool const plus )
+{
+  static std::vector<double> const none;
+  auto const& Jv = plus? _vFJacP: _vFJac;
+  if( k >= Jv.size() || Jv[k].empty() ) return none;
+  t_FctEval& E = _fctEv[plus][k];
+  if( E.jac.size() == Jv[k].size() && E.at == _dFVAR ) return E.jac;   // every backward problem asks at the same point
+  E.jac.assign( Jv[k].size(), 0. );
+  std::vector<size_t> const ln{ _vFVAR.size() };  std::vector<FFVar const*> const lp{ _vFVAR.data() };  std::vector<double const*> const lv{ _dFVAR.data() };
+  _dag->eval( E.opJ, _ndxFVAR, _dWRKfct, (unsigned)Jv[k].size(), Jv[k].data(), E.jac.data(), ln, lp, lv );
+  E.at = _dFVAR;
+  return E.jac;
 }
 
 inline
@@ -2560,18 +2598,14 @@ DAESLV_IDAS::solve
       _asaBind( _asaCur );
     _asaWq_() = 0.;
     if( _asaQ_() < _nq && _asaWqCol_() < _vFJac.size() && !_vFJac[_asaWqCol_()].empty() ){
-      std::vector<double> dj( _vFJac[_asaWqCol_()].size(), 0. );
-      _dag->eval( _vFJac[_asaWqCol_()].size(), _vFJac[_asaWqCol_()].data(), dj.data(),
-                  _vFVAR.size(), _vFVAR.data(), _dFVAR.data() );
+      std::vector<double> const& dj = _fct_jac_vals( _asaWqCol_(), false );
       for( size_t e = 0; e < dj.size(); ++e )
         if( (size_t)_rFJ[_asaWqCol_()][e] == _asaF_() && (size_t)_cFJ[_asaWqCol_()][e] == _nx + _asaQ_() )
           _asaWq_() += dj[e];
     }
         if( _asaHasX_() && !_vFJac.empty() && !_vFJac[ _vFJac.size()-1 ].empty() ){
           size_t const kT = _vFJac.size()-1;
-          std::vector<double> dj( _vFJac[kT].size(), 0. );
-          _dag->eval( _vFJac[kT].size(), _vFJac[kT].data(), dj.data(),
-                      _vFVAR.size(), _vFVAR.data(), _dFVAR.data() );
+          std::vector<double> const& dj = _fct_jac_vals( kT, false );
           for( size_t e = 0; e < dj.size(); ++e )
             if( (size_t)_rFJ[kT][e] == _asaF_() && (size_t)_cFJ[kT][e] < _nx )
               _asaHx_()[ _cFJ[kT][e] ] += dj[e];
@@ -2672,7 +2706,7 @@ DAESLV_IDAS::solve
           std::vector<double> const& xpPl = stopped_here? _xpplus[kk]: _xpk[kk];
           // h_x of the current problem from the terms of one side, at the state y there
           auto impulse = [&]( bool const plus, std::vector<double> const& y, std::vector<double>& hx ){
-            std::vector<double> const dj = _fct_jac( kk, plus, y.data() );
+            std::vector<double> const& dj = _fct_jac( kk, plus, y.data() );
             auto const& rJ = plus? _rFJp: _rFJ;  auto const& cJ = plus? _cFJp: _cFJ;
             bool anyh = false;
             for( size_t e = 0; e < dj.size(); ++e )
@@ -2849,7 +2883,7 @@ DAESLV_IDAS::solve
           for( size_t k = 0; k < Jv.size(); ++k ){
             if( Jv[k].empty() || k >= _xk.size() ) continue;
             bool const st = plus && k < _xplus.size() && !_xplus[k].empty();
-            std::vector<double> const dj = _fct_jac( k, plus, ( st? _xplus[k]: _xk[k] ).data() );
+            std::vector<double> const& dj = _fct_jac( k, plus, ( st? _xplus[k]: _xk[k] ).data() );
             for( size_t e = 0; e < dj.size(); ++e ){
               size_t const col = (size_t)cJ[k][e];
               if( (size_t)rJ[k][e] == _asaF_() && col >= _nx + _nq && col - _nx - _nq < _np )
@@ -2869,7 +2903,7 @@ DAESLV_IDAS::solve
         // (Added to lambda, in EQUATION space, it was scaled by the mass matrix and an algebraic state's was lost.)
         std::vector<double> h0( _nx, 0. );
         if( !_vFJac.empty() && !_vFJac[0].empty() && !_xk.empty() ){
-          std::vector<double> const dj = _fct_jac( 0, false, _xk[0].data() );
+          std::vector<double> const& dj = _fct_jac( 0, false, _xk[0].data() );
           for( size_t e = 0; e < dj.size(); ++e )
             if( (size_t)_rFJ[0][e] == _asaF_() && (size_t)_cFJ[0][e] < _nx ) h0[ _cFJ[0][e] ] += dj[e];
         }

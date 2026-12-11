@@ -161,6 +161,17 @@ class BASE_DE
     std::vector<double>                dHid;
     size_t                             nLft = 0; //!< left-state placeholders in dVar, after the derivatives
     bool                               ok = false;
+    //! @brief What evaluates the system, kept from one evaluation to the next: where each variable of `all` is (the
+    //! index that FFGraph::eval otherwise builds at every call, one entry per variable -- the parameters among them),
+    //! and the subgraph of each evaluation vector.  A stop of DAESLV evaluates its system a dozen times, and so does
+    //! the adjoint of each output: with 402 parameters and 60 stops, 1.2 M heap blocks a solve (11 Dec 2026).
+    std::unordered_map<FFVar::pt_idVar, std::pair<size_t,size_t>, hash_FFVarId> ndx;
+    FFSubgraph                         sgRow, sgEval, sgP, sgQ, sgL, sgHid;
+    //! @brief Evaluate @p n dependents @p pDep of subgraph @p sg at dVar
+    void ev
+      ( FFSubgraph& sg, size_t const n, FFVar const* pDep, double* vDep )
+      { std::vector<size_t> const ln{ all.size() };  std::vector<FFVar const*> const lp{ all.data() };  std::vector<double const*> const lv{ dVar.data() };
+        dag->eval( sg, ndx, wrk, (unsigned)n, pDep, vDep, ln, lp, lv ); }
     t_ICSys() = default;
     t_ICSys( t_ICSys const& ) = delete;               // owns its DAG
     t_ICSys& operator=( t_ICSys const& ) = delete;
@@ -1837,6 +1848,7 @@ BASE_DE::_assemble_ic
 {
   delete S.dag;  S.dag = new FFGraph;
   S.row.clear(); S.unk.clear(); S.dotOf.clear(); S.eval.clear();
+  S.ndx.clear();  for( FFSubgraph* sg : { &S.sgRow, &S.sgEval, &S.sgP, &S.sgQ, &S.sgL, &S.sgHid } ) sg->clear();
   if( !at_stop && _mICRES.empty() ) return true;
 
   // 1. the rows, in the MODEL's graph: the undivided evolution rows, then the closing block.
@@ -2239,15 +2251,13 @@ BASE_DE::ic_sens
   // and the caller is expected to come straight here.
   std::vector<double> rhs( n * _np, 0. );
   if( S.nnzP ){
-    S.dag->eval( S.wrk, S.evalP.size(), S.evalP.data(), S.dEvalP.data(),
-                 S.all.size(), S.all.data(), S.dVar.data() );
+    S.ev( S.sgP, S.evalP.size(), S.evalP.data(), S.dEvalP.data() );
     for( size_t e = 0; e < S.nnzP; ++e )
       if( S.jcolP[e] < _np && S.jrowP[e] < n ) rhs[ S.jcolP[e]*n + S.jrowP[e] ] = -S.dEvalP[e];
   }
   // ... the PLACEHOLDER term: dF/dq . dq/dp, dq/dp the interpolant's weights over the levels of the element at tau
   if( S.nnzQ ){
-    S.dag->eval( S.wrk, S.evalQ.size(), S.evalQ.data(), S.dEvalQ.data(),
-                 S.all.size(), S.all.data(), S.dVar.data() );
+    S.ev( S.sgQ, S.evalQ.size(), S.evalQ.data(), S.dEvalQ.data() );
     double const tau = S.dVar[0];
     size_t const nUp = _mTVInp.size();
     for( size_t e = 0; e < S.nnzQ; ++e ){
@@ -2262,8 +2272,7 @@ BASE_DE::ic_sens
   }
   // ... and the LEFT-state term, where this is a stop and the caller carried (s^-, s'^-) in
   if( S.nnzL && !_icLeftSens.empty() ){
-    S.dag->eval( S.wrk, S.evalL.size(), S.evalL.data(), S.dEvalL.data(),
-                 S.all.size(), S.all.data(), S.dVar.data() );
+    S.ev( S.sgL, S.evalL.size(), S.evalL.data(), S.dEvalL.data() );
     for( size_t j = 0; j < _np; ++j )
       for( size_t e = 0; e < S.nnzL; ++e ){
         size_t const c = S.jcolL[e], r = S.jrowL[e];
@@ -2337,8 +2346,7 @@ BASE_DE::ic_adjoint
     double const* mu = N_VGetArrayPointer( F.b );
     // v^- = -( dF/dx^- )^T mu, the dx^- block likewise
     if( S->nnzL ){
-      S->dag->eval( S->wrk, S->evalL.size(), S->evalL.data(), S->dEvalL.data(),
-                    S->all.size(), S->all.data(), S->dVar.data() );
+      S->ev( S->sgL, S->evalL.size(), S->evalL.data(), S->dEvalL.data() );
       for( size_t e = 0; e < S->nnzL; ++e ){
         size_t const c = S->jcolL[e], r = S->jrowL[e];
         if( r >= n ) continue;
@@ -2348,8 +2356,7 @@ BASE_DE::ic_adjoint
     }
     // dG/dp += -( dF/dp )^T mu
     if( S->nnzP ){
-      S->dag->eval( S->wrk, S->evalP.size(), S->evalP.data(), S->dEvalP.data(),
-                    S->all.size(), S->all.data(), S->dVar.data() );
+      S->ev( S->sgP, S->evalP.size(), S->evalP.data(), S->dEvalP.data() );
       for( size_t e = 0; e < S->nnzP; ++e )
         if( S->jcolP[e] < _np && S->jrowP[e] < n ) dGdp[ S->jcolP[e] ] -= S->dEvalP[e] * mu[ S->jrowP[e] ];
     }
@@ -2358,8 +2365,7 @@ BASE_DE::ic_adjoint
     // input had no adjoint gradient w.r.t. it (x(tau+) = x(tau-) + g: forward dJ/dg = (1, 0), adjoint (0, 0); ODESLV's
     // adjoint was right) -- found writing the MoL transition gate, then reproduced on a pointwise model.
     if( S->nnzQ ){
-      S->dag->eval( S->wrk, S->evalQ.size(), S->evalQ.data(), S->dEvalQ.data(),
-                    S->all.size(), S->all.data(), S->dVar.data() );
+      S->ev( S->sgQ, S->evalQ.size(), S->evalQ.data(), S->dEvalQ.data() );
       double const tq = S->dVar[0];
       size_t const nUp = _mTVInp.size();
       for( size_t e = 0; e < S->nnzQ; ++e ){
@@ -2585,8 +2591,7 @@ BASE_DE::_ic_solve
   _icHidRes = 0.;
   if( !S.hid.empty() && R.status != BASE_KINSOL::FAILED ){
     _icCur = &S;  _ic_scatter( this, (int)z.size(), z.data() );  _icCur = nullptr;
-    S.dag->eval( S.wrk, S.hid.size(), S.hid.data(), S.dHid.data(),
-                 S.all.size(), S.all.data(), S.dVar.data() );
+    S.ev( S.sgHid, S.hid.size(), S.hid.data(), S.dHid.data() );
     for( double const v : S.dHid ) _icHidRes = std::max( _icHidRes, std::fabs( v ) );
     if( _icHidRes > options.TTOL )
       std::cerr << "** the declared jump at t = " << tau << " leaves the HIDDEN constraint manifold:"
@@ -2624,7 +2629,7 @@ BASE_DE::_ic_scalars
   std::vector<double> y( m ), f( m ), J( m );
   auto eval = [&]( std::vector<double> const& at, std::vector<double>& fo, std::vector<double>& Jo ){
     for( size_t i = 0; i < m; ++i ) S.dVar[ slot( L.sunk[i] ) ] = at[i];
-    S.dag->eval( L.sgS, S.wrk, L.evalS.size(), L.evalS.data(), L.dS.data(), S.all.size(), S.all.data(), S.dVar.data() );
+    S.ev( L.sgS, L.evalS.size(), L.evalS.data(), L.dS.data() );
     for( size_t i = 0; i < m; ++i ){ fo[i] = L.dS[i];  Jo[i] = L.dS[m+i]; } };
   auto name = [&]( size_t const i ){ return _ic_unknown_name( S, L.sunk[i] ); };
   auto fail = [&]( size_t const i, std::string const& why ){
@@ -2780,7 +2785,7 @@ BASE_DE::_ic_lres
   BASE_DE* M = static_cast<BASE_DE*>( user );
   t_ICSys& S = *M->_icCur;  auto& L = *M->_icLev;
   _ic_lscatter( M, n, z );
-  S.dag->eval( L.sgF, S.wrk, L.evalF.size(), L.evalF.data(), L.dF.data(), S.all.size(), S.all.data(), S.dVar.data() );
+  S.ev( L.sgF, L.evalF.size(), L.evalF.data(), L.dF.data() );
   for( int i = 0; i < n; ++i ) f[i] = L.dF[i];
   return 0;
 }
@@ -2793,7 +2798,7 @@ BASE_DE::_ic_ljac
   BASE_DE* M = static_cast<BASE_DE*>( user );
   t_ICSys& S = *M->_icCur;  auto& L = *M->_icLev;
   _ic_lscatter( M, n, z );
-  S.dag->eval( L.sgJ, S.wrk, L.evalJ.size(), L.evalJ.data(), L.dJ.data(), S.all.size(), S.all.data(), S.dVar.data() );
+  S.ev( L.sgJ, L.evalJ.size(), L.evalJ.data(), L.dJ.data() );
   for( int i = 0; i < n*n; ++i ) J[i] = 0.;
   for( size_t e = 0; e < L.jr.size(); ++e ) J[ L.jr[e] + (size_t)n * L.jc[e] ] = L.dJ[ n + e ];
   return 0;
@@ -2807,7 +2812,7 @@ BASE_DE::_ic_lspjac
   BASE_DE* M = static_cast<BASE_DE*>( user );
   t_ICSys& S = *M->_icCur;  auto& L = *M->_icLev;
   _ic_lscatter( M, n, z );
-  S.dag->eval( L.sgJ, S.wrk, L.evalJ.size(), L.evalJ.data(), L.dJ.data(), S.all.size(), S.all.data(), S.dVar.data() );
+  S.ev( L.sgJ, L.evalJ.size(), L.evalJ.data(), L.dJ.data() );
   for( size_t e = 0; e < L.jr.size(); ++e ) val[ L.at[e] ] = L.dJ[ n + e ];
   return 0;
 }
@@ -2820,8 +2825,7 @@ BASE_DE::_ic_res
   BASE_DE* M = static_cast<BASE_DE*>( user );
   t_ICSys& S = *M->_icCur;
   _ic_scatter( M, n, z );
-  S.dag->eval( S.wrk, S.row.size(), S.eval.data(), S.dEval.data(),
-               S.all.size(), S.all.data(), S.dVar.data() );
+  S.ev( S.sgRow, S.row.size(), S.eval.data(), S.dEval.data() );
   for( int i = 0; i < n; ++i ) f[i] = S.dEval[i];
   return 0;
 }
@@ -2834,8 +2838,7 @@ BASE_DE::_ic_jac
   BASE_DE* M = static_cast<BASE_DE*>( user );
   t_ICSys& S = *M->_icCur;
   _ic_scatter( M, n, z );
-  S.dag->eval( S.wrk, S.eval.size(), S.eval.data(), S.dEval.data(),
-               S.all.size(), S.all.data(), S.dVar.data() );
+  S.ev( S.sgEval, S.eval.size(), S.eval.data(), S.dEval.data() );
   size_t const nr = S.row.size();
   for( int i = 0; i < n*n; ++i ) J[i] = 0.;                       // scatter the SFAD entries, column-major
   for( size_t e = 0; e < S.nnz; ++e )
@@ -2851,8 +2854,7 @@ BASE_DE::_ic_spjac
   BASE_DE* M = static_cast<BASE_DE*>( user );
   t_ICSys& S = *M->_icCur;
   _ic_scatter( M, n, z );
-  S.dag->eval( S.wrk, S.eval.size(), S.eval.data(), S.dEval.data(),
-               S.all.size(), S.all.data(), S.dVar.data() );
+  S.ev( S.sgEval, S.eval.size(), S.eval.data(), S.dEval.data() );
   size_t const nr = S.row.size();
   for( size_t e = 0; e < S.nnz; ++e ) val[ S.at[e] ] = S.dEval[ nr + e ];
   return 0;

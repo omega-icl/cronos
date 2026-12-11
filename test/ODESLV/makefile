@@ -11,7 +11,7 @@ all: ODESLV_revision ODESLV_test1_model_only ODESLV_test2_model_only ODESLV_test
      ODESLV_showsens ODESLV_nonuniform ODESLV_evalsum ODESLV_LVthreads ODESLV_NIFTE ODESLV_massmatrix \
      ODESLV_TRANSode ODESLV_TRANSmulti ODESLV_TRANSeval ODESLV_TRANSjumps ODESLV_EVALadjoint \
      ODESLV_stageout ODESLV_INPUTSgate ODESLV_OPSgate ODESLV_SIDESgate ODESLV_FFODElt \
-     ODESLV_icsens ODESLV_record ODESLV_LIFTcopies ODESLV_ASAkan ODESLV_SENSplans
+     ODESLV_icsens ODESLV_record ODESLV_LIFTcopies ODESLV_ASAkan ODESLV_SENSplans ODESLV_STAGEends
 
 
 ODESLV_revision : ODESLV_revision.o
@@ -125,6 +125,9 @@ ODESLV_ASAkan : ODESLV_ASAkan.o
 ODESLV_SENSplans : ODESLV_SENSplans.o
 	$(LINK) $(FLAG_LINK) -o $@ $< $(LIB_CRONOS) $(LIB_DEP)
 
+ODESLV_STAGEends : ODESLV_STAGEends.o
+	$(LINK) $(FLAG_LINK) -o $@ $< $(LIB_CRONOS) $(LIB_DEP)
+
 
 %.o : %.cpp
 	$(CPP) -c $(FLAG_CPP) $(FLAG_CRONOS) $(INC_CRONOS) $(INC_DEP) $< -o $@
@@ -138,6 +141,6 @@ clean :
 	ODESLV_showsens ODESLV_nonuniform ODESLV_evalsum ODESLV_LVthreads ODESLV_NIFTE ODESLV_massmatrix \
 	ODESLV_TRANSode ODESLV_TRANSmulti ODESLV_TRANSeval ODESLV_TRANSjumps ODESLV_EVALadjoint \
 	ODESLV_stageout ODESLV_INPUTSgate ODESLV_OPSgate ODESLV_SIDESgate ODESLV_FFODElt \
-	ODESLV_icsens ODESLV_record ODESLV_LIFTcopies ODESLV_ASAkan ODESLV_SENSplans
+	ODESLV_icsens ODESLV_record ODESLV_LIFTcopies ODESLV_ASAkan ODESLV_SENSplans ODESLV_STAGEends
 	rm -f *.o *.out *.dat *.eps *.dot *.png *.lp *.gp *.log *~
 

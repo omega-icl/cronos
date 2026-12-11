@@ -2208,7 +2208,7 @@ ODESLV_CVODES::_states_ASA
           _pos_fct = _istg-1;//( _vFCT.size()>=_ns? _istg-1: 0 );
           if( ( _pos_fct || _pos_ic )
            && ( !_CC_SET_ASA( _pos_ic, _pos_fct, _ifct )
-             || !_CC_D_SEN( _t, _xk[_istg-1].data(), NV_DATA_S(_Ny[_ifct]) )
+             || !_CC_D_ASA( _t, _xk[_istg-1].data(), NV_DATA_S(_Ny[_ifct]) )
              || ( _Nyq && _Nyq[_ifct] && !_CC_D_QUAD_ASA( NV_DATA_S(_Nyq[_ifct]) ) ) ) )
             { _END_SEN( stats_asens ); return STATUS::FATAL; }
 
@@ -2535,8 +2535,8 @@ ODESLV_CVODES::_states_FSA
 
       for( _isen=0; _isen<_nsen; _isen++ ){
         if( _pos_ic
-         && ( !_CC_SET_FSA( _pos_ic, _isen )
-           || !_CC_D_SEN( _t, xm.data(), NV_DATA_S(_Ny[_isen]) )
+         && ( !_CC_SET_FSA( _pos_ic )
+           || !_CC_D_FSA( _t, xm.data(), NV_DATA_S(_Ny[_isen]), _isen )
            || ( _isen==_nsen-1 && !_CC_CVODES_FSA() ) ) )
             { _END_STA(); _END_SEN( stats_fsens ); return STATUS::FATAL; }
         if( _istg                                                       // the quadrature sensitivity, carried likewise

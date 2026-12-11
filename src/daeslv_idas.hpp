@@ -735,6 +735,9 @@ protected:
   //! looks variables up in it.  One per (subgraph, variable list) pair; cleared when _vVAR is rebound.
   std::unordered_map<FFVar::pt_idVar, std::pair<size_t,size_t>, hash_FFVarId> _ndxRES, _ndxEVAL;
   FFSubgraph          _opEVAL;             //!< the rows and every Jacobian entry, for _eval_rows
+  FFSubgraph          _opQUAD;             //!< the quadrature integrands of the stage, for IDQUAD__
+  std::unordered_map<FFVar::pt_idVar, std::pair<size_t,size_t>, hash_FFVarId> _ndxQUAD;
+  std::vector<double> _dWRKquad;
   double              _evalMemoT = 0.;
   size_t              _evalMemoStage = 0, _evalStageTag = 0;
   std::vector<double> _evalMemoY, _evalMemoYp;
@@ -833,8 +836,10 @@ protected:
       double const* y = N_VGetArrayPointer( yy ); double const* ypv = N_VGetArrayPointer( yp );
       _dVAR[0] = tt;
       for( size_t i = 0; i < _nx; ++i ){ _dVAR[1+i] = y[i]; _dVAR[1+_nx+i] = ypv[i]; }
-      _dag->eval( _dWRK, _vQUAD.size(), _vQUAD.data(), _dQUAD.data(),
-                  _vVAR.size(), _vVAR.data(), _dVAR.data() );
+      // with the subgraph and the index of the variables kept, as the rows are (_eval_rows): the plain eval built
+      // both at every call -- one integral output on 402 parameters: a third of a solve (11 Dec 2026)
+      { std::vector<size_t> const ln{ _vVAR.size() };  std::vector<FFVar const*> const lp{ _vVAR.data() };  std::vector<double const*> const lv{ _dVAR.data() };
+        _dag->eval( _opQUAD, _ndxQUAD, _dWRKquad, (unsigned)_vQUAD.size(), _vQUAD.data(), _dQUAD.data(), ln, lp, lv ); }
       double* q = N_VGetArrayPointer( rrQ );
       for( size_t i = 0; i < _nq; ++i ) q[i] = _dQUAD[i];
       return 0; }
@@ -1360,7 +1365,7 @@ DAESLV_IDAS::_build_plans
   _pYP.clear();
   for( size_t i = 0; i < _nx; ++i ) _pYP.push_back( _dag->add_var( "d" + _mX[i].name() + "/dt" ) );
 
-  _vVAR.clear();  _ndxRES.clear();  _ndxEVAL.clear();  _opEVAL.clear();
+  _vVAR.clear();  _ndxRES.clear();  _ndxEVAL.clear();  _ndxQUAD.clear();  _opEVAL.clear();  _opQUAD.clear();
   _vVAR.push_back( _pT[0] );
   for( auto const& v : _pX  ) _vVAR.push_back( v );
   for( auto const& v : _pYP ) _vVAR.push_back( v );
@@ -1523,7 +1528,7 @@ DAESLV_IDAS::_build_rows
   _vEVAL = P.eval;
   _opRES = _dag->subgraph( P.F.size(), _vEVAL.data() );   // residual rows only: P.F leads P.eval
   _opEVAL.clear();                                          // the full rows, rebuilt lazily by the first _eval_rows of the stage
-  _vQUAD = P.Q;  _dQUAD.assign( _nq, 0. );
+  _vQUAD = P.Q;  _dQUAD.assign( _nq, 0. );  _opQUAD.clear();           // rebuilt by the first IDQUAD__ of the stage
   _nFp = P.nFp;  _offFp = P.offFp;  _rFp = P.rFp;  _cFp = P.cFp;
   _rJy = P.rJy;  _cJy = P.cJy;  _rJyp = P.rJyp;  _cJyp = P.cJyp;
   _nQy = P.nQy; _offQy = P.offQy; _rQy = P.rQy; _cQy = P.cQy;

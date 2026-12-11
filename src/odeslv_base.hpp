@@ -188,6 +188,45 @@ protected:
   //! @brief sparse representation of RHS Jacobian in current stage of ODE system: i-th entry is the index in data where the first non-zero matrix entry of the i-th column is stored (length NEQ + 1), last entry is number of non-zeros
   std::vector< size_t > _pJACCOLNDX;
 
+  //! @brief What a stage evaluates is DERIVED ONCE and kept until the next setup (11 Dec 2026).  The sparse Jacobian of
+  //! the right-hand side (SFAD) and the subgraphs of a (right-hand side, quadrature) pair were made again at every
+  //! stage of the backward loop of every adjoint solve, and at the first stage of every other solve -- as were the
+  //! gradients of the adjoint's Hamiltonian (t_AsaPlan) and, per direction, the forward sensitivity equations (t_FsaPlan).
+  //! None of them depends on the values of the parameters or of the constants, which the DAG reads at evaluation.
+  //! The set in use lives in the members above -- _pJAC, _pJACCOLNDX, _opRHS, _opJAC, _opQUAD -- so that what
+  //! evaluates it is unchanged; the others are PARKED here by key, and swapped with it when their stage comes.
+  struct t_StaPlan
+  {
+    std::tuple< unsigned, unsigned*, unsigned*, FFVar* > jac{ 0, nullptr, nullptr, nullptr };
+    std::vector< size_t > colndx;
+    FFSubgraph opRHS, opJAC, opQUAD;
+    t_StaPlan() = default;
+    t_StaPlan( t_StaPlan const& ) = delete;               // owns the arrays of its Jacobian
+    t_StaPlan& operator=( t_StaPlan const& ) = delete;
+    ~t_StaPlan(){ delete[] std::get<1>(jac);  delete[] std::get<2>(jac);  delete[] std::get<3>(jac); }
+  };
+  std::map< std::pair<unsigned,unsigned>, t_StaPlan > _staParked;
+  std::pair<unsigned,unsigned> _staKey{ 0, 0 };            //!< (right-hand side, quadrature) of the set in use
+  bool _staLoaded = false;
+  void _sta_swap
+    ( t_StaPlan& P )
+    { std::swap( _pJAC, P.jac );  std::swap( _pJACCOLNDX, P.colndx );
+      std::swap( _opRHS, P.opRHS );  std::swap( _opJAC, P.opJAC );  std::swap( _opQUAD, P.opQUAD ); }
+  //! @brief Forget every plan: the setup makes another DAG
+  void _plans_clear
+    ();
+
+  //! @brief One block of a sparse Jacobian among the entries of an evaluation vector: entries off .. off+n-1, entry e
+  //! at (r[e], c[e]); the entries of column j are byc[ p[j] .. p[j+1]-1 ]
+  struct t_JacBlk
+  {
+    unsigned n = 0, off = 0;
+    std::vector<unsigned> r, c, byc, p;
+  };
+  //! @brief Append the sparse Jacobian of @p nDep dependents in @p nVar variables to the evaluation vector @p ev
+  void _jac_block
+    ( std::vector<FFVar>& ev, t_JacBlk& B, unsigned const nDep, FFVar const* pDep, unsigned const nVar, FFVar const* pVar );
+
   //! @brief number of variables for DAG evaluation
   unsigned _nVAR;
 
@@ -234,8 +273,9 @@ protected:
     std::vector<double const*>  d;
     void set( size_t const nVar, FFVar const* pVar, double const* dVar ){ ndx.clear(); n = { nVar }; p = { pVar }; d = { dVar }; }
   };
-  //! @brief The state evaluation array (_pVAR over _nVAR0) and the sensitivity one (_pVARS over _nVAR0S)
-  t_EvalVars _evVAR, _evVARS;
+  //! @brief The state evaluation array (_pVAR over _nVAR0) and the sensitivity one (_pVARS over _nVAR0S, and over
+  //! _nVARS: with the quadratures)
+  t_EvalVars _evVAR, _evVARS, _evVARSQ;
   //! @brief Evaluate @p nDep dependents of subgraph @p sg over the variables @p V
   void _eval
     ( FFSubgraph& sg, std::vector<double>& wk, t_EvalVars& V, unsigned const nDep, FFVar const* pDep, double* vDep )
@@ -396,6 +436,77 @@ protected:
   //! @brief vector of const pointers to sensitivity/adjoint quadrature integrand in current stage of ODE system
   std::vector<FFVar const*> _vSAQUAD;
 
+  //! @brief The ADJOINT set of a stage, kept as the state one is (t_StaPlan): the gradients of the Hamiltonian of each
+  //! backward problem in the states and in the parameters (_vSARHS, _vSAQUAD: arrays owned here), their subgraphs
+  //! and the adjoint Jacobian.  The set in use lives in the members above; the others are parked by key -- right-hand
+  //! side, quadrature, the function set that weighs the quadratures (0: none), sign.
+  struct t_AsaPlan
+  {
+    std::vector<FFVar const*> rhs, quad;
+    std::vector<FFSubgraph>   opRHS, opQUAD;
+    FFSubgraph                opJAC;
+    std::vector<unsigned>     jrow, jcol;
+    std::vector<FFVar>        jnode;
+    std::vector<size_t>       jrowptr;
+    t_AsaPlan() = default;
+    t_AsaPlan( t_AsaPlan const& ) = delete;               // owns the arrays of rhs and quad
+    t_AsaPlan& operator=( t_AsaPlan const& ) = delete;
+    ~t_AsaPlan(){ for( auto a : rhs ) delete[] a;  for( auto a : quad ) delete[] a; }
+  };
+  //! What is differentiated in the selected parameters is of ONE set of directions: the registry of the controls
+  //! may change between two solves without a setup (register_control, clear_controls), and the stamp of the directions
+  //! resolved (_uid: one per set since the last setup) is in the key of every such set.
+  typedef std::tuple<unsigned,unsigned,unsigned,bool,size_t> t_AsaKey;
+  std::map< t_AsaKey, t_AsaPlan > _asaParked;
+  t_AsaKey _asaKey{ 0, 0, 0, true, 0 };
+  bool _asaLoaded = false;
+  void _asa_swap
+    ( t_AsaPlan& P )
+    { std::swap( _vSARHS, P.rhs );  std::swap( _vSAQUAD, P.quad );  std::swap( _opSARHS, P.opRHS );
+      std::swap( _opSAQUAD, P.opQUAD );  std::swap( _opSAJAC, P.opJAC );  std::swap( _JACB_row, P.jrow );
+      std::swap( _JACB_col, P.jcol );  std::swap( _JACB_node, P.jnode );  std::swap( _JACB_rowptr, P.jrowptr ); }
+
+  //! @brief The FORWARD SENSITIVITY set of a stage: the Jacobians of the right-hand side and of the quadrature
+  //! integrands in the states and in the selected parameters, as ONE evaluation vector
+  //!     ev = [ dRHS/dx | dRHS/dp | dQUAD/dx | dQUAD/dp ]
+  //! evaluated once per (t, x) and contracted with each direction: s_j' = f_x s_j + f_p e_j, as DAESLV does.  The
+  //! equations of each direction used to be a directional derivative of their own (DFAD), derived at every solve and
+  //! evaluated one direction at a time, each evaluation going through the derivatives of the right-hand side again:
+  //! 402 parameters, 22.7 s for the 0.23 s of DAESLV (11 Dec 2026).
+  struct t_FsaPlan
+  {
+    std::vector<FFVar> ev;
+    FFSubgraph         op;
+    t_JacBlk           Fx, Fp, Qx, Qp;
+  };
+  std::map< std::tuple<unsigned,unsigned,size_t>, t_FsaPlan > _fsaPlans;   //!< per (right-hand side, quadrature, directions)
+  t_FsaPlan* _fsa = nullptr;                               //!< the set of the stage
+  std::vector<double> _DFSA;                               //!< its values, at the point of the memo
+  bool _fsaMemo = false;  double _fsaT = 0.;  std::vector<double> _fsaX;
+
+  //! @brief The Jacobians of the function set @p iFCT in the states, the selected parameters and the quadratures --
+  //! one evaluation at a stage time, contracted with each direction (_FCT_D_SEN); and of the initial conditions in
+  //! the selected parameters (_IC_D_SEN).  Both were a derivative per direction, derived and evaluated at each solve.
+  struct t_FctPlan
+  {
+    std::vector<FFVar> ev;
+    FFSubgraph         op;
+    t_JacBlk           Fx, Fp, Fq;
+  };
+  std::map< std::pair<unsigned,size_t>, t_FctPlan > _fctPlans;             //!< per (function set, directions)
+  std::vector<double> _DFCT;
+  bool _fctMemo = false;  unsigned _fctMemoKey = 0;  double _fctT = 0.;  std::vector<double> _fctXQ;
+  struct t_IcPlan
+  {
+    std::vector<FFVar> ev;
+    FFSubgraph         op;
+    t_JacBlk           Ip;
+  };
+  std::map< size_t, t_IcPlan > _icPlans;                                   //!< per set of directions
+  t_IcPlan* _ic = nullptr;                                 //!< the one of the solve
+  std::vector<double> _DIC;
+  bool _icMemo = false;
+
   //! @brief const pointer to adjoint TC function in current stage of ODE system
   FFVar const* _pSACFCT;
 
@@ -540,9 +651,20 @@ protected:
   bool _CC_D_QUAD_ASA
     ( REALTYPE* yq );
 
-  //! @brief Function to set sensitivity/adjoint RHS pointer
-  bool _RHS_D_SET_SEN
-    ( unsigned const nf, unsigned const nyq );
+  //! @brief Evaluate the Jacobians of the forward sensitivity set at (t, x), unless they are those of the memo
+  template <typename REALTYPE>
+  void _FSA_D_JAC
+    ( double const& t, REALTYPE const* x );
+
+  //! @brief Function to calculate the RHS of the forward sensitivity ODEs of direction <a>is</a>
+  template <typename REALTYPE>
+  bool _RHS_D_FSA
+    ( double const& t, REALTYPE const* x, REALTYPE const* y, REALTYPE* ydot, unsigned const is );
+
+  //! @brief Function to calculate the RHS of the forward sensitivity quadratures of direction <a>is</a>
+  template <typename REALTYPE>
+  bool _QUAD_D_FSA
+    ( double const& t, REALTYPE const* x, REALTYPE const* y, REALTYPE* qdot, unsigned const is );
 
   //! @brief Function to calculate the RHS of sensitivity/adjoint ODEs
   template <typename REALTYPE>
@@ -594,9 +716,7 @@ ODESLV_BASE::~ODESLV_BASE
 ()
 {
   /* DO NOT FREE _pRHS, _pQUAD, _pIC */
-  delete[] std::get<1>(_pJAC);  std::get<1>(_pJAC) = nullptr;
-  delete[] std::get<2>(_pJAC);  std::get<2>(_pJAC) = nullptr;
-  delete[] std::get<3>(_pJAC);  std::get<3>(_pJAC) = nullptr;
+  _plans_clear();                 // the set in use and the parked ones, before the DAG they refer to
   delete[] _pVAR;
   delete[] _DVAR;
   delete[] _pX;
@@ -610,8 +730,6 @@ ODESLV_BASE::~ODESLV_BASE
   delete[] _pVARS;
   delete[] _DVARS;
   /* DO NOT FREE _pRHSS, _pQUADS */
-  for( auto& rhs  : _vSARHS  ) delete[] rhs;
-  for( auto& quad : _vSAQUAD ) delete[] quad;
   delete[] _pSACFCT;
   delete[] _pSAFCT;
   delete[] _pY;
@@ -619,10 +737,57 @@ ODESLV_BASE::~ODESLV_BASE
 }
 
 inline
+void
+ODESLV_BASE::_plans_clear
+()
+{
+  _staParked.clear();  _staLoaded = false;
+  delete[] std::get<1>(_pJAC);  delete[] std::get<2>(_pJAC);  delete[] std::get<3>(_pJAC);
+  _pJAC = std::make_tuple( 0u, (unsigned*)nullptr, (unsigned*)nullptr, (FFVar*)nullptr );
+  _pJACCOLNDX.clear();  _opRHS.clear();  _opJAC.clear();  _opQUAD.clear();
+
+  _asaParked.clear();  _asaLoaded = false;
+  for( auto a : _vSARHS )  delete[] a;
+  for( auto a : _vSAQUAD ) delete[] a;
+  _vSARHS.clear();  _vSAQUAD.clear();  _opSARHS.clear();  _opSAQUAD.clear();  _opSAJAC.clear();
+  _JACB_row.clear();  _JACB_col.clear();  _JACB_node.clear();  _JACB_rowptr.clear();
+
+  _fsaPlans.clear();  _fsa = nullptr;  _fsaMemo = false;
+  _fctPlans.clear();  _fctMemo = false;
+  _icPlans.clear();  _ic = nullptr;  _icMemo = false;
+}
+
+inline
+void
+ODESLV_BASE::_jac_block
+( std::vector<FFVar>& ev, t_JacBlk& B, unsigned const nDep, FFVar const* pDep, unsigned const nVar, FFVar const* pVar )
+{
+  B = t_JacBlk();
+  B.off = ev.size();
+  B.p.assign( nVar+1, 0 );
+  if( !nDep || !nVar ) return;
+  auto J = _dag->SFAD( nDep, pDep, nVar, pVar );
+  B.n = std::get<0>(J);
+  if( B.n ){
+    B.r.assign( std::get<1>(J), std::get<1>(J) + B.n );
+    B.c.assign( std::get<2>(J), std::get<2>(J) + B.n );
+    ev.insert( ev.end(), std::get<3>(J), std::get<3>(J) + B.n );
+    // the entries by column, whatever the order they come in
+    for( unsigned e=0; e<B.n; ++e ) ++B.p[ B.c[e]+1 ];
+    for( unsigned j=0; j<nVar; ++j ) B.p[j+1] += B.p[j];
+    B.byc.resize( B.n );
+    std::vector<unsigned> at( B.p.begin(), B.p.end()-1 );
+    for( unsigned e=0; e<B.n; ++e ) B.byc[ at[ B.c[e] ]++ ] = e;
+  }
+  delete[] std::get<1>(J);  delete[] std::get<2>(J);  delete[] std::get<3>(J);
+}
+
+inline
 bool
 ODESLV_BASE::_SETUP
 ()
 {
+  _plans_clear();                 // what was derived belongs to the model and the DAG that this setup replaces
   if( !_extract_from_model() ) return false;
   // The control registry -> parameter indices (without it _ndxSEN would be empty and _nsen zero, silently
   // disabling the sensitivity solve).
@@ -698,6 +863,7 @@ bool
 ODESLV_BASE::_SETUP
 ( ODESLV_BASE const& IVP )
 {
+  _plans_clear();                 // as in _SETUP(): what was derived belongs to the DAG deleted here
   delete _dag; _dag = new FFGraph;
 #ifdef CRONOS__ODESLV_BASE_DEBUG
   std::cout << "ODESLV_BASE:: IVP DAG:   " << IVP._dag << std::endl;
@@ -931,10 +1097,21 @@ ODESLV_BASE::_RHS_D_SET
   if( _nq && _vQUAD.size() <= iQUAD ) return false;
   _pQUAD = _nq? _vQUAD.at( iQUAD ).data(): nullptr;
 
+  // The set of this (right-hand side, quadrature): the one in use, a parked one, or derived now (see t_StaPlan)
+  std::pair<unsigned,unsigned> const key( iRHS, _nq? iQUAD: 0 );
+  if( _staLoaded && key == _staKey ) return true;
+  if( _staLoaded ) _sta_swap( _staParked[_staKey] );
+  _staLoaded = true;  _staKey = key;
+  auto const itp = _staParked.find( key );
+  if( itp != _staParked.end() ){
+    _sta_swap( itp->second );  _staParked.erase( itp );
+    _DJAC.resize( std::get<0>(_pJAC) );
+    return true;
+  }
+
   // Generate Jacobian using sparse forward AD
-  delete[] std::get<1>(_pJAC); delete[] std::get<2>(_pJAC); delete[] std::get<3>(_pJAC);
   // SFAD, column-ordered as the pointer loop below requires; since MC++ 5.1 it sweeps each column's cone
-  // only.  This runs at every solve: 1.8 s at 1600 states against a 0.44 s integration when SFAD was
+  // only.  It ran at every solve: 1.8 s at 1600 states against a 0.44 s integration when SFAD was
   // quadratic (2026-10-25), which CRONOS's own per-row loop worked around until MC++ caught up.
   _pJAC = _dag->SFAD( _nx, _pRHS, _nx, _pX );
   _pJACCOLNDX.resize( _nx+1 );
@@ -1222,9 +1399,9 @@ ODESLV_BASE::_INI_D_SEN
   delete[] _pVARS; _pVARS = odeslv_new_vars( _nVARS );
   delete[] _DVARS; _DVARS = new double[_nVARS];
   delete[] _pSAFCT;  _pSAFCT  = odeslv_new_vars( _ny+_np+1+_nq );
-  for( auto it=_vSARHS.begin(); it!=_vSARHS.end(); ++it ){ delete[] *it; *it=0; }
-  for( auto it=_vSAQUAD.begin(); it!=_vSAQUAD.end(); ++it ){ delete[] *it; *it=0; }
-  _vSARHS.resize(nvec); _vSAQUAD.resize(nvec);
+  // (_vSARHS, _vSAQUAD: the adjoint set in use is kept from one solve to the next -- see t_AsaPlan)
+  (void)nvec;
+  _fsaMemo = _fctMemo = _icMemo = false;          // other parameters: other values of the Jacobians
 
   for( unsigned ix=0; ix<_nx; ix++ ) _pVARS[ix] = _pY[ix];
   for( unsigned ix=0; ix<_nx; ix++ ) _pVARS[_ny+ix] = _pX[ix];
@@ -1233,6 +1410,7 @@ ODESLV_BASE::_INI_D_SEN
   for( unsigned iq=0; iq<_nq; iq++ ) _pVARS[_ny+_nx+_np+1+iq] = _pQ?_pQ[iq]:0.;
   for( unsigned iyq=0; iyq<nyq; iyq++ ) _pVARS[_ny+_nx+_np+1+_nq+iyq] = _pYQ?_pYQ[iyq]:0.;
   _evVARS.set( _nVAR0S, _pVARS, _DVARS );
+  _evVARSQ.set( _nVARS, _pVARS, _DVARS );
   _Dy = _DVARS;
   _DxS = _Dy + _ny;
   _DpS = _DxS + _nx;
@@ -1286,8 +1464,16 @@ ODESLV_BASE::_IC_SET_FSA
 #endif
 
   _isenIC = isen;                               // which direction _IC_D_SEN is about to be asked for
-  delete[] _pSACFCT; _pSACFCT = _dag->FAD( _nx, pIC, 1, _pVARS+_ny+_nx+_ndxSEN[isen] );
-  pIC = _pSACFCT;
+  // the Jacobian of the initial conditions in the selected parameters, derived once (see t_FctPlan): it was a forward
+  // derivative per direction, at every solve
+  auto itp = _icPlans.find( _uid );
+  if( itp == _icPlans.end() ){
+    itp = _icPlans.emplace( std::piecewise_construct, std::forward_as_tuple( _uid ), std::forward_as_tuple() ).first;
+    std::vector<FFVar> Psen( _nsen );   // the selected parameters, in control order
+    for( unsigned is=0; is<_nsen; ++is ) Psen[is] = _pP[_ndxSEN[is]];
+    _jac_block( itp->second.ev, itp->second.Ip, _nx, pIC, _nsen, Psen.data() );
+  }
+  _ic = &itp->second;
   return true;
 }
 inline
@@ -1401,23 +1587,22 @@ ODESLV_BASE::_RHS_SET_FSA
 #endif
   _pQUADS = _nq? _vQUAD.at( iQUAD ).data(): nullptr;
 
-  // Set sensitivity ODEs using directional derivatives
-  for( unsigned iy=0; iy<_nx; iy++ ) _pSAFCT[iy] = _pVARS[iy];
-  for( unsigned is=0; is<_nsen; is++ ){
-    unsigned const ip = _ndxSEN[is];
-    for( unsigned jp=0; jp<_np; jp++ ) _pSAFCT[_nx+jp] = (ip==jp? 1.: 0.);
-    delete[] _vSARHS[is];  _vSARHS[is]  = _dag->DFAD( _nx, _pRHSS, _nx+_np, _pVARS+_nx, _pSAFCT );
-#ifdef CRONOS__ODESLVS_BASE_DEBUG
-    std::ostringstream ofilename;
-    ofilename << "vSARHS" << is << ".dot";
-    std::ofstream ofile( ofilename.str(), std::ios_base::out );
-    _dag->dot_script( _nx, _vSARHS[ip], ofile );
-    ofile.close();
-#endif
-    if( !_nq ) continue;
-    delete[] _vSAQUAD[is]; _vSAQUAD[is] = _dag->DFAD( _nq, _pQUADS, _nx+_np, _pVARS+_nx, _pSAFCT );
-
+  // The Jacobians that every direction shares, derived once for this (right-hand side, quadrature): see t_FsaPlan
+  std::tuple<unsigned,unsigned,size_t> const key( iRHS, _nq? iQUAD: 0, _uid );
+  auto itp = _fsaPlans.find( key );
+  if( itp == _fsaPlans.end() ){
+    itp = _fsaPlans.emplace( std::piecewise_construct, std::forward_as_tuple( key ), std::forward_as_tuple() ).first;
+    t_FsaPlan& P = itp->second;
+    std::vector<FFVar> Psen( _nsen );   // the selected parameters, in control order
+    for( unsigned is=0; is<_nsen; ++is ) Psen[is] = _pP[_ndxSEN[is]];
+    _jac_block( P.ev, P.Fx, _nx, _pRHSS, _nx, _pX );
+    _jac_block( P.ev, P.Fp, _nx, _pRHSS, _nsen, Psen.data() );
+    _jac_block( P.ev, P.Qx, _nq, _pQUADS, _nx, _pX );
+    _jac_block( P.ev, P.Qp, _nq, _pQUADS, _nsen, Psen.data() );
   }
+  _fsa = &itp->second;
+  _DFSA.resize( _fsa->ev.size() );
+  _fsaMemo = false;
 
   return true;
 }
@@ -1432,12 +1617,27 @@ ODESLV_BASE::_RHS_SET_ASA
   if( _nq && _vQUAD.size() <= iQUAD ) return false;
 
   _pRHSS = _vRHS.at( iRHS ).data();
+  _pQUADS  = _nq? _vQUAD.at( iQUAD ).data(): nullptr;
+
+  // The set of this stage: the one in use, a parked one, or derived now (see t_AsaPlan).  The Hamiltonians read the
+  // function set for the weights of the quadratures only.
+  t_AsaKey const key( iRHS, _nq? iQUAD: 0, ( _nq && !_vFCT.at(iFCT).empty() )? iFCT+1: 0, neg, _uid );
+  if( _asaLoaded && key == _asaKey ) return true;
+  if( _asaLoaded ) _asa_swap( _asaParked[_asaKey] );
+  _asaLoaded = true;  _asaKey = key;
+  auto const itp = _asaParked.find( key );
+  if( itp != _asaParked.end() ){
+    _asa_swap( itp->second );  _asaParked.erase( itp );
+    _DJACB.resize( _JACB_node.size() );
+    return true;
+  }
+  _vSARHS.assign( _nf, nullptr );  _vSAQUAD.assign( _nf, nullptr );
+
   FFVar pHAM( 0. );
   for( unsigned ix=0; ix<_nx; ix++ ){
     if( neg ) pHAM -= _pY[ix] * _pRHSS[ix];
     else      pHAM += _pY[ix] * _pRHSS[ix];
   }
-  _pQUADS  = _nq? _vQUAD.at( iQUAD ).data(): nullptr;
   std::vector<FFVar> vHAM( _nf, pHAM );
   
   if( _nq && !_vFCT.at(iFCT).empty() ){
@@ -1446,7 +1646,7 @@ ODESLV_BASE::_RHS_SET_ASA
     for( unsigned ifct=0; ifct<_nf; ifct++ ){
       delete[] _pSACFCT; _pSACFCT = _dag->BAD( 1, pFCT+ifct, _nq, _pQ );
       for( unsigned iq=0; iq<_nq; iq++ ){
-        if( !_pSACFCT[iq].cst() ) return false; // quadrature appears nonlinearly in function
+        if( !_pSACFCT[iq].cst() ){ _asaLoaded = false; return false; } // quadrature appears nonlinearly in function
         if( neg ) vHAM[ifct] -= _pQUADS[iq] * _pSACFCT[iq];
         else      vHAM[ifct] += _pQUADS[iq] * _pSACFCT[iq];
       }
@@ -1490,6 +1690,15 @@ ODESLV_BASE::_RHS_SET_ASA
 #endif
   }
   for( ; ir<=_nx; ++ir ) _JACB_rowptr[ir] = nnzJ;  // empty trailing rows, and the end pointer
+
+  // The subgraphs of the set
+  _opSARHS.resize( _nf );  _opSAQUAD.resize( _nf );
+  for( unsigned ifct=0; ifct<_nf; ifct++ ){
+    _opSARHS[ifct]  = _dag->subgraph( _ny, _vSARHS[ifct] );
+    _opSAQUAD[ifct] = _dag->subgraph( _nsen, _vSAQUAD[ifct] );
+  }
+  _opSAJAC = _dag->subgraph( _JACB_node.size(), _JACB_node.data() );
+  _DJACB.resize( _JACB_node.size() );
 
   return true;
 }
@@ -1555,7 +1764,14 @@ ODESLV_BASE::_IC_D_SEN
       return true;
     }
   }
-  _dag->eval( _nx, _pSACFCT, (double*)y, _np+1, _pVARS+_ny+_nx, _DVARS+_ny+_nx );
+  if( !_icMemo ){                               // once per solve: the directions read their column of it
+    _DIC.resize( _ic->ev.size() );
+    if( !_ic->ev.empty() ) _eval( _ic->op, _DWRKS, _evVARS, _ic->ev.size(), _ic->ev.data(), _DIC.data() );
+    _icMemo = true;
+  }
+  auto const& B = _ic->Ip;
+  for( unsigned i=0; i<_nx; ++i ) ((double*)y)[i] = 0.;
+  for( unsigned k=B.p[_isenIC]; k<B.p[_isenIC+1]; ++k ) ((double*)y)[ B.r[ B.byc[k] ] ] = _DIC[ B.off + B.byc[k] ];
   return true;
 }
 
@@ -1628,24 +1844,47 @@ ODESLV_BASE::_CC_D_QUAD_ASA
   return true;
 }
 
+template <typename REALTYPE>
+inline
+void
+ODESLV_BASE::_FSA_D_JAC
+( double const& t, REALTYPE const* x )
+{
+  // CVODES asks for the directions one after the other at the same (t, x): the Jacobians are evaluated for the first
+  if( _fsaMemo && _fsaT == t && std::equal( _fsaX.begin(), _fsaX.end(), x ) ) return;
+  *_DtS = t;
+  _vec2D( x, _nx, _DxS );
+  if( !_fsa->ev.empty() ) _eval( _fsa->op, _DWRKS, _evVARS, _fsa->ev.size(), _fsa->ev.data(), _DFSA.data() );
+  _fsaT = t;  _fsaX.assign( x, x+_nx );  _fsaMemo = true;
+}
+
+template <typename REALTYPE>
 inline
 bool
-ODESLV_BASE::_RHS_D_SET_SEN
-( unsigned const nf, unsigned const nyq )
+ODESLV_BASE::_RHS_D_FSA
+( double const& t, REALTYPE const* x, REALTYPE const* y, REALTYPE* ydot, unsigned const is )
 {
-  _opSARHS.resize( nf );
-  for( unsigned ifct=0; ifct<nf; ifct++ )
-    _opSARHS[ifct]  = _dag->subgraph( _ny, _vSARHS[ifct] );
+  if( !_fsa || is >= _nsen ) return false;
+  _FSA_D_JAC( t, x );
+  t_FsaPlan const& P = *_fsa;                    // s' = f_x s + f_p e_is
+  for( unsigned i=0; i<_nx; ++i ) ydot[i] = 0.;
+  for( unsigned e=0; e<P.Fx.n; ++e ) ydot[ P.Fx.r[e] ] += _DFSA[ P.Fx.off+e ] * y[ P.Fx.c[e] ];
+  for( unsigned k=P.Fp.p[is]; k<P.Fp.p[is+1]; ++k ) ydot[ P.Fp.r[ P.Fp.byc[k] ] ] += _DFSA[ P.Fp.off + P.Fp.byc[k] ];
+  return true;
+}
 
-  if( nyq ){
-    _opSAQUAD.resize( nf );
-    for( unsigned ifct=0; ifct<nf; ifct++ )
-      _opSAQUAD[ifct] = _dag->subgraph( nyq, _vSAQUAD[ifct] );
-  }
-
-  _opSAJAC = _dag->subgraph( _JACB_node.size(), _JACB_node.data() );
-  _DJACB.resize( _JACB_node.size() );
-
+template <typename REALTYPE>
+inline
+bool
+ODESLV_BASE::_QUAD_D_FSA
+( double const& t, REALTYPE const* x, REALTYPE const* y, REALTYPE* qdot, unsigned const is )
+{
+  if( !_fsa || is >= _nsen ) return false;
+  _FSA_D_JAC( t, x );
+  t_FsaPlan const& P = *_fsa;                    // q_s' = g_x s + g_p e_is
+  for( unsigned i=0; i<_nq; ++i ) qdot[i] = 0.;
+  for( unsigned e=0; e<P.Qx.n; ++e ) qdot[ P.Qx.r[e] ] += _DFSA[ P.Qx.off+e ] * y[ P.Qx.c[e] ];
+  for( unsigned k=P.Qp.p[is]; k<P.Qp.p[is+1]; ++k ) qdot[ P.Qp.r[ P.Qp.byc[k] ] ] += _DFSA[ P.Qp.off + P.Qp.byc[k] ];
   return true;
 }
 
@@ -1735,14 +1974,35 @@ ODESLV_BASE::_FCT_D_SEN
 
   *_DtS = t; // set current time
   FFVar const* pFCT = _vFCT.at( iFCT ).data();
-  //_pIC = _vFCT.at( pos_fct ).data();
-  for( unsigned iy=0; iy<_ny; iy++ )   _pSAFCT[iy] = _pY[iy];
-  for( unsigned ip=0; ip<_np+1; ip++ ) _pSAFCT[_ny+ip] = (ip==_ndxSEN[isen]? 1.: 0.); // includes time
-  for( unsigned iq=0; iq<_nq; iq++ )   _pSAFCT[_nx+_np+1+iq] = _pYQ[iq];
-  delete[] _pSACFCT;
-  _pSACFCT = _dag->DFAD( _nf, pFCT, _nx+_np+1+_nq, _pVARS+_ny, _pSAFCT );
-  static double const one = 1.;
-  _dag->eval( _nf, _pSACFCT, _Dfp.data()+isen*_nf, _nVARS, _pVARS, _DVARS, &one );//iFCT? &one: nullptr );
+  // The Jacobians of the function set in the states, the selected parameters and the quadratures, derived once (see
+  // t_FctPlan) and evaluated once at this stage time; each direction contracts them with its own sensitivities --
+  // d F = F_x s + F_p e_isen + F_q s_q.  It was a directional derivative per direction, derived and evaluated here.
+  std::pair<unsigned,size_t> const key( iFCT, _uid );
+  auto itp = _fctPlans.find( key );
+  if( itp == _fctPlans.end() ){
+    itp = _fctPlans.emplace( std::piecewise_construct, std::forward_as_tuple( key ), std::forward_as_tuple() ).first;
+    t_FctPlan& P = itp->second;
+    std::vector<FFVar> Psen( _nsen );   // the selected parameters, in control order
+    for( unsigned is=0; is<_nsen; ++is ) Psen[is] = _pP[_ndxSEN[is]];
+    _jac_block( P.ev, P.Fx, _nf, pFCT, _nx, _pX );
+    _jac_block( P.ev, P.Fp, _nf, pFCT, _nsen, Psen.data() );
+    _jac_block( P.ev, P.Fq, _nf, pFCT, _nq, _pQ );
+  }
+  t_FctPlan& P = itp->second;
+  // the caller has loaded the states and the quadratures (_GET_D_SEN): the memo is on them
+  bool same = _fctMemo && _fctMemoKey == iFCT && _fctT == t && _fctXQ.size() == _nx+_nq;
+  for( unsigned i=0; same && i<_nx; ++i ) same = ( _fctXQ[i] == _DxS[i] );
+  for( unsigned i=0; same && i<_nq; ++i ) same = ( _fctXQ[_nx+i] == _DqS[i] );
+  if( !same ){
+    _DFCT.resize( P.ev.size() );
+    if( !P.ev.empty() ) _eval( P.op, _DWRKS, _evVARSQ, P.ev.size(), P.ev.data(), _DFCT.data() );
+    _fctXQ.assign( _DxS, _DxS+_nx );  _fctXQ.insert( _fctXQ.end(), _DqS, _DqS+_nq );
+    _fctMemo = true;  _fctMemoKey = iFCT;  _fctT = t;
+  }
+  double* const dF = _Dfp.data() + isen*_nf;
+  for( unsigned e=0; e<P.Fx.n; ++e ) dF[ P.Fx.r[e] ] += _DFCT[ P.Fx.off+e ] * _Dy[ P.Fx.c[e] ];
+  for( unsigned k=P.Fp.p[isen]; k<P.Fp.p[isen+1]; ++k ) dF[ P.Fp.r[ P.Fp.byc[k] ] ] += _DFCT[ P.Fp.off + P.Fp.byc[k] ];
+  for( unsigned e=0; e<P.Fq.n; ++e ) dF[ P.Fq.r[e] ] += _DFCT[ P.Fq.off+e ] * _Dyq[ P.Fq.c[e] ];
 
   return true;
 }

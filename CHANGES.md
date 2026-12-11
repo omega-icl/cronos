@@ -66,6 +66,30 @@ ODEs, and MC++ 5.2.1.
   per variable. With a network of 448 parameters as the right-hand side, a solve takes 0.012 s for 0.032 s and,
   with the adjoints taken backward, an adjoint solve 0.13 s for 0.42 s -- 0.5 s for the 896 parameters above;
   `ODESLV_ASAkan` counts the blocks that a solve allocates.
+* **ODESLV derives what a stage evaluates once, and keeps it until the next setup:** the sparse Jacobian of the
+  right-hand side, the gradients of the adjoint's Hamiltonians, the subgraphs of both. None depends on the values of
+  the parameters or of the constants, and all were derived again at every solve -- the Hamiltonians at every stage
+  of the backward loop. The set of each stage is kept, and swapped in when its stage comes (a model with an input
+  over t has one right-hand side per stage); what is differentiated in the selected parameters is kept per set of
+  directions, which `register_control` may change between two solves. With 402 parameters an adjoint solve
+  allocates 17 000 heap blocks for 711 000 and takes 0.19 s for 0.31 s; a plain solve 3 000 blocks for 25 000. Plain
+  and adjoint solves are bitwise what they were. DAESLV derived everything at setup already. This also ends a read
+  of freed memory: `solve_fsens` after a `setup()` that followed an adjoint solve walked the adjoint Jacobian of the
+  former DAG (a crash, or not).
+* **ODESLV forward sensitivities contract Jacobians evaluated once per point**, as DAESLV's do: the Jacobians of the
+  right-hand side and of the quadrature integrands in the states and in the selected parameters are one evaluation
+  per (t, x), shared by every direction -- `s' = f_x s + f_p e_j`; likewise the functions at the stage times and the
+  initial conditions. Each direction had a directional derivative of its own, derived at every solve and evaluated
+  on its own, going through the derivatives of the right-hand side again. `solve_fsens` with 402 parameters takes
+  0.13 s for 22.6 s (DAESLV: 0.23 s), with 102 parameters 0.011 s for 0.42 s; with a network of 442 parameters as
+  the right-hand side, 0.11 s for 7.4 s. The sensitivities, and the values of a solve that carries them, move
+  within the tolerances of the integration. `ODESLV_SENSplans` checks values and gradients against closed forms -- one
+  right-hand side, one per stage, a setup again, other directions -- that repeated and alternated solves give
+  bitwise their first results, and the blocks they allocate.
+* **DAESLV evaluates its quadrature integrands with the subgraph and the index of the variables kept**, as it does
+  its rows: both were built at every call of the integrand (`IDQUAD__`), a heap block per variable. A solve with two
+  integral outputs and 200 parameters allocates 2 100 blocks for 31 800 (`DAESLV_quadeval`); with one integral output
+  on a network of 450 parameters, it takes 0.017 s for 0.028 s.
 
 ## 5.3.0 (2026-12-07)
 

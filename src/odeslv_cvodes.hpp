@@ -2135,8 +2135,7 @@ ODESLV_CVODES::_states_ASA
       std::cout << "pos_fct: " << _pos_fct << std::endl;
 #endif
       if( !ODESLV_BASE::_RHS_D_SET( _pos_rhs, _pos_quad )
-       || !_RHS_SET_ASA( _pos_rhs, _pos_quad, _pos_fct )
-       || !_RHS_D_SET_SEN( _nf, _nsen ) )
+       || !_RHS_SET_ASA( _pos_rhs, _pos_quad, _pos_fct ) )
         { _END_SEN( stats_asens ); return STATUS::FATAL; }
 
       // Propagate adjoints backward to previous stage time
@@ -2340,7 +2339,7 @@ ODESLV_CVODES::CVRHSF__
   std::cout << "y[" << is << "]:\n";
   for( unsigned i=0; i<NV_LENGTH_S( y ); i++ ) std::cout << NV_Ith_S( y, i ) << std::endl;
 #endif
-  bool flag = _RHS_D_SEN( t, NV_DATA_S( x ), NV_DATA_S( y ), NV_DATA_S( ydot ), is );
+  bool flag = _RHS_D_FSA( t, NV_DATA_S( x ), NV_DATA_S( y ), NV_DATA_S( ydot ), is );
 #ifdef CRONOS__ODESLVS_CVODES_DEBUG
   std::cout << "ydot[" << is << "]:\n";
   for( unsigned i=0; i<NV_LENGTH_S( ydot ); i++ ) std::cout << NV_Ith_S( ydot, i ) << std::endl;
@@ -2390,7 +2389,7 @@ ODESLV_CVODES::CVQUADF__
     std::cout << "y:\n";
     for( unsigned i=0; i<NV_LENGTH_S( y[is] ); i++ ) std::cout << NV_Ith_S( y[is], i ) << std::endl;
 #endif
-    flag = _RHS_D_QUAD( _nq, NV_DATA_S( qSdot[is] ), is );
+    flag = _QUAD_D_FSA( t, NV_DATA_S( x ), NV_DATA_S( y[is] ), NV_DATA_S( qSdot[is] ), is );
 #ifdef CRONOS__ODESLVS_CVODES_DEBUG
     std::cout << "qSdot:\n";
     for( unsigned i=0; i<NV_LENGTH_S( qSdot[is] ); i++ ) std::cout << NV_Ith_S( qSdot[is], i ) << std::endl;
@@ -2558,8 +2557,7 @@ ODESLV_CVODES::_states_FSA
       _pos_quad = ( _vQUAD.size()<=1? 0: _istg );
       if( (!_istg || _pos_rhs || _pos_quad)
         && ( !ODESLV_BASE::_RHS_D_SET( _pos_rhs, _pos_quad )
-          || !_RHS_SET_FSA( _pos_rhs, _pos_quad )
-          || !_RHS_D_SET_SEN( _nsen, _nq ) ) )
+          || !_RHS_SET_FSA( _pos_rhs, _pos_quad ) ) )
         { _END_STA(); _END_SEN( stats_fsens ); return STATUS::FATAL; }
 
       // integrate till end of time stage

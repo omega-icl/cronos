@@ -43,5 +43,4 @@ A model learnt from data:
 | `NeuralODE_tutorial` | a neural ODE of a non-isothermal batch reactor, learnt from trajectories sampled every 5 s: a Kolmogorov-Arnold network as the right-hand side of `ODESLV` (`FFKANFit`), the misfit as the solver's output, trained with PyTorch's Adam on its adjoint gradient through `FFODESLV`; the trained network as data (`KAN`, `FFKAN`) in a new `ODESLV`, on test trajectories |
 
 `NeuralODE_tutorial` needs CRONOS 5.3.1 or later (adjoint gradients taken backward, through the adjoint of the
-network: 5.3.0 runs it about six times slower), and PyTorch for its optimizer: `uv run --group neural --with jupyter
-jupyter lab` installs it (the `neural` group of `pyproject.toml`).
+network: 5.3.0 runs it about twenty times slower), and PyTorch for its optimizer, a dependency of `pyproject.toml`.

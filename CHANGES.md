@@ -1,9 +1,10 @@
 # Changes
 
-## 5.3.1 (2026-12-10)
+## 5.3.1 (2026-12-11)
 
-A patch release of 5.3.0: the documentation of the Python module and of the C++ library on one site, a logo, a
-type stub that parses, a tutorial on neural ODEs, and MC++ 5.2.1.
+A patch release of 5.3.0: three wrong ODESLV gradients fixed, sensitivity solves of ODESLV and DAESLV that derive
+nothing again from one solve to the next, solver copies that leak nothing; the documentation of the Python module and
+of the C++ library on one site, a logo, a type stub that parses, a tutorial on neural ODEs, and MC++ 5.2.1.
 
 ### Python and notebooks
 
@@ -31,9 +32,8 @@ type stub that parses, a tutorial on neural ODEs, and MC++ 5.2.1.
   learnt from sampled trajectories. A Kolmogorov-Arnold network (`FFKANFit`) is the right-hand side of an `ODESLV`
   whose one output is the misfit to a trajectory; embedded with `FFODESLV`, its adjoint gradient over all the
   trajectories comes from one `veval` -- the network differentiated through its adjoint (`KANFit.options.ADJOINT`)
-  -- and PyTorch's Adam trains on it. The trained network, as data (`KAN`,
-  `FFKAN`), is the right-hand side of a new `ODESLV`, checked on test trajectories. PyTorch is in the `neural`
-  group of `notebook/pyproject.toml`.
+  -- and PyTorch's Adam trains on it. The trained network, as data (`KAN`, `FFKAN`), is the right-hand side of a
+  new `ODESLV`, checked on test trajectories. PyTorch is a dependency of `notebook/pyproject.toml`.
 
 ### Build, tests and tools
 

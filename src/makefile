@@ -1,7 +1,7 @@
 # This is the main makefile for CRONOS
 # Run `make help' for a list of available targets
 
-export version = 5.3.0
+export version = 5.3.1
 
 export rootpath       = $(shell cd .. ; pwd)
 export srcpath        = $(rootpath)/src

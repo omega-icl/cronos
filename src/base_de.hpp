@@ -11,6 +11,7 @@
 #include <string>
 #include <vector>
 #include <functional>
+#include <memory>
 
 #include "base_kinsol.hpp"
 #include "ffblock.hpp"
@@ -160,6 +161,9 @@ class BASE_DE
     std::vector<double>                dHid;
     size_t                             nLft = 0; //!< left-state placeholders in dVar, after the derivatives
     bool                               ok = false;
+    t_ICSys() = default;
+    t_ICSys( t_ICSys const& ) = delete;               // owns its DAG
+    t_ICSys& operator=( t_ICSys const& ) = delete;
     ~t_ICSys(){ delete dag; }
   };
   t_ICSys                              _icStart, _icStop;
@@ -167,8 +171,11 @@ class BASE_DE
   //! @brief Stop systems for the taus that carry a TRANSITION.  A transition replaces the continuity of
   //! exactly the post-jump states S+ that _transition_jumps() matched, so those stops have different
   //! ROWS from a plain stage boundary and cannot share _icStop.  One system per tau, each built once at
-  //! extraction -- the parameterisation over inputs is unchanged, only the closing block differs.
-  std::vector< std::pair<double,t_ICSys*> > _icStopAt;
+  //! extraction -- the parameterisation over inputs is unchanged, only the closing block differs.  OWNED: they were
+  //! raw pointers deleted at the next extraction only, so every solver destroyed leaked its systems, each with a DAG
+  //! of the rows -- one per interior point value of an output lifted by _lift_nonlinear_outputs, and one set per copy
+  //! of the solver that a DAG makes for an FFODESLV / FFDAESLV operation (10 Dec 2026).
+  std::vector< std::pair<double,std::unique_ptr<t_ICSys>> > _icStopAt;
 
   //! @brief The system the KINSOL callbacks are currently evaluating.  Set by _ic_solve() before the call;
   //! the callbacks are static trampolines and have nothing else to go on.
@@ -662,7 +669,7 @@ class BASE_DE
     { _icLeftDot = dxleft;
       t_ICSys* S = &_icStop;                      // a stop that carries a TRANSITION has its own rows
       for( auto const& [t0,Sj] : _icStopAt )
-        if( std::fabs( t0 - tau ) <= options.TTOL ){ S = Sj; break; }
+        if( std::fabs( t0 - tau ) <= options.TTOL ){ S = Sj.get(); break; }
       if( !S->ok ){ BASE_KINSOL::Report R;
         R.message = _extractError.empty()? "no restart system was built": _extractError; return R; }
       _icLeft = xleft;
@@ -1806,7 +1813,6 @@ BASE_DE::_build_ic_system
   // takes CONTINUITY on the differential states with the left state as data.  Built from the RAW rows, so
   // the time-varying inputs are still present to be replaced by _mUpVar and bound per stop -- that, and
   // nothing else, is what made this per-stage before.
-  for( auto& [tau,S] : _icStopAt ){ (void)tau; delete S; }
   _icStopAt.clear();
   bool ok = _assemble_ic( _icStart, false );
   if( ok && _wants_initial_rows() ) ok = _assemble_ic( _icStop, true );
@@ -1816,9 +1822,9 @@ BASE_DE::_build_ic_system
     if( !FFModel::_transition_jumps( var_transition(), is_state, J, why ) ){
       _extractError = "transition jumps: " + why;  return false; }
     for( auto const& G : J ){
-      t_ICSys* S = new t_ICSys;
-      if( !_assemble_ic( *S, true, &G ) ){ delete S; return false; }
-      _icStopAt.emplace_back( G.tau, S );
+      auto S = std::make_unique<t_ICSys>();
+      if( !_assemble_ic( *S, true, &G ) ) return false;
+      _icStopAt.emplace_back( G.tau, std::move( S ) );
     }
   }
   return ok;
@@ -2304,7 +2310,7 @@ BASE_DE::ic_adjoint
   if( dGdp.size() < _np ) dGdp.assign( _np, 0. );
   // the stop system at this tau, exactly as restart_ic() picks it
   t_ICSys* S = &_icStop;
-  for( auto const& [t0,Sj] : _icStopAt ) if( std::fabs( t0 - tau ) <= options.TTOL ){ S = Sj; break; }
+  for( auto const& [t0,Sj] : _icStopAt ) if( std::fabs( t0 - tau ) <= options.TTOL ){ S = Sj.get(); break; }
   if( !S->ok || S->row.empty() ) return false;
   size_t const n = S->unk.size();
 
@@ -2949,20 +2955,27 @@ BASE_DE::_lift_nonlinear_outputs
       }
       if( !inner ) red.push_back( cand[i] );
     }
-    // affine in the reductions?  then the record machinery takes it as before
+    // affine in the reductions?  then the record machinery takes it as before.  The test is made on a COPY of the
+    // output in a scratch DAG -- the placeholders of the reductions, the output over them and its derivatives -- so
+    // that the user DAG is left as it was unless the output is lifted: made there, the test added its nodes to the
+    // user DAG at every setup, that of every copy of the solver included (10 Dec 2026).
+    FFGraph scratch;
+    std::vector<FFVar> src( red );  src.push_back( E );
+    std::vector<FFVar> img( src.size() );
+    scratch.insert( dag, src.size(), src.data(), img.data() );
     std::vector<FFVar> ph;
-    for( size_t i = 0; i < red.size(); ++i ) ph.push_back( dag->add_var( "lift_ph" + std::to_string( i ) ) );
-    FFVar const h = dag->substitute( std::vector<FFVar>{ E }, red, ph )[0];
+    for( size_t i = 0; i < red.size(); ++i ) ph.push_back( scratch.add_var( "lift_ph" + std::to_string( i ) ) );
+    FFVar const h = scratch.substitute( std::vector<FFVar>{ img.back() }, std::vector<FFVar>( img.begin(), img.end()-1 ), ph )[0];
     // affine in the reductions -- every coefficient dh/dD_i FREE OF THEM, parameters and constants allowed, the record
     // machinery's own criterion -- is left to it.  (Constant coefficients only, as first written, lifted p int x and
     // w (x1 x2)(.45) needlessly: an extra state and, for the point value, an extra stop -- ODESLV_evalsum and
     // ODESLV_EVALadjoint moved at round-off on the 7 Nov sweep.)
-    std::vector<FFVar> const dh = dag->FAD( std::vector<FFVar>{ h }, ph );
+    std::vector<FFVar> const dh = scratch.FAD( std::vector<FFVar>{ h }, ph );
     std::set<FFVar::pt_idVar> phid;  for( auto const& v : ph ) phid.insert( v.id() );
     bool affine = true;
     for( auto const& d : dh ){
       if( d.cst() ) continue;
-      for( auto const* v : dag->subgraph( 1, &d ).v_indep ) if( v && phid.count( v->id() ) ){ affine = false; break; }
+      for( auto const* v : scratch.subgraph( 1, &d ).v_indep ) if( v && phid.count( v->id() ) ){ affine = false; break; }
       if( !affine ) break;
     }
     if( affine ) continue;

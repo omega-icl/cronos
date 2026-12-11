@@ -28,3 +28,13 @@ moving mesh.
    notebooks/MOL_tutorial
    notebooks/PSA_tutorial
    notebooks/MovingMesh_tutorial
+
+A model learnt from data
+------------------------
+
+A neural ODE, whose right-hand side is a Kolmogorov-Arnold network, trained on the adjoint gradient of its misfit.
+
+.. toctree::
+   :maxdepth: 1
+
+   notebooks/NeuralODE_tutorial

@@ -1,7 +1,7 @@
 [project]
 name = "cronos-tutorials"
-version = "5.3.0"
-description = "Tutorials of CRONOS (Jupyter notebooks): FFModel, ODESLV, DAESLV, OCFESLV, the method of lines, a PSA column, a moving mesh"
+version = "5.3.1"
+description = "Tutorials of CRONOS (Jupyter notebooks): FFModel, ODESLV, DAESLV, OCFESLV, the method of lines, a PSA column, a moving mesh, a neural ODE"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -14,4 +14,7 @@ dependencies = [
 [dependency-groups]
 dev = [
     "ipykernel>=7.3.0",
+]
+neural = [
+    "torch>=2.11",          # NeuralODE_tutorial: the Adam optimizer
 ]

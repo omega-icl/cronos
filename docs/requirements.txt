@@ -2,4 +2,4 @@ sphinx>=7
 pydata-sphinx-theme
 myst-nb
 sphinx-copybutton
-cronos-mcpp==5.3.0
+cronos-mcpp==5.3.1

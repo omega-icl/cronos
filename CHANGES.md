@@ -1,6 +1,9 @@
 # Changes
 
-## Unreleased
+## 5.3.1 (2026-12-10)
+
+A patch release of 5.3.0: the documentation of the Python module, a type stub that parses, a tutorial on neural
+ODEs, and MC++ 5.2.1.
 
 ### Python and notebooks
 
@@ -9,19 +12,60 @@
   checkers rejected the stub, in the 5.3.0 wheels too.  `doms` and `masks` have no default in those two overloads:
   a call that passes the role by keyword must give them (`add_equation(eqn, [], [], role=...)`); a call that passes
   it in place, after them, is unchanged.
-
-### Build, tests and tools
-
-* **`make check` parses the type stub** after the build writes it, and fails on a syntax error.
-
 * **Documentation of the Python module on Read the Docs** (`docs/`, `.readthedocs.yaml`,
   [cronos.readthedocs.io](https://cronos.readthedocs.io/en/latest/)): a quickstart, the tutorial notebooks with
   their stored outputs, and the API reference generated from the docstrings of the released module, linked to that
   of PyMC++. The PyPI page links it.
+* **`NeuralODE_tutorial`**: a neural ODE of the non-isothermal batch reactor of Marsh, Chachuat and del Rio-Chanona,
+  learnt from sampled trajectories. A Kolmogorov-Arnold network (`FFKANFit`) is the right-hand side of an `ODESLV`
+  whose one output is the misfit to a trajectory; embedded with `FFODESLV`, its adjoint gradient over all the
+  trajectories comes from one `veval` -- the network differentiated through its adjoint (`KANFit.options.ADJOINT`)
+  -- and PyTorch's Adam trains on it. The trained network, as data (`KAN`,
+  `FFKAN`), is the right-hand side of a new `ODESLV`, checked on test trajectories. PyTorch is in the `neural`
+  group of `notebook/pyproject.toml`.
+
+### Build, tests and tools
+
+* **`make check` parses the type stub** after the build writes it, and fails on a syntax error.
 * **MC++ 5.2.1** (`MCPP_REF`, `pymcpp~=5.2.1`): a patch release, with the layout of the shared classes of 5.2.0. Its
   changes are in arithmetics that CRONOS does not evaluate itself -- intervals refuse a range outside the domain of a
   function, Chebyshev polynomials have their true range outside [-1,1], `PolImg` writes no cut with an infinite
   slope -- so no result of CRONOS changes; a program that bounds its own expressions with `pymcpp` may see them.
+* **`check_version.py` checks the documented release:** the `cronos-mcpp` pin of `docs/requirements.txt`, the wheel
+  Read the Docs generates the API reference from, is a fifth place of CRONOS's version.
+
+### Results that change from 5.3.0
+
+* **ODESLV, `solve_fsens`: a function at the initial time that is nonlinear in the states** -- `OpE( x1*x2, t, t0 )`,
+  `OpE( sqr( x ), t, t0 )` -- had the sensitivity of that term evaluated before the states were loaded: at whatever
+  the array held, zero on a first solve (`x(0) = a`, `y(0) = b`: the gradient of `( x y )( 0 )` was 0 for `b` and
+  `a`). The adjoint gradient (`solve_asens`), DAESLV, and a term linear in the states were right. Found by
+  `ODESLV_ASAkan`, which compares the two gradients.
+
+### ODESLV and DAESLV: memory, adjoints
+
+* **A solver that is destroyed returns its memory, and its setup leaves the user DAG as it was.** Two defects, each
+  met once per COPY of a solver -- a DAG that holds an `FFODESLV` / `FFDAESLV` operation holds a copy, and
+  `FFGraph::veval` makes one per thread at every call. (1) The stop systems of the transitions, one per interior
+  point value of an output lifted into hidden states and each with a DAG of the rows, were deleted when rebuilt but
+  not with the solver. (2) The test that an output is affine in its evaluations and integrals was made in the user
+  DAG, which kept the placeholders, the output over them and its derivatives at every setup. A misfit written as a
+  sum of squares of 240 point values leaked 313 MB per `veval` call on two threads. The systems are owned by the
+  solver, and the test is made on a copy of the output in a scratch DAG. `ODESLV_LIFTcopies` counts the heap blocks
+  alive and the nodes of the user DAG over copies and over `veval` calls: none more.
+* **ODESLV adjoints: the gradients of the Hamiltonian are taken backward** (`FFGraph::BAD`; forward before, unless
+  compiled with `CRONOS__ODESLVS_USE_BAD`, which is gone): one reverse sweep whatever the number of parameters, in
+  which an operation that has an adjoint inserts it -- `FFKANFit` with `KANFit::Options::ADJOINT`, one pass through
+  the network instead of its Jacobian in every parameter at each evaluation (`ODESLV_ASAkan`: 184 operations in the
+  adjoint quadrature for 1062). With a network of 896 parameters as the right-hand side, a backward integration
+  takes 0.8 s for 3.6 s. The chain of a function at the initial time through the initial conditions is one
+  Jacobian, not a forward sweep per parameter. Adjoint gradients move within the integration tolerance.
+* **ODESLV keeps the index of the variables of its evaluations** (`FFGraph::eval` with the index kept between
+  calls, as DAESLV does): the right-hand side, the Jacobian and the quadratures of the states, the sensitivities
+  and the adjoints. The map from the variables to their values was built again at every evaluation, a heap block
+  per variable. With a network of 448 parameters as the right-hand side, a solve takes 0.012 s for 0.032 s and,
+  with the adjoints taken backward, an adjoint solve 0.13 s for 0.42 s -- 0.5 s for the 896 parameters above;
+  `ODESLV_ASAkan` counts the blocks that a solve allocates.
 
 ## 5.3.0 (2026-12-07)
 

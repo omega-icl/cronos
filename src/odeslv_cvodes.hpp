@@ -2482,7 +2482,11 @@ ODESLV_CVODES::_states_FSA
        || !_IC_D_SEN( _t, NV_DATA_S(_Ny[_isen]) )
        || ( _Nyq && _Nyq[_isen] && !ODESLV_BASE::_IC_D_QUAD( NV_DATA_S(_Nyq[_isen]) ) ) ) 
         { _END_STA(); _END_SEN( stats_fsens ); return STATUS::FATAL; }
-      _GET_D_SEN( NV_DATA_S(_Ny[_isen]), _nq, _nq && _Nyq? NV_DATA_S(_Nyq[_isen]): nullptr );
+      // the STATES too, as at the stage ends: the derivative of a function at the initial time is evaluated on them.
+      // They were not loaded here, so a term at t0 that is nonlinear in the states -- ( x1 x2 )( t0 ) -- had its
+      // forward sensitivity evaluated at whatever the array held: zero on a first solve (ODESLV_ASAkan, 10 Dec 2026)
+      _GET_D_SEN( NV_DATA_S(_Nx), NV_DATA_S(_Ny[_isen]), _nq && _Nq? NV_DATA_S(_Nq): nullptr,
+                  _nq, _nq && _Nyq? NV_DATA_S(_Nyq[_isen]): nullptr );
 
       // Display / record / return initial results
       _xpk[0].push_back( std::vector<double>( _Dy, _Dy+_nx ) );

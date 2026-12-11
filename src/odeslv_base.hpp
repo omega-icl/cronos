@@ -11,6 +11,7 @@
 #include <chrono>
 #include <limits>
 #include <utility>
+#include <unordered_map>
 #include <cstdint>
 #include <new>
 #include <sstream>
@@ -219,6 +220,26 @@ protected:
 
   //! @brief storage vector for DAG evaluation
   std::vector<double> _DWRK;
+
+  //! @brief Where FFGraph::eval finds the value of each variable of an evaluation array: id -> position, built at the
+  //! first evaluation after the array is made (_INI_D_STA, _INI_D_SEN) and kept for those that the integrator repeats
+  //! -- right-hand side, Jacobian, quadratures.  The plain eval builds that map at EVERY call, one insertion per
+  //! variable: with a network of 448 parameters as the right-hand side, half of an adjoint solve (10 Dec 2026).
+  typedef std::unordered_map<FFVar::pt_idVar, std::pair<size_t,size_t>, hash_FFVarId> t_VarNdx;
+  struct t_EvalVars
+  {
+    t_VarNdx                    ndx;
+    std::vector<size_t>         n;
+    std::vector<FFVar const*>   p;
+    std::vector<double const*>  d;
+    void set( size_t const nVar, FFVar const* pVar, double const* dVar ){ ndx.clear(); n = { nVar }; p = { pVar }; d = { dVar }; }
+  };
+  //! @brief The state evaluation array (_pVAR over _nVAR0) and the sensitivity one (_pVARS over _nVAR0S)
+  t_EvalVars _evVAR, _evVARS;
+  //! @brief Evaluate @p nDep dependents of subgraph @p sg over the variables @p V
+  void _eval
+    ( FFSubgraph& sg, std::vector<double>& wk, t_EvalVars& V, unsigned const nDep, FFVar const* pDep, double* vDep )
+    { _dag->eval( sg, V.ndx, wk, nDep, pDep, vDep, V.n, V.p, V.d ); }
 
   //! @brief Function setting up local DAG
   bool _SETUP
@@ -778,6 +799,8 @@ ODESLV_BASE::_INI_D_STA
   _pVAR[_nx+_np] = (_pT? *_pT: 0. );
   for( unsigned iq=0; iq<_nq; iq++ ) _pVAR[_nx+_np+1+iq] = _pQ?_pQ[iq]:0.;
 
+  _evVAR.set( _nVAR0, _pVAR, _DVAR );
+
   _Dx = _DVAR;
   _Dp = _Dx + _nx;
   _Dt = _Dp + _np;
@@ -959,7 +982,7 @@ ODESLV_BASE::_RHS_D_STA
   if( !_pRHS ) return false;
   *_Dt = t; // current time
   _vec2D( x, _nx, _Dx ); // current state
-  _dag->eval( _opRHS, _DWRK, _nx, _pRHS, (double*)xdot, _nVAR0, _pVAR, _DVAR );
+  _eval( _opRHS, _DWRK, _evVAR, _nx, _pRHS, (double*)xdot );
   return true;
 }
 
@@ -973,7 +996,7 @@ ODESLV_BASE::_RHS_D_QUAD
   // 2026-09-28: load the callback's OWN (t, x) -- relying on the last RHS call made the Jacobian / quadrature
   // stale whenever another evaluation came in between (the forward replay inside CVodeB: wrong J, replay overrun)
   *_Dt = t;  _vec2D( x, _nx, _Dx );
-  _dag->eval( _opQUAD, _DWRK, _nq, _pQUAD, (double*)qdot, _nVAR0, _pVAR, _DVAR );
+  _eval( _opQUAD, _DWRK, _evVAR, _nq, _pQUAD, (double*)qdot );
   return true;
 }
 
@@ -986,8 +1009,7 @@ ODESLV_BASE::_JAC_D_STA
   // 2026-09-28: load the callback's OWN (t, x) -- relying on the last RHS call made the Jacobian / quadrature
   // stale whenever another evaluation came in between (the forward replay inside CVodeB: wrong J, replay overrun)
   *_Dt = t;  _vec2D( x, _nx, _Dx );
-  _dag->eval( _opJAC, _DWRK, std::get<0>(_pJAC), std::get<3>(_pJAC),
-              _DJAC.data(), _nVAR0, _pVAR, _DVAR );
+  _eval( _opJAC, _DWRK, _evVAR, std::get<0>(_pJAC), std::get<3>(_pJAC), _DJAC.data() );
   for( unsigned ie=0; ie<std::get<0>(_pJAC); ++ie ){
     jac[std::get<2>(_pJAC)[ie]][std::get<1>(_pJAC)[ie]] = _DJAC[ie];
 #ifdef CRONOS__ODESLV_BASE_DEBUG
@@ -1008,8 +1030,7 @@ ODESLV_BASE::_JAC_D_STA
   // 2026-09-28: load the callback's OWN (t, x) -- relying on the last RHS call made the Jacobian / quadrature
   // stale whenever another evaluation came in between (the forward replay inside CVodeB: wrong J, replay overrun)
   *_Dt = t;  _vec2D( x, _nx, _Dx );
-  _dag->eval( _opJAC, _DWRK, std::get<0>(_pJAC), std::get<3>(_pJAC),
-              (double*)jac, _nVAR0, _pVAR, _DVAR );
+  _eval( _opJAC, _DWRK, _evVAR, std::get<0>(_pJAC), std::get<3>(_pJAC), (double*)jac );
   for( unsigned ie=0; ie<std::get<0>(_pJAC); ++ie ){
     vals[ie] = (INDEXTYPE)std::get<1>(_pJAC)[ie];
 #ifdef CRONOS__ODESLV_BASE_DEBUG
@@ -1211,6 +1232,7 @@ ODESLV_BASE::_INI_D_SEN
   _pVARS[2*_nx+_np] = (_pT? *_pT: 0. );
   for( unsigned iq=0; iq<_nq; iq++ ) _pVARS[_ny+_nx+_np+1+iq] = _pQ?_pQ[iq]:0.;
   for( unsigned iyq=0; iyq<nyq; iyq++ ) _pVARS[_ny+_nx+_np+1+_nq+iyq] = _pYQ?_pYQ[iyq]:0.;
+  _evVARS.set( _nVAR0S, _pVARS, _DVARS );
   _Dy = _DVARS;
   _DxS = _Dy + _ny;
   _DpS = _DxS + _nx;
@@ -1268,27 +1290,6 @@ ODESLV_BASE::_IC_SET_FSA
   pIC = _pSACFCT;
   return true;
 }
-/*
-inline
-bool
-ODESLV_BASE::_IC_SET_ASA
-()
-{
-  FFVar const* pIC = _vIC.at( 0 );
-  FFVar pHAM( 0. );
-  for( unsigned ix=0; ix<_nx; ix++ ) pHAM += _pY[ix] * pIC[ix];
-#ifndef CRONOS__ODESLVS_USE_BAD
-  std::vector<FFVar> Psen( _nsen );   // the selected parameters, in control order
-  for( unsigned is=0; is<_nsen; ++is ) Psen[is] = _pP[_ndxSEN[is]];
-  delete[] _pSACFCT; _pSACFCT = _dag->FAD( 1, &pHAM, _nsen, Psen.data() );
-#else
-  std::vector<FFVar> Psen( _nsen );
-  for( unsigned is=0; is<_nsen; ++is ) Psen[is] = _pP[_ndxSEN[is]];
-  delete[] _pSACFCT; _pSACFCT = _dag->BAD( 1, &pHAM, _nsen, Psen.data() );
-#endif
-  return true;
-}
-*/
 inline
 bool
 ODESLV_BASE::_IC_SET_ASA
@@ -1304,26 +1305,27 @@ ODESLV_BASE::_IC_SET_ASA
   _icPhASA = _ic_start_solved() && _icStart.ok && !_icStart.evalQ.empty();
   if( !_icPhASA ) for( unsigned ix=0; ix<_nx; ix++ ) pHAM += _pY[ix] * pIC[ix];
   //_dag->output( _dag->subgraph( 1, &pHAM ) );
-#ifndef CRONOS__ODESLVS_USE_BAD
-  delete[] _pSACFCT; _pSACFCT = _dag->FAD( 1, &pHAM, _nx+_np, _pVARS+_ny );
-#else
   delete[] _pSACFCT; _pSACFCT = _dag->BAD( 1, &pHAM, _nx+_np, _pVARS+_ny );
-#endif
   bool df0dx_nonzero = false;
   for( unsigned ix=0; ix<_nx && !df0dx_nonzero; ix++ )
     if( !( _pSACFCT[ix].cst() && _pSACFCT[ix].num().val() == 0. ) ) df0dx_nonzero = true;
+  // The chain through the initial state, (df0/dx) . d(x0)/dp: d(x0)/dp is the derivative of the INITIAL-CONDITION
+  // expression w.r.t. the parameter.  It used to multiply by the initial VALUE x0 instead, so an output at the
+  // initial time had a wrong adjoint gradient (1.0 for x0 = 1, whatever the parameter) -- WORKPLAN 1.8, 2026-10-06.
+  // Only a function at stage 0 makes df0/dx non-zero: skip the derivative of the initial condition otherwise.
+  // ONE Jacobian for the selected parameters, nx rows by nsen columns, in the direction with the fewer sweeps: it was
+  // a forward sweep per parameter (10 Dec 2026).
+  FFVar const* dIC = nullptr;
+  if( df0dx_nonzero && !_icPhASA ){
+    std::vector<FFVar> Psen( _nsen );   // the selected parameters, in control order
+    for( unsigned is=0; is<_nsen; ++is ) Psen[is] = _pP[_ndxSEN[is]];
+    dIC = _nsen > _nx? _dag->BAD( _nx, pIC, _nsen, Psen.data() ): _dag->FAD( _nx, pIC, _nsen, Psen.data() );
+  }
   for( unsigned is=0; is<_nsen; is++ ){
     _pSAFCT[is] = _pSACFCT[_nx+_ndxSEN[is]];          // d( f0 + y.IC )/dp at a fixed initial state
-    // + the chain through the initial state, (df0/dx) . d(x0)/dp: d(x0)/dp is the derivative of the INITIAL-CONDITION
-    // expression w.r.t. the parameter.  It used to multiply by the initial VALUE x0 instead, so an output at the
-    // initial time had a wrong adjoint gradient (1.0 for x0 = 1, whatever the parameter) -- WORKPLAN 1.8, 2026-10-06.
-    // Only a function at stage 0 makes df0/dx non-zero: skip the derivative of the initial condition otherwise.
-    if( df0dx_nonzero && !_icPhASA ){
-      FFVar* dIC = _dag->FAD( _nx, pIC, 1, _pP + _ndxSEN[is] );
-      for( unsigned ix=0; ix<_nx; ix++ ) _pSAFCT[is] += _pSACFCT[ix] * dIC[ix];
-      delete[] dIC;
-    }
+    if( dIC ) for( unsigned ix=0; ix<_nx; ix++ ) _pSAFCT[is] += _pSACFCT[ix] * dIC[ix*_nsen+is];
   }
+  delete[] dIC;
 
   return true;
 }
@@ -1361,11 +1363,7 @@ ODESLV_BASE::_CC_SET_ASA
   // subset of controls the stage-transition increments landed on the wrong gradient entries.
   std::vector<FFVar> W( _pVARS+_ny, _pVARS+_ny+_nx );
   for( unsigned is=0; is<_nsen; ++is ) W.push_back( _pP[_ndxSEN[is]] );
-#ifndef CRONOS__ODESLVS_USE_BAD
-  delete[] _pSACFCT; _pSACFCT = _dag->FAD( 1, &pHAM, W.size(), W.data() );
-#else
   delete[] _pSACFCT; _pSACFCT = _dag->BAD( 1, &pHAM, W.size(), W.data() );
-#endif
   for( unsigned iy=0; iy<_nx; iy++ )
     _pSAFCT[iy] = _pSACFCT[iy];
 
@@ -1380,11 +1378,7 @@ ODESLV_BASE::_TC_SET_ASA
   FFVar const* pFCT = _vFCT.at(pos_fct).data();
   //FFVar const* _pIC = _vFCT.at(pos_fct);//+ifct;
 
-#ifndef CRONOS__ODESLVS_USE_BAD
-  delete[] _pSACFCT; _pSACFCT = _dag->FAD( 1, pFCT+ifct, _nx+_np, _pVARS+_nx );
-#else
   delete[] _pSACFCT; _pSACFCT = _dag->BAD( 1, pFCT+ifct, _nx+_np, _pVARS+_nx );
-#endif
 
   return true;
 }
@@ -1450,11 +1444,7 @@ ODESLV_BASE::_RHS_SET_ASA
     FFVar const* pFCT = _vFCT.at(iFCT).data();
     //FFVar const* pFCT = _vFCT.at(pos_fct).data();
     for( unsigned ifct=0; ifct<_nf; ifct++ ){
-#ifndef CRONOS__ODESLVS_USE_BAD
-      delete[] _pSACFCT; _pSACFCT = _dag->FAD( 1, pFCT+ifct, _nq, _pQ );
-#else
       delete[] _pSACFCT; _pSACFCT = _dag->BAD( 1, pFCT+ifct, _nq, _pQ );
-#endif
       for( unsigned iq=0; iq<_nq; iq++ ){
         if( !_pSACFCT[iq].cst() ) return false; // quadrature appears nonlinearly in function
         if( neg ) vHAM[ifct] -= _pQUADS[iq] * _pSACFCT[iq];
@@ -1466,16 +1456,17 @@ ODESLV_BASE::_RHS_SET_ASA
   _dag->output( _dag->subgraph( _nf, vHAM.data() ) );
 #endif
 
+  // The Hamiltonian of a backward problem is ONE function of the states and of the parameters: its gradients are taken
+  // BACKWARD (FFGraph::BAD), here and for the functions at the stage ends (_IC_SET_ASA, _CC_SET_ASA, _TC_SET_ASA) --
+  // one reverse sweep whatever their number, in which an external operation of the right-hand side that has an adjoint
+  // inserts it (mc::FFMAP with Options::ADJOINT: FFAdjKANFit) rather than its Jacobian.  They were taken FORWARD unless
+  // CRONOS__ODESLVS_USE_BAD was defined: a backward integration 4 times as long for a KANFit of 896 parameters
+  // (ODESLV_ASAkan, 10 Dec 2026).
   for( unsigned ifct=0; ifct<_nf; ifct++ ){
     std::vector<FFVar> Psen( _nsen );   // the selected parameters, in control order
     for( unsigned is=0; is<_nsen; ++is ) Psen[is] = _pP[_ndxSEN[is]];
-#ifndef CRONOS__ODESLVS_USE_BAD
-    delete[] _vSARHS[ifct];  _vSARHS[ifct]  = _dag->FAD( 1, vHAM.data()+ifct, _nx, _pX   );
-    delete[] _vSAQUAD[ifct]; _vSAQUAD[ifct] = _dag->FAD( 1, vHAM.data()+ifct, _nsen, Psen.data() );
-#else
     delete[] _vSARHS[ifct];  _vSARHS[ifct]  = _dag->BAD( 1, vHAM.data()+ifct, _nx, _pX   );
     delete[] _vSAQUAD[ifct]; _vSAQUAD[ifct] = _dag->BAD( 1, vHAM.data()+ifct, _nsen, Psen.data() );
-#endif
   }
 
   // The ADJOINT Jacobian pattern, built in its OWN storage (2026-09-28).  This used to std::swap the row and column
@@ -1672,8 +1663,7 @@ ODESLV_BASE::_RHS_D_SEN
 #ifdef CRONOS__ODESLVS_BASE_DEBUG
   _dag->output( _opSARHS[ifct] );
 #endif
-  _dag->eval( _opSARHS[ifct], _DWRKS, _ny, _vSARHS[ifct], (double*)ydot,
-               _nVAR0S, _pVARS, _DVARS );
+  _eval( _opSARHS[ifct], _DWRKS, _evVARS, _ny, _vSARHS[ifct], (double*)ydot );
   return true;
 }
 
@@ -1686,8 +1676,7 @@ ODESLV_BASE::_JAC_D_SEN
   // 2026-09-28: load the callback's OWN (t, x) -- relying on the last RHS call made the Jacobian / quadrature
   // stale whenever another evaluation came in between (the forward replay inside CVodeB: wrong J, replay overrun)
   *_DtS = t;  _vec2D( x, _nx, _DxS );  _vec2D( y, _ny, _Dy );
-  _dag->eval( _opSAJAC, _DWRKS, _JACB_node.size(), _JACB_node.data(),
-               _DJACB.data(), _nVAR0S, _pVARS, _DVARS );
+  _eval( _opSAJAC, _DWRKS, _evVARS, _JACB_node.size(), _JACB_node.data(), _DJACB.data() );
   for( unsigned ie=0; ie<_JACB_node.size(); ++ie ){
     jac[_JACB_col[ie]][_JACB_row[ie]] = _DJACB[ie];     // SM_COLS_D: jac[column][row]
 #ifdef CRONOS__ODESLVS_BASE_DEBUG
@@ -1708,8 +1697,7 @@ ODESLV_BASE::_JAC_D_SEN
   // 2026-09-28: load the callback's OWN (t, x) -- relying on the last RHS call made the Jacobian / quadrature
   // stale whenever another evaluation came in between (the forward replay inside CVodeB: wrong J, replay overrun)
   *_DtS = t;  _vec2D( x, _nx, _DxS );  _vec2D( y, _ny, _Dy );
-  _dag->eval( _opSAJAC, _DWRKS, _JACB_node.size(), _JACB_node.data(),
-               (double*)jac, _nVAR0S, _pVARS, _DVARS );
+  _eval( _opSAJAC, _DWRKS, _evVARS, _JACB_node.size(), _JACB_node.data(), (double*)jac );
   for( unsigned ie=0; ie<_JACB_node.size(); ++ie ){
     vals[ie] = (INDEXTYPE)_JACB_col[ie];             // CSR index values are COLUMNS
 #ifdef CRONOS__ODESLVS_BASE_DEBUG
@@ -1734,8 +1722,7 @@ ODESLV_BASE::_RHS_D_QUAD
 {
   if( !_vSAQUAD.size() || !_vSAQUAD[ifct] ) return false;
   // _DVARS (t, x, y) is loaded by the CALLER, which has them (CVQUADB__, the sensitivity-quadrature callback)
-  _dag->eval( _opSAQUAD[ifct], _DWRKS, nyq, _vSAQUAD[ifct], (double*)yqdot,
-               _nVAR0S, _pVARS, _DVARS );
+  _eval( _opSAQUAD[ifct], _DWRKS, _evVARS, nyq, _vSAQUAD[ifct], (double*)yqdot );
   return true;
 }
 

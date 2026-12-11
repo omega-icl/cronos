@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="https://raw.githubusercontent.com/omega-icl/cronos/5.x/docs/images/cronos-logo-256.png" alt="CRONOS logo" width="256">
+</p>
+
 # cronos-mcpp: simulation and sensitivity analysis of ODE, DAE and PDE models in Python
 
 `cronos-mcpp` is the Python distribution of [CRONOS](https://github.com/omega-icl/cronos), and imports as `cronos`.
@@ -110,7 +114,8 @@ Jupyter notebooks in the repository's
 ## Documentation and source
 
 The documentation of the Python module is at [cronos.readthedocs.io](https://cronos.readthedocs.io/en/latest/).
-CRONOS is also a header-only C++ library; the source, its documentation, the release notes
+CRONOS is also a header-only C++ library, whose
+[reference](https://cronos.readthedocs.io/en/latest/cpp/index.html) is published on the same site; the source, the release notes
 ([CHANGES.md](https://github.com/omega-icl/cronos/blob/5.x/CHANGES.md)) and the issue tracker are on
 [GitHub](https://github.com/omega-icl/cronos).
 

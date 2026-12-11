@@ -2,8 +2,8 @@
 
 ## 5.3.1 (2026-12-10)
 
-A patch release of 5.3.0: the documentation of the Python module, a type stub that parses, a tutorial on neural
-ODEs, and MC++ 5.2.1.
+A patch release of 5.3.0: the documentation of the Python module and of the C++ library on one site, a logo, a
+type stub that parses, a tutorial on neural ODEs, and MC++ 5.2.1.
 
 ### Python and notebooks
 
@@ -16,6 +16,17 @@ ODEs, and MC++ 5.2.1.
   [cronos.readthedocs.io](https://cronos.readthedocs.io/en/latest/)): a quickstart, the tutorial notebooks with
   their stored outputs, and the API reference generated from the docstrings of the released module, linked to that
   of PyMC++. The PyPI page links it.
+* **The C++ reference on the same site** ([cronos.readthedocs.io/en/latest/cpp](https://cronos.readthedocs.io/en/latest/cpp/index.html)):
+  the Sphinx build runs Doxygen on the headers (`docs/conf.py`; Doxygen and Graphviz installed by `.readthedocs.yaml`)
+  and publishes its pages at `cpp/`, linked from a "C++ reference" page.  The README has a Documentation section with
+  both links and the local generation commands; `cmake --build build --target doc` prints where the pages are, and
+  leaves the diagrams out rather than failing when Graphviz's `dot` is missing.
+* **One documentation directory, as in MC++:** `doc/` is merged into `docs/` -- the Doxygen configuration, main page
+  and `ENVIRONMENT.md` are in `docs/doxygen/` (`gen_environment.py`, `check_version.py`, the CMake targets `doc`,
+  `check` and `gen-environment` follow), and the logos in `docs/images/`.
+* **Logo:** `docs/images/cronos-logo.svg` (and `-dark.svg`, `-55.svg` whose colours follow the colour scheme, used by
+  Doxygen and as the favicon, `-256.png` for the PyPI page), shown in the README, on PyPI, in the Doxygen pages and on
+  Read the Docs.
 * **`NeuralODE_tutorial`**: a neural ODE of the non-isothermal batch reactor of Marsh, Chachuat and del Rio-Chanona,
   learnt from sampled trajectories. A Kolmogorov-Arnold network (`FFKANFit`) is the right-hand side of an `ODESLV`
   whose one output is the misfit to a trajectory; embedded with `FFODESLV`, its adjoint gradient over all the

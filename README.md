@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/images/cronos-logo-dark.svg">
+    <img src="docs/images/cronos-logo.svg" alt="CRONOS logo" width="320">
+  </picture>
+</p>
+
 # CRONOS: Simulation and Sensitivity Analysis of Dynamic Models on Factorable-Function DAGs
 
 CRONOS is a header-only C++ library for the simulation and sensitivity analysis of mathematical models described
@@ -79,7 +86,7 @@ CRONOS is configured through its options -- `FFModel::Options` for the model, `O
 options for the solvers -- available in Python as `options` on each object, with their documentation.  A few
 `CRONOS_*` environment variables remain: diagnostics that instrument a whole test sweep without editing any driver,
 a thread cap, and a few test switches.  None is needed to run a model; they are listed in
-[doc/ENVIRONMENT.md](doc/ENVIRONMENT.md).
+[docs/doxygen/ENVIRONMENT.md](docs/doxygen/ENVIRONMENT.md).
 
 ## Installing from PyPI
 
@@ -103,8 +110,18 @@ cmake --build build --target check        # the generated-file checks and the Py
 cmake --install build --prefix <prefix>
 ```
 
-The API documentation is generated with [Doxygen](https://www.doxygen.nl): `cd doc && doxygen CRONOS.dox`, then
-open `doc/html/index.html`.
+## Documentation
+
+The documentation is on Read the Docs, in one site for the Python module and the C++ library:
+
+* [cronos.readthedocs.io](https://cronos.readthedocs.io/en/latest/) -- the Python module `cronos`: a quickstart, the
+  tutorial notebooks and the API reference;
+* [C++ reference](https://cronos.readthedocs.io/en/latest/cpp/index.html) -- the C++ library, generated with
+  [Doxygen](https://www.doxygen.nl) from the headers.
+
+The C++ reference can also be generated locally: `cmake --build build --target doc` in a CMake build directory
+(pages in `build/doc/html`), or `cd docs/doxygen && doxygen CRONOS.dox` (pages in `docs/doxygen/html`); open
+`index.html`.  Graphviz's `dot` draws the diagrams, which are left out without it.
 
 ## Layout
 
@@ -115,7 +132,9 @@ test/ODESLV/         ODESLV test drivers
 test/DAESLV/         DAESLV test drivers
 test/OCFESLV/        OCFESLV test drivers (the corpus the solver is validated against)
 notebook/            tutorials (Jupyter notebooks)
-doc/                 the Doxygen configuration (CRONOS.dox) and main page (CRONOS.txt); ENVIRONMENT.md
+docs/                the documentation on Read the Docs (Sphinx: conf.py and the pages)
+docs/doxygen/        the C++ reference: Doxygen configuration (CRONOS.dox), main page (CRONOS.txt), ENVIRONMENT.md
+docs/images/         the logos
 ```
 
 ## Contacts

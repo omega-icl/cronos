@@ -55,9 +55,9 @@ from source.
 Source and release notes
 ------------------------
 
-CRONOS is also a header-only C++ library. The source, the documentation of the C++ library, the release notes
-(`CHANGES.md <https://github.com/omega-icl/cronos/blob/5.x/CHANGES.md>`_) and the issue tracker are on `GitHub
-<https://github.com/omega-icl/cronos>`_.
+CRONOS is also a header-only C++ library, whose reference is published with these pages: see :doc:`cpp`. The
+source, the release notes (`CHANGES.md <https://github.com/omega-icl/cronos/blob/5.x/CHANGES.md>`_) and the issue
+tracker are on `GitHub <https://github.com/omega-icl/cronos>`_.
 
 Contents
 --------
@@ -68,3 +68,4 @@ Contents
    quickstart
    tutorials
    api
+   cpp

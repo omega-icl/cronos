@@ -61,8 +61,7 @@ PROJECT_BRIEF          = "Simulation and sensitivity analysis of dynamic models 
 # pixels and the maximum width should not exceed 200 pixels. Doxygen will copy
 # the logo to the output directory.
 
-PROJECT_LOGO           =
-
+PROJECT_LOGO           = ../images/cronos-logo-55.svg
 # The OUTPUT_DIRECTORY tag is used to specify the (relative or absolute) path
 # into which the generated documentation will be written. If a relative path is
 # entered, it will be relative to the location where doxygen was started. If
@@ -935,23 +934,23 @@ WARN_LOGFILE           =
 
 INPUT                  = CRONOS.txt \
                          ENVIRONMENT.md \
-                         ../src/ffmodel.hpp \
-                         ../src/ocfebase.hpp \
-                         ../src/ocfemol.hpp \
-                         ../src/ffocfemol.hpp \
-                         ../src/ocfeslv.hpp \
-                         ../src/ocplan.hpp \
-                         ../src/odeslv_base.hpp \
-                         ../src/odeslv_cvodes.hpp \
-                         ../src/base_sundials.hpp \
-                         ../src/base_cvodes.hpp \
-                         ../src/ffde.hpp \
-                         ../src/ffocfe.hpp \
-                         ../src/base_de.hpp \
-                         ../src/base_kinsol.hpp \
-                         ../src/base_idas.hpp \
-                         ../src/daeslv_base.hpp \
-                         ../src/daeslv_idas.hpp
+                         ../../src/ffmodel.hpp \
+                         ../../src/ocfebase.hpp \
+                         ../../src/ocfemol.hpp \
+                         ../../src/ffocfemol.hpp \
+                         ../../src/ocfeslv.hpp \
+                         ../../src/ocplan.hpp \
+                         ../../src/odeslv_base.hpp \
+                         ../../src/odeslv_cvodes.hpp \
+                         ../../src/base_sundials.hpp \
+                         ../../src/base_cvodes.hpp \
+                         ../../src/ffde.hpp \
+                         ../../src/ffocfe.hpp \
+                         ../../src/base_de.hpp \
+                         ../../src/base_kinsol.hpp \
+                         ../../src/base_idas.hpp \
+                         ../../src/daeslv_base.hpp \
+                         ../../src/daeslv_idas.hpp
 
 # This tag can be used to specify the character encoding of the source files
 # that doxygen parses. Internally doxygen uses the UTF-8 encoding. Doxygen uses

@@ -59,7 +59,7 @@ The files <tt>INSTALL.md</tt> and <tt>BUILD_CMAKE.md</tt> in the main directory 
 - <tt>src/interface</tt>: the Python binders, the generated option headers and the check scripts;
 - <tt>test/ODESLV</tt>, <tt>test/DAESLV</tt> and <tt>test/OCFESLV</tt>: the test drivers -- the corpus the solvers are validated against;
 - <tt>notebook</tt>: the tutorials, as Jupyter notebooks and Python scripts;
-- <tt>doc</tt>: this documentation -- generated with <tt>cd doc && doxygen CRONOS.dox</tt>, then opened at <tt>doc/html/index.html</tt>.
+- <tt>docs</tt>: the documentation -- the Python module's (Sphinx) and, in <tt>docs/doxygen</tt>, this one, published together at <A href="https://cronos.readthedocs.io/en/latest/cpp/index.html">cronos.readthedocs.io</A>; generated locally with <tt>cmake --build build --target doc</tt> (into <tt>build/doc/html</tt>), or with <tt>cd docs/doxygen && doxygen CRONOS.dox</tt> (into <tt>docs/doxygen/html</tt>).
 .
 
 

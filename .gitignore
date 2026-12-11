@@ -16,12 +16,13 @@ build/
 build-*/
 build_*/
 
-# Generated documentation (cd doc && doxygen CANON.dox)
-doc/html/
+# Doxygen's pages of the C++ library (cd docs/doxygen && doxygen CRONOS.dox)
+docs/doxygen/html/
 
 # Sphinx documentation (sphinx-build docs docs/_build): the output, the pages of the API reference, the copies of the
-# notebooks
+# notebooks, the C++ reference that the build generates with Doxygen
 docs/_build/
+docs/_cpp/
 docs/generated/
 docs/jupyter_execute/
 docs/notebooks/

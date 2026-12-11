@@ -4,14 +4,15 @@
 # This code is published under the EPL-2.0 with GPL-2.0-or-later as a Secondary License; see the LICENSE file.
 # SPDX-License-Identifier: EPL-2.0 OR GPL-2.0-or-later
 #
-# gen_environment.py -- doc/ENVIRONMENT.md, GENERATED from the code and a curated registry (2026-10-07, WORKPLAN 3.D).
+# gen_environment.py -- docs/doxygen/ENVIRONMENT.md, GENERATED from the code and a curated registry (2026-10-07, WORKPLAN 3.D).
 #
 #   gen_environment.py --write [SRC_DIR [DOC]]    write the document
 #   gen_environment.py --check [SRC_DIR [DOC]]    exit 1 if a header reads a CRONOS_* variable the registry does not
 #                                                  document, if the registry documents one no header reads, or if the
 #                                                  document is not what --write would produce
 #
-# SRC_DIR defaults to the script's parent (src/), DOC to ../../doc/ENVIRONMENT.md relative to the script.  A new
+# SRC_DIR defaults to the script's parent (src/), DOC to ../../docs/doxygen/ENVIRONMENT.md relative to the
+# script.  A new
 # environment variable therefore cannot be added silently: `make check` fails until it is described here.  Read sites are
 # recorded by HEADER, not by line, so that ordinary edits of a header do not make the document stale.
 import os, re, sys
@@ -140,7 +141,7 @@ def main():
         sys.stderr.write( 'usage: gen_environment.py --write|--check [SRC_DIR [DOC]]\n' ); return 2
     here = os.path.dirname( os.path.abspath( __file__ ) )
     src = a[ 1 ] if len( a ) > 1 else os.path.join( here, '..' )
-    doc = a[ 2 ] if len( a ) > 2 else os.path.join( here, '..', '..', 'doc', 'ENVIRONMENT.md' )
+    doc = a[ 2 ] if len( a ) > 2 else os.path.join( here, '..', '..', 'docs', 'doxygen', 'ENVIRONMENT.md' )
     found = scan( src )
     undocumented = sorted( set( found ) - set( REGISTRY ) - set( MCPP ) )   # an MC++ header in SRC_DIR is documented below
     stale = sorted( set( REGISTRY ) - set( found ) )
@@ -158,7 +159,7 @@ def main():
         bad.append( '%s is out of date (regenerate with the gen-environment target)' % os.path.relpath( doc ) )
     if bad:
         print( 'gen_environment.py --check: ' + '; '.join( bad ) ); return 1
-    print( 'gen_environment.py --check: the %d environment variables are documented and doc/ENVIRONMENT.md is up to date' % len( REGISTRY ) )
+    print( 'gen_environment.py --check: the %d environment variables are documented and docs/doxygen/ENVIRONMENT.md is up to date' % len( REGISTRY ) )
     return 0
 
 sys.exit( main() )

@@ -5,7 +5,7 @@ four; each set must agree.
 CRONOS's own version:
     pyproject.toml                  version = "X.Y.Z"           what pip and the wheels report
     src/interface/cronos.cpp        kVersion = "X.Y.Z"          what `cronos.__version__` reports
-    doc/CRONOS.dox                  PROJECT_NUMBER              what the Doxygen pages are titled with
+    docs/doxygen/CRONOS.dox         PROJECT_NUMBER              what the Doxygen pages are titled with
     src/makefile                    export version = X.Y.Z      what the makefile build prints
     docs/requirements.txt           cronos-mcpp==X.Y.Z          the release Read the Docs documents
 
@@ -59,13 +59,13 @@ def main(argv):
     own = [
         ("pyproject.toml version", grab(os.path.join(root, "pyproject.toml"), r'^version\s*=\s*"([^"]+)"')),
         ("cronos.cpp kVersion", grab(os.path.join(root, "src", "interface", "cronos.cpp"), r'kVersion\s*=\s*"([^"]+)"')),
-        ("doc/CRONOS.dox PROJECT_NUMBER", grab(os.path.join(root, "doc", "CRONOS.dox"), r'^PROJECT_NUMBER\s*=\s*(\S+)')),
+        ("docs/doxygen/CRONOS.dox PROJECT_NUMBER", grab(os.path.join(root, "docs", "doxygen", "CRONOS.dox"), r'^PROJECT_NUMBER\s*=\s*(\S+)')),
         ("src/makefile version", grab(os.path.join(root, "src", "makefile"), r'^export\s+version\s*=\s*(\S+)')),
         ("docs/requirements.txt cronos-mcpp==", grab(os.path.join(root, "docs", "requirements.txt"), r'^cronos-mcpp==(\S+)')),
     ]
     print("CRONOS version:")
     for name, v in own:
-        print("  %-36s %s" % (name, v if v else "(not found)"))
+        print("  %-40s %s" % (name, v if v else "(not found)"))
     values = {v for _, v in own}
     if len(values) != 1 or None in values:
         print("check_version.py: FAIL -- CRONOS's version is not the same everywhere"); rc = 1
@@ -85,7 +85,7 @@ def main(argv):
         pins.append(("MCPP_ROOT pyproject.toml version", grab(os.path.join(mcpp_root, "pyproject.toml"), r'^version\s*=\s*"([^"]+)"')))
     print("MC++ release built against:")
     for name, v in pins:
-        print("  %-36s %s" % (name, v if v else "(not found)"))
+        print("  %-40s %s" % (name, v if v else "(not found)"))
     pvals = {v for _, v in pins}
     if len(pvals) != 1 or None in pvals:
         print("check_version.py: FAIL -- the MC++ release is not the same everywhere: the wheels compile against MCPP_REF"
